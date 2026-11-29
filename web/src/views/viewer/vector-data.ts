@@ -5,6 +5,11 @@ import { definition } from './viewer-origin';
 import type { XYZ } from '../../coordinate-math';
 
 export type HeightMode = '贴地'|'相对地面'|'绝对高度';
+export interface PointLabel {
+  text:string;
+  color:string;
+  scale:number;
+}
 export interface Shape {
   kind:'Point'|'LineString'|'Polygon';
   rings:XYZ[][];
@@ -12,6 +17,8 @@ export interface Shape {
   color:string;
   fill:string;
   icon?:Blob;
+  iconScale?:number;
+  label?:PointLabel;
 }
 export interface VectorData {
   name:string; crs:string; format:string;
@@ -37,14 +44,25 @@ function kml(path:string, files:Map<string,Blob>, xml:string, name:string, templ
   const routes=new Map<Element,{index:number;point:XYZ;mode:HeightMode}[]>();
   for(const pm of all(doc,'Placemark')){
     const shapes:Shape[]=[];
-    let style=styles.get(value(pm,'styleUrl')?.slice(1)??'');
-    if(style?.localName==='StyleMap') style=styles.get(value(all(style,'Pair').find(p=>value(p,'key')==='normal'),'styleUrl')?.slice(1)??'');
+    const pmName=Array.from(pm.children).find(c=>c.localName==='name')?.textContent?.trim()??value(pm,'name')??'';
+    const resolveStyle=(url?:string)=>styles.get((url??'').replace(/^#/,''));
+    let style=resolveStyle(value(pm,'styleUrl'));
+    if(style?.localName==='StyleMap') style=resolveStyle(value(all(style,'Pair').find(p=>value(p,'key')==='normal'),'styleUrl'));
     const local=all(pm,'Style')[0];
     const styleValue=(group:string,key:string)=>value(local&&all(local,group)[0],key)??value(style&&all(style,group)[0],key);
     function color(group:string,def:string){
       const c=styleValue(group,'color');
       return c && /^[a-f\d]{8}$/i.test(c)?'#'+c.slice(6)+c.slice(4,6)+c.slice(2,4)+c.slice(0,2):def;
     }
+    const parseScale=(group:string)=>{
+      const raw=styleValue(group,'scale');
+      if(raw===undefined||raw==='') return undefined;
+      const n=Number(raw);
+      return Number.isFinite(n)&&n>=0?n:undefined;
+    };
+    const iconScale=parseScale('IconStyle');
+    const labelScale=parseScale('LabelStyle')??1;
+    const labelColor=color('LabelStyle','#ffffffff');
     for(const kind of ['Point','LineString','Polygon'] as const) for(const geom of all(pm,kind)) {
       const altitude=value(geom,'altitudeMode');
       let mode:HeightMode=altitude==='absolute'?'绝对高度':altitude==='relativeToGround'?'相对地面':'贴地';
@@ -75,12 +93,15 @@ function kml(path:string, files:Map<string,Blob>, xml:string, name:string, templ
       }
       const href=styleValue('IconStyle','href');
       const iconPath=href && decodeURIComponent(new URL(href,new URL(path,'https://archive.local/')).pathname.slice(1));
+      const label:PointLabel|undefined=kind==='Point' && pmName && labelScale>0 && !labelColor.endsWith('00')
+        ? {text:pmName,color:labelColor,scale:labelScale} : undefined;
       shapes.push({kind,rings,mode,color:color(kind==='Point'?'IconStyle':'LineStyle',iconPath?'#ffffffff':fallback),
-        fill:styleValue('PolyStyle','fill')==='0'?'#00000000':color('PolyStyle','#56d9ff55'),icon:iconPath?files.get(iconPath):undefined});
+        fill:styleValue('PolyStyle','fill')==='0'?'#00000000':color('PolyStyle','#56d9ff55'),icon:iconPath?files.get(iconPath):undefined,
+        iconScale:kind==='Point'?iconScale:undefined,label});
     }
     const attributes:Record<string,string>={};
     for(const e of [...all(pm,'Data'),...all(pm,'SimpleData')]) attributes[e.getAttribute('name')??'']=value(e,'value')??e.textContent;
-    if(shapes.length)data.features.push({name:value(pm,'name')??'',attributes,shapes});
+    if(shapes.length)data.features.push({name:pmName,attributes,shapes});
   }
   for(const [folder,points] of routes){
     if(points.length<2)continue;

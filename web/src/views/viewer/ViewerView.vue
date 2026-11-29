@@ -263,6 +263,7 @@ async function applyMap(settings: SourceProfile = mapOptions) {
     if (!parentVisible.value) options.imagery = options.labels = options.dem = false;
     await viewer.loadMap(origin, options, value => { if (revision === mapRevision) mapStatus.value = value; });
     if (revision !== mapRevision) return;
+    if (mapStatus.value.includes('失败')) showNotice(mapStatus.value.split(' · ')[0]);
     const visible = options.imagery || options.labels || options.dem;
     if (visible && !mapWasVisible) showGrid.value = false;
     mapWasVisible = visible;
@@ -275,7 +276,12 @@ async function applyMap(settings: SourceProfile = mapOptions) {
       : '自定义 DEM（' + (options.elevationLayer?.crs || 'EPSG:3857') + '／高程基准未确认）';
     attribution.value = [(options.imagery || options.labels) && imagery, options.dem && 'DEM：'+terrain].filter(Boolean).join(' · ');
     return true;
-  } catch (error) { if (revision === mapRevision) mapStatus.value = String(error); }
+  } catch (error) {
+    if (revision === mapRevision) {
+      mapStatus.value = error instanceof Error ? error.message : String(error);
+      showNotice(mapStatus.value);
+    }
+  }
   finally { if (revision === mapRevision) mapBusy.value = false; }
 }
 let controls: ReturnType<typeof mountViewControls> | undefined;

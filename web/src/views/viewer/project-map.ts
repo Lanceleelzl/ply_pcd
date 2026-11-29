@@ -126,36 +126,62 @@ export async function buildProjectMap(app: pc.Application, base: GeoOrigin, conf
   if (bounds && (bounds[0]>(left+cols)/n*360-180 || bounds[2]<left/n*360-180 ||
     bounds[1]>latitudeAt(top) || bounds[3]<latitudeAt(top+rows))) throw Error('当前视口在影像服务覆盖范围之外');
   const imagery = surface(256*cols,256*rows), labels = surface(256*cols,256*rows), dem = surface(256*cols,256*rows);
+  let labelsFailed = false;
+  let demFailed = false;
+  let demError: unknown;
   for (let j = 0; j < rows; j++) {
     await Promise.all(Array.from({length:cols}, async (_,i) => {
       const x = left + i, y = top + j;
       if (config.imagery) await paintLayer(config,'img',z,x,y,imagery,i*256,j*256,signal);
-      if (config.labels) await paintLayer(config,'cia',z,x,y,labels,i*256,j*256,signal);
+      if (config.labels && !labelsFailed) {
+        try {
+          await paintLayer(config,'cia',z,x,y,labels,i*256,j*256,signal);
+        } catch (error) {
+          signal.throwIfAborted();
+          if (!config.imagery && !config.dem) throw error;
+          labelsFailed = true;
+        }
+      }
       const dz = Math.min(15,z), factor = 2 ** (z-dz);
       const terrainTemplate = config.demUrl || 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
-      if (config.dem && config.terrain !== 'tianditu') {
-        dem.imageSmoothingEnabled=false;
-        if (config.elevationLayer) {
-          const tile=surface(256);
-          tile.imageSmoothingEnabled=false;
-          await paintService(config.elevationLayer,z,x,y,tile,0,0,signal,
-            {endpoint:config.elevationEndpoint || '',key:config.elevationKey || '',parameter:config.elevationParameter || 'key'});
-          dem.drawImage(tile.canvas,i*256,j*256);
-        } else await paint(terrainTemplate.replace('{z}',String(dz)).replace('{x}',String(Math.floor(x/factor))).replace('{y}',String(Math.floor(y/factor))),
-          dem, i*256, j*256, signal, 'DEM', factor, x%factor, y%factor);
+      if (config.dem && config.terrain !== 'tianditu' && !demFailed) {
+        try {
+          dem.imageSmoothingEnabled=false;
+          if (config.elevationLayer) {
+            const tile=surface(256);
+            tile.imageSmoothingEnabled=false;
+            await paintService(config.elevationLayer,z,x,y,tile,0,0,signal,
+              {endpoint:config.elevationEndpoint || '',key:config.elevationKey || '',parameter:config.elevationParameter || 'key'});
+            dem.drawImage(tile.canvas,i*256,j*256);
+          } else await paint(terrainTemplate.replace('{z}',String(dz)).replace('{x}',String(Math.floor(x/factor))).replace('{y}',String(Math.floor(y/factor))),
+            dem, i*256, j*256, signal, 'DEM', factor, x%factor, y%factor);
+        } catch (error) {
+          signal.throwIfAborted();
+          if (!config.imagery && !config.labels) throw error;
+          demFailed = true;
+          demError = error;
+        }
       }
     }));
   }
   signal.throwIfAborted();
-  const pixels = config.dem && config.terrain !== 'tianditu' ? dem.getImageData(0, 0, 256*cols, 256*rows).data : undefined;
+  const pixels = config.dem && config.terrain !== 'tianditu' && !demFailed ? dem.getImageData(0, 0, 256*cols, 256*rows).data : undefined;
   const positions: number[] = [], uv: number[] = [], indices: number[] = [];
   const steps = 96;
-  const heights = config.dem && config.terrain === 'tianditu'
-    ? await tiandituHeights(Array.from({length:(steps+1)**2}, (_,index) => {
+  let heights: (number | undefined)[] | undefined;
+  if (config.dem && config.terrain === 'tianditu') {
+    try {
+      heights = await tiandituHeights(Array.from({length:(steps+1)**2}, (_,index) => {
         const u = (index % (steps+1))/steps, v = Math.floor(index/(steps+1))/steps;
         return [(left+u*cols)/n*360-180,latitudeAt(top+v*rows)];
-      }), z, config.provider==='tianditu' ? config.key : config.elevationKey || '', signal)
-    : undefined;
+      }), z, config.provider==='tianditu' ? config.key : config.elevationKey || '', signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (!config.imagery && !config.labels) throw error;
+      demFailed = true;
+      demError = error;
+    }
+  }
   for (let j = 0; j <= steps; j++) for (let i = 0; i <= steps; i++) {
     const u = i / steps, v = j / steps;
     const lng = (left + u*cols) / n * 360 - 180;
@@ -179,6 +205,8 @@ export async function buildProjectMap(app: pc.Application, base: GeoOrigin, conf
   const nodes = new Map<string, pc.Entity>();
   for (const [kind, canvas] of [['dem', null], ['imagery', imagery], ['labels', labels]] as const) {
     if (!config[kind]) continue;
+    if (kind === 'labels' && labelsFailed) continue;
+    if (kind === 'dem' && demFailed && (config.imagery || config.labels)) continue;
     const material = new pc.StandardMaterial();
     material.useLighting = false;
     material.emissive.set(0.42,0.48,0.44);
@@ -201,8 +229,13 @@ export async function buildProjectMap(app: pc.Application, base: GeoOrigin, conf
     child.addComponent('render', { meshInstances: [mi] });
     entity.addChild(child); nodes.set(kind, child);
   }
+  const warnings: string[] = [];
+  if (demFailed) warnings.push((demError instanceof Error ? demError.message : '地形高程加载失败') + '（已按平面显示）');
+  if (labelsFailed) warnings.push('注记瓦片加载失败');
   app.root.addChild(entity);
   return { entity, radius: mesh.aabb.center.length() + mesh.aabb.halfExtents.length(),
+    warning: warnings.join('；'),
+    demLoaded: config.dem && !demFailed,
     groundHeight(lon:number,lat:number) {
       const rad=lat*Math.PI/180;
       const u=((lon+180)/360*n-left)*steps/cols;

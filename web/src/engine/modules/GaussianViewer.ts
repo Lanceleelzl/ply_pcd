@@ -105,7 +105,7 @@ export class GaussianViewer {
       this.mapViewKey = key;
       if (first && !this.framedModel) this.fit();
       else this.scene.camera.camera!.farClip = Math.max(this.scene.camera.camera!.farClip, next.radius * 4);
-      report('当前瓦片层级 ' + window.z);
+      report(next.warning ? `${next.warning} · 当前瓦片层级 ${window.z}` : '当前瓦片层级 ' + window.z);
     } catch (error) {
       if (!request.signal.aborted) { report(String(error)); throw error; }
     } finally { if (!pending) request.abort(); }

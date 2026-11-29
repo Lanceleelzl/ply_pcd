@@ -12,7 +12,11 @@ export async function tiandituHeights(points: number[][], zoom: number, key: str
     let tile = tiles.get(id);
     if (!tile) {
       const params = new URLSearchParams({T:'elv_c', x:String(x), y:String(y), l:String(level), tk:key});
-      tile = fetch('https://t0.tianditu.gov.cn/mapservice/swdx?' + params, {signal}).then(async response => {
+      tile = fetch('https://t0.tianditu.gov.cn/mapservice/swdx?' + params, {
+        signal,
+        credentials: 'omit',
+        referrerPolicy: 'strict-origin-when-cross-origin',
+      }).then(async response => {
         if (!response.ok) throw Error('天地图 DEM 请求失败，请检查服务授权');
         const data = unzlibSync(new Uint8Array(await response.arrayBuffer()));
         if (![45000,90000].includes(data.byteLength)) throw Error('天地图 DEM 瓦片格式异常');
