@@ -21,12 +21,13 @@ from urllib.parse import quote
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pyproj import CRS, Transformer
-from pyproj.exceptions import CRSError
+from pyproj.exceptions import CRSError, ProjError
 
 from service.auth import authorize_resource, current_principal
 from service.dataset_formats import DatasetFormatError, probe_dataset, validate_streamed_sog_directory
 from service.dataset_preparation import _safe_extract
 from service.gaussian_merge import merge_level, read_layout, rotate_point, validate_regions, model_transform, scene_vector, file_vector, registration_components, apply_registration
+from service.merge_reprojection import projection, reproject_lod
 from service.ply_coordinates import read_ply_coordinates
 from service.storage import read_status, workspace_id, write_status
 from service.streaming_zip import directory_zip_metadata, stream_directory_zip
@@ -385,16 +386,19 @@ def create_merge_router(tasks: MergeTasks) -> APIRouter:
     router = APIRouter(prefix="/api/v2/gaussian-merges")
 
     @router.get("/coordinate-preview")
-    def coordinate_preview(epsg: int, x: float, y: float, z: float) -> dict:
+    def coordinate_preview(epsg: int, x: float, y: float, z: float, target_epsg: int | None = None) -> dict:
         try:
             crs = CRS.from_epsg(epsg)
             if not crs.is_projected or not all(math.isfinite(value) for value in (x, y, z)):
                 raise ValueError("模型原点坐标无效")
+            if target_epsg is not None:
+                east, north = (x, y) if target_epsg == epsg else projection(str(epsg), str(target_epsg)).transform(x, y, errcheck=True)
+                return {"projected": [east, north, z]}
             lon, lat = Transformer.from_crs(crs, 4326, always_xy=True).transform(x, y)
             if not all(math.isfinite(value) for value in (lon, lat)) or not -180 <= lon <= 180 or not -90 <= lat <= 90:
                 raise ValueError("投影坐标无法转换为有效经纬度")
             return {"wgs84": [lon, lat, z]}
-        except (ValueError, CRSError) as error:
+        except (ValueError, ProjError) as error:
             raise HTTPException(status_code=422, detail=str(error)) from error
 
     @router.post("/coordinates/convert")
@@ -531,13 +535,41 @@ def create_merge_router(tasks: MergeTasks) -> APIRouter:
                 if any(item.fields != layouts[0].fields for item in layouts):
                     raise ValueError("对应 LOD 的 Gaussian 属性结构不一致")
             known = {model["epsg"] for model in status["models"] if model["offset"] is not None}
-            if len(known) > 1:
-                raise ValueError("已确认模型的 EPSG 不一致")
-            if known and not CRS.from_epsg(int(next(iter(known)))).is_projected:
+            if any(not CRS.from_epsg(code).is_projected for code in known):
                 raise ValueError("已确认 EPSG 必须是投影坐标系")
+            target = status["models"][target_model]
+            if len(known) > 1 and not target["epsg"]:
+                raise ValueError("请先指定目标模型的投影 EPSG 和原点")
+            conversions = []
+            for index, model in enumerate(status["models"]):
+                if not target["epsg"] or not model["epsg"] or model["epsg"] == target["epsg"]:
+                    continue
+                supplied = coordinate_inputs[index] if coordinate_inputs else {}
+                if supplied.get("convert_to") != target["epsg"]:
+                    raise ValueError("模型 EPSG 不一致，请确认自动转换到目标 EPSG")
+                settings = supplied.get("source_settings", {})
+                if not isinstance(settings, dict):
+                    raise ValueError("源模型轴向和单位无效")
+                model_transform(settings)
+                transform = projection(model["epsg"], target["epsg"])
+                projected = [*transform.transform(*model["offset"][:2], errcheck=True), model["offset"][2]]
+                conversions.append((index, model, settings, transform, projected))
+            for index, model, settings, transform, projected in conversions:
+                model["source_geography"] = {"epsg": model["epsg"], "offset": model["offset"], "settings": settings}
+                for level in model["lods"]:
+                    source = directory / level["path"]
+                    output = source.with_suffix(".projected.ply")
+                    size, digest = await asyncio.to_thread(reproject_lod, source, output, transform,
+                                                           model["offset"], projected, target["epsg"], settings)
+                    level.update(source_path=level["path"], path=output.relative_to(directory).as_posix(),
+                                 bytes=size, sha256=digest)
+                model.update(epsg=target["epsg"], offset=projected)
+                model.pop("stream_path", None)
+                model.pop("stream_entrypoint", None)
             write_status(directory, status)
             return status
-        except (OSError, ValueError, DatasetFormatError) as error:
+        except (OSError, ValueError, ProjError, OverflowError, struct.error, DatasetFormatError) as error:
+            shutil.rmtree(directory)
             raise HTTPException(status_code=400, detail=str(error)) from error
 
     @router.get("")

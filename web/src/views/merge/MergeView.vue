@@ -22,7 +22,9 @@ const coordinates = ref<ModelCoordinates[]>([
   { epsg: '', offset: ['', '', ''], confirmed: false },
   { epsg: '', offset: ['', '', ''], confirmed: false },
 ]);
-const coordinateWgs84 = ref<(number[] | null)[]>([null, null]);
+const targetModel = ref(0);
+const approved = ref<Record<number, string>>({});
+const coordinateProjected = ref<(number[] | null)[]>([null, null]);
 const coordinatePreviewError = ref<string[]>(['', '']);
 let coordinatePreviewTimer: ReturnType<typeof setTimeout> | undefined;
 let coordinatePreviewVersion = 0;
@@ -30,26 +32,34 @@ function coordinateComplete(item: ModelCoordinates): boolean {
   return /^\d{1,6}$/.test(item.epsg) && Number(item.epsg) > 0 &&
     item.offset.every(value => value.trim() !== '' && Number.isFinite(Number(value)));
 }
-watch(coordinates, () => {
+function mismatch(index: number) {
+  const target = coordinates.value[targetModel.value];
+  const source = coordinates.value[index];
+  return target && coordinateComplete(target) && coordinateComplete(source) && source.epsg !== target.epsg;
+}
+function approvalKey(index: number) {
+  return JSON.stringify([targetModel.value, coordinates.value[targetModel.value], coordinates.value[index]]);
+}
+const previewRetry = ref(0);
+watch([coordinates, targetModel, previewRetry], () => {
   const version = ++coordinatePreviewVersion;
   if (coordinatePreviewTimer) clearTimeout(coordinatePreviewTimer);
-  coordinateWgs84.value = coordinates.value.map(() => null);
+  coordinateProjected.value = coordinates.value.map(() => null);
   coordinatePreviewError.value = coordinates.value.map(() => '');
   coordinatePreviewTimer = setTimeout(async () => {
     await Promise.all(coordinates.value.map(async (item, index) => {
       if (!coordinateComplete(item)) return;
       try {
-        const result = await previewMergeCoordinates(item.epsg, item.offset);
-        if (version === coordinatePreviewVersion) coordinateWgs84.value[index] = result;
+        const result = await previewMergeCoordinates(item.epsg, item.offset, mismatch(index) ? coordinates.value[targetModel.value].epsg : item.epsg);
+        if (version === coordinatePreviewVersion) coordinateProjected.value[index] = result;
       } catch (error) {
         if (version === coordinatePreviewVersion) coordinatePreviewError.value[index] =
-          String(error).includes('合并任务不存在') ? '坐标换算服务尚未更新，请重启本地服务' :
-            '坐标换算失败，请检查 EPSG 与投影坐标';
+          error instanceof Error ? error.message : '坐标换算失败，请检查 EPSG 与投影坐标';
       }
     }));
   }, 300);
 }, { deep: true });
-const targetModel = ref(0);
+
 const task = ref<MergeTask | null>(null);
 const sceneViewport = ref<InstanceType<typeof MergeViewport> | null>(null);
 const history = ref<MergeTask[]>([]);
@@ -316,10 +326,12 @@ const preflightError = computed(() => {
   if (coordinates.value.some(item => (item.epsg !== '' || item.offset.some(value => value !== '')) && !coordinateComplete(item)))
     return '模型原点须填写有效 EPSG 和完整 XYZ；未知时全部留空';
   if (coordinatePreviewError.value.some(Boolean)) return '请检查模型原点的 EPSG 与投影坐标';
-  if (coordinates.value.some((item, index) => coordinateComplete(item) && !coordinateWgs84.value[index]))
+  if (coordinates.value.some((item, index) => coordinateComplete(item) && !coordinateProjected.value[index]))
     return '正在转换模型原点坐标';
   const known = coordinates.value.filter(coordinateComplete).map(item => item.epsg);
-  if (new Set(known).size > 1) return '模型原点的 EPSG 不一致';
+  if (new Set(known).size > 1 && !coordinateComplete(coordinates.value[targetModel.value])) return '请先填写目标模型的 EPSG 和原点';
+  if (coordinates.value.some((_, index) => mismatch(index) && approved.value[index] !== approvalKey(index)))
+    return '请确认不同 EPSG 的模型自动转换到目标坐标系';
   return '';
 });
 function displayOffset(offset: number[] | null): string {
@@ -567,6 +579,8 @@ function finishPolygon() {
   undoVertices.length = 0; redoVertices.length = 0;
 }
 async function choose(model: number, event: Event) {
+  if (model === targetModel.value) approved.value = {};
+  else delete approved.value[model];
   inputs.value[model] = Array.from((event.target as HTMLInputElement).files ?? [])
     .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
   headers.value[model] = [];
@@ -642,7 +656,8 @@ async function create() {
   createPhase.value = 'preparing'; uploadLoaded.value = 0; uploadTotal.value = null;
   try {
     const created = await createMerge(workspace.workspaceId, inputs.value,
-      targetModel.value, coordinates.value.map(item => ({ ...item, confirmed: coordinateComplete(item) })), progress => {
+      targetModel.value, coordinates.value.map((item, index) => ({ ...item, confirmed: coordinateComplete(item),
+        convert_to: mismatch(index) && approved.value[index] === approvalKey(index) ? coordinates.value[targetModel.value].epsg : undefined })), progress => {
         if (progress.phase === 'processing') createPhase.value = 'processing';
         else {
           createPhase.value = 'uploading';
@@ -752,7 +767,7 @@ async function swapDirection() {
   selectedModel.value = -1;
   if (task.value) await save();
 }
-watch(targetModel, () => { selectedModel.value = -1; });
+watch(targetModel, () => { approved.value = {}; selectedModel.value = -1; });
 watch(() => route.params.taskId, () => { void refresh(); });
 onMounted(() => { window.addEventListener('keydown', onDrawingKey); void refresh(); timer = setInterval(() => {
   if (task.value && (['queued', 'running', 'cancelling'].includes(task.value.merge_status) ||
@@ -794,17 +809,24 @@ onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); if (tim
           <p v-if="headers[model].some(header => header.epsg !== headers[model][0].epsg ||
             header.offset.some((value, axis) => value !== headers[model][0].offset[axis]))" class="coordinate-warning">
             此模型各 LOD 的预读坐标不一致，请核实后填写模型原点。</p>
-          <p class="coordinate-title">模型原点坐标</p>
-          <div class="coordinate-origin-grid"><div class="coordinate-fields"><label>EPSG<input v-model.trim="coordinates[model].epsg" inputmode="numeric" placeholder="可留空"></label>
+          <div class="coordinate-origin-grid"><div class="coordinate-fields">
+            <strong class="coordinate-title">模型原点坐标</strong>
+            <label>EPSG<input v-model.trim="coordinates[model].epsg" inputmode="numeric" placeholder="可留空"></label>
             <label v-for="(axis, index) in 'xyz'" :key="axis">{{ ['东 X', '北 Y', '高 Z'][index] }}
               <input v-model.trim="coordinates[model].offset[index]" inputmode="decimal" placeholder="可留空"></label></div>
-            <div class="coordinate-wgs84"><span>WGS84 经纬度</span>
-              <template v-if="coordinateWgs84[model]"><span>经度 {{ coordinateWgs84[model]![0].toFixed(10) }}°</span>
-                <span>纬度 {{ coordinateWgs84[model]![1].toFixed(10) }}°</span>
-                <span>高度 {{ coordinateWgs84[model]![2].toFixed(4) }} m</span></template>
-              <span v-else-if="coordinatePreviewError[model]" class="coordinate-warning">{{ coordinatePreviewError[model] }}</span>
-              <span v-else>填写完整投影坐标后显示</span>
-            </div></div>
+            <div v-if="mismatch(model)" class="coordinate-conversion">
+              <strong>EPSG 不一致：{{ coordinates[model].epsg }} → {{ coordinates[targetModel].epsg }}</strong>
+              <span>目标投影原点（东／北／高）：{{ coordinateProjected[model] ? displayOffset(coordinateProjected[model]) + ' m' : '等待坐标预览' }}</span>
+              <label>源文件坐标<select :value="coordinates[model].source_settings?.axes?.[1] ?? 2"
+                @change="coordinates[model].source_settings = { ...coordinates[model].source_settings, axes: Number(($event.target as HTMLSelectElement).value) === 2 ? [1,2,3] : [1,-3,2] }">
+                <option :value="2">＋Z 向上</option><option :value="-3">＋Y 向上</option></select></label>
+              <label>源文件单位<select :value="coordinates[model].source_settings?.unit ?? 'm'"
+                @change="coordinates[model].source_settings = { ...coordinates[model].source_settings, unit: ($event.target as HTMLSelectElement).value as MergeModelSetting['unit'] }">
+                <option value="m">米</option><option value="cm">厘米</option><option value="mm">毫米</option></select></label>
+              <button type="button" :disabled="!coordinateProjected[model] || approved[model] === approvalKey(model)"
+                @click="approved[model] = approvalKey(model)">{{ approved[model] === approvalKey(model) ? '已确认自动转换' : '确认自动转换到目标坐标系' }}</button>
+            </div><div v-if="coordinatePreviewError[model]" class="coordinate-warning">{{ coordinatePreviewError[model] }}
+              <button type="button" @click="previewRetry++">重试坐标预览</button></div></div>
         </div></div>
       </div></div>
       <div class="merge-create-footer"><div class="merge-model-controls">
@@ -837,6 +859,7 @@ onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); if (tim
             <label>上方向<select :value="modelSettings[index].axes[1] === -3 ? 'y' : 'z'" @change="modelSettings[index].axes = ($event.target as HTMLSelectElement).value === 'y' ? [1, -3, 2] : [1, 2, 3]; changeModelRule(index)">
               <option value="z">＋Z 向上</option><option value="y">＋Y 向上</option></select></label>
           </div>
+          <p v-if="model.source_geography">已由 EPSG:{{ model.source_geography.epsg }} 转为 EPSG:{{ model.epsg }}（米，＋Z 向上）</p>
           <p v-if="index !== targetModel">EPSG:{{ model.epsg || '未知' }}；投影原点：{{ displayOffset(model.offset) }}；{{ model.lods.length }} 层</p>
           <div v-if="index === targetModel" class="target-origin" @click.stop>
             <label>EPSG<input v-model.trim="originEpsg" inputmode="numeric" placeholder="投影 EPSG"></label>
@@ -1134,11 +1157,14 @@ a { color: #78d6b8; } .merge-workspace { display: grid; grid-template-columns: m
 .coordinate-table-scroll { max-width: 100%; overflow-x: auto; }
 .coordinate-preview table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .coordinate-preview th, .coordinate-preview td { padding: 6px; border-bottom: 1px solid #385574; text-align: left; white-space: nowrap; }
-.coordinate-title { margin: 14px 0 6px; font-weight: 600; }
-.coordinate-origin-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 16px; }
+.coordinate-origin-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 16px; margin-top: 14px; }
 .coordinate-fields { display: grid; gap: 2px; }
-.coordinate-wgs84 { display: grid; gap: 11px; padding: 8px 0; font-size: 13px; }
-.coordinate-wgs84 span:first-child { font-weight: 600; }
+.coordinate-origin-grid > .coordinate-fields, .coordinate-conversion { display: grid; grid-row: span 5; grid-template-rows: subgrid; align-items: center; min-width: 0; }
+.model-input .coordinate-title { color: inherit; }
+.coordinate-conversion { font-size: 13px; }
+.model-input .coordinate-conversion label { display: grid; grid-template-columns: max-content minmax(0, 1fr); align-items: center; gap: 8px; margin: 0; }
+.coordinate-conversion select, .coordinate-conversion button { box-sizing: border-box; width: 100%; margin: 2px 0; }
+.coordinate-origin-grid > .coordinate-warning { grid-column: 1 / -1; }
 .coordinate-warning { color: #ffbd80; }
 .model-input strong { color: #ff9b91; }
 button, select, input { margin: 5px; padding: 7px; color: #edf5ff; background: #122238; border: 1px solid #385574; border-radius: 6px; }

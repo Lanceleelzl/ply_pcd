@@ -4,11 +4,11 @@ export type RegionAction = 'none' | 'remove_inside' | 'remove_outside';
 export type Region = { kind: 'per_model'; actions: RegionAction[]; polygon: [number, number][] };
 export type LegacyRegion = { kind: 'keep' | 'remove'; model: number; polygon: [number, number][] }
   | { kind: 'clip' | 'select'; models: number[]; side: 'inside' | 'outside'; polygon: [number, number][] };
-export type ModelCoordinates = { epsg: string; offset: [string, string, string]; confirmed: boolean };
+export type ModelCoordinates = { epsg: string; offset: [string, string, string]; confirmed: boolean; convert_to?: string; source_settings?: Partial<MergeModelSetting> };
 export type MergeModelSetting = { axes: number[]; unit: 'm' | 'cm' | 'mm'; scale: number; confirmed: boolean };
 export type MergeTask = {
   task_id: string; created_at_unix?: number; updated_at_unix?: number;
-  models: ({ lods: { name: string; count: number }[]; epsg: string; offset: number[] | null; source?: string; correction: number[]; rotation?: number[]; registration_matrix?: number[][] | null } & Partial<MergeModelSetting>)[];
+  models: ({ lods: { name: string; count: number }[]; epsg: string; offset: number[] | null; source?: string; source_geography?: { epsg: string }; correction: number[]; rotation?: number[]; registration_matrix?: number[][] | null } & Partial<MergeModelSetting>)[];
   regions: (Region | LegacyRegion)[]; axes: number[]; units_confirmed: boolean; target_model?: number;
   merge_status: string; merge_error?: string; cache_status: string; cache_error?: string;
   cache_url?: string | null;
@@ -22,10 +22,12 @@ export type MergeOrigin = { epsg: string; projected: number[] | null; wgs84: num
 export type MergeUploadProgress = { phase: 'upload'; loaded: number; total: number | null } | { phase: 'processing' };
 export type MergeDownloadProgress = { phase: 'downloading' | 'saving'; received: number; total: number | null };
 
-export async function previewMergeCoordinates(epsg: string, offset: string[]): Promise<number[]> {
-  const query = new URLSearchParams({ epsg, x: offset[0], y: offset[1], z: offset[2] });
-  const result = await json<{ wgs84: number[] }>(await apiFetch(`/api/v2/gaussian-merges/coordinate-preview?${query}`));
-  return result.wgs84;
+export async function previewMergeCoordinates(epsg: string, offset: string[], target: string): Promise<number[]> {
+  const query = new URLSearchParams({ epsg, target_epsg: target, x: offset[0], y: offset[1], z: offset[2] });
+  const result = await json<{ projected: number[] }>(await apiFetch(`/api/v2/gaussian-merges/coordinate-preview?${query}`));
+  if (!Array.isArray(result.projected) || result.projected.length !== 3 || !result.projected.every(Number.isFinite))
+    throw new Error('坐标预览接口未返回目标投影坐标，请重启本地服务后重试');
+  return result.projected;
 }
 
 export async function convertMergeCoordinates(epsg: string, mode: 'projected' | 'wgs84',

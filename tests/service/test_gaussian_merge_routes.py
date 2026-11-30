@@ -66,6 +66,44 @@ class MergeRouteTest(unittest.IsolatedAsyncioTestCase):
         self.tasks.recover()
         self.assertNotIn(task_id, self.tasks.running)
 
+    async def test_confirmed_projection_uses_target_for_preview_and_download(self):
+        from pyproj import Transformer
+        target = [553256.282, 3076578.352, 17.]
+        src_x, src_y = Transformer.from_crs(4549, 32651, always_xy=True).transform(*target[:2])
+        source = [src_x, src_y, 30.]
+        coords = [dict(confirmed=True, epsg="4549", offset=target),
+                  dict(confirmed=True, epsg="32651", offset=source)]
+        async def create(target_model=0):
+            files = [gaussian("target.ply", 0), gaussian("source.ply", 0, point=(130, 90, 2))]
+            return await self.routes["create_merge"](str(uuid.uuid4()), "[1,1]", files, target_model, json.dumps(coords))
+        with self.assertRaisesRegex(HTTPException, "确认"):
+            await create()
+        coords[1]["convert_to"] = "4549"
+        with self.assertRaisesRegex(HTTPException, "确认"):
+            await create(1)
+        task = await create()
+        task_id = task["task_id"]
+        transform = Transformer.from_crs(32651, 4549, always_xy=True)
+        origin = self.routes["coordinate_preview"](32651, *source, 4549)["projected"]
+        self.assertEqual(origin, task["models"][1]["offset"])
+        expected_x, expected_y = transform.transform(src_x + 130, src_y + 90)
+        expected = [expected_x - target[0], expected_y - target[1], 15.]
+        preview = await self.routes["preview"](task_id)
+        for actual, wanted in zip(preview["models"][1][0], expected):
+            self.assertAlmostEqual(actual, wanted, places=4)
+        self.routes["save_regions"](task_id, {"axes": [1, 2, 3], "units_confirmed": True,
+                                              "corrections": [[0, 0, 0]] * 2, "regions": []})
+        await self.routes["start_merge"](task_id)
+        await self.tasks.running[task_id]
+        result = read_layout(Path(self.routes["download_merged_lod"](task_id, 0).path))
+        self.assertEqual((result.epsg, result.offset, result.count), ("4549", tuple(target), 2))
+        with result.path.open("rb") as f:
+            f.seek(result.data_start + result.stride)
+            row = struct.unpack("<14f", f.read(result.stride))
+        for actual, wanted in zip(row[:3], expected):
+            self.assertAlmostEqual(actual, wanted, places=4)
+        self.assertGreater(abs(row[-1]), 0.001)
+
     async def test_coordinate_preview_converts_projected_origin(self):
         preview = self.routes["coordinate_preview"](32651, 500000, 0, 13.5)
         self.assertAlmostEqual(preview["wgs84"][0], 123, places=7)
