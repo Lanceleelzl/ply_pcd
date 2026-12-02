@@ -1,6 +1,6 @@
 {
   "name": "ply-pcd-registration-service",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "license": "GPL-3.0-or-later",
@@ -18,6 +18,7 @@
     "build": "pnpm run build:native && pnpm run build:web",
     "build:native": "node scripts/local-runtime.mjs build-native",
     "build:web": "vite build --config web/vite.config.ts",
+    "package:portable": "node scripts/package-portable.mjs",
     "typecheck:web": "vue-tsc --noEmit -p web/tsconfig.json",
     "test": "node scripts/local-runtime.mjs test",
     "test:service": "node scripts/local-runtime.mjs test-service",
@@ -37,7 +38,8 @@
     "proj4": "2.23.0",
     "shpjs": "6.2.0",
     "vue": "3.5.42",
-    "vue-router": "4.6.4"
+    "vue-router": "4.6.4",
+    "web-ifc": "0.0.81"
   },
   "devDependencies": {
     "@types/node": "^26.2.0",

@@ -28,7 +28,10 @@ export class InputController {
       }
       if (delegate.navigationBlocked?.(event)) return;
       if (event.button === 0) navigation = delegate.orbitEnabled?.() === false ? 'pan' : 'orbit';
-      else if (event.button === 1 || event.button === 2) navigation = 'pan';
+      else if (event.button === 1 || event.button === 2) {
+        if (event.button === 1) event.preventDefault();
+        navigation = 'pan';
+      }
       else return;
       lastX = event.clientX;
       lastY = event.clientY;
@@ -44,13 +47,22 @@ export class InputController {
       const dy = event.clientY - lastY;
       lastX = event.clientX;
       lastY = event.clientY;
-      if (navigation === 'orbit') camera.orbitByPixels(dx, dy);
-      else camera.panByPixels(dx, dy);
+      if (navigation === 'orbit') {
+        camera.orbitByPixels(dx, dy);
+        delegate.onOrbit?.();
+      } else camera.panByPixels(dx, dy);
     }, { signal });
     canvas.addEventListener('wheel', event => {
       event.preventDefault();
       delegate.wheel?.(event);
-      if (!delegate.dragBlocked?.()) camera.zoom(event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1));
+      if (!delegate.dragBlocked?.()) {
+        const raw = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1);
+        const clamped = Math.max(-140, Math.min(140, raw));
+        const mod = event.shiftKey ? 2.5 : event.altKey ? 0.25 : 1;
+        const delta = clamped * mod;
+        if (delegate.dolly) delegate.dolly(delta);
+        else camera.zoom(delta);
+      }
     }, { passive: false, signal });
   }
 

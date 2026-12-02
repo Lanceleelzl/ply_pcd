@@ -4,6 +4,7 @@ import { invertAffine, transformParametersMatrix, transformXYZ, type TransformPa
 import { loadPreview } from '../../point-cloud';
 import { SingleModelEngine } from '../../engine/core/SingleModelEngine';
 import CoordinateQueryPanel from './CoordinateQueryPanel.vue';
+import ViewportWatermark from '../../components/ViewportWatermark.vue';
 
 const props = defineProps<{ taskId: string; url: string; origin: XYZ; transform: TransformParameters;
   originalUrl?: string; originalFilename?: string; cacheUrl?: string;
@@ -202,13 +203,14 @@ onUnmounted(() => { toolbarObserver.disconnect(); controller?.abort(); engine?.d
       </div>
     </section>
     <section v-show="query" class="floating-panel coordinate-result"><header><h3>坐标查询</h3><button @click="toggleQuery" aria-label="关闭坐标查询">×</button></header><CoordinateQueryPanel :task-id="taskId" :picking="picking" :reference-editing="referenceEditing" :selection-serial="selectionSerial" :transform="transform" v-model:point="picked" @pick="togglePicking" @locate="locate" @rotate="rotate" @north="northView" @notify="emit('notify', $event)" /></section>
+    <ViewportWatermark module="streaming" :bottom-offset="10" :right-offset="12" />
   </div>
 </template>
 
 <style scoped>
 .viewport { position: relative; width: 100%; height: 100%; min-height: 0; overflow: hidden; background: #09121d; }
 .scene-axis-label { position: absolute; transform: translate(8px, -50%); padding: 2px 4px; border-radius: 3px; background: #09121dc9; font: 12px ui-monospace, Consolas, monospace; pointer-events: none; }
-.scene-origin-info { position: absolute; bottom: 12px; right: 12px; padding: 6px 10px; border: 1px solid #3a4c63; border-radius: 6px; background: #0d1724e8; color: #adbed2; font-size: 12px; pointer-events: none; }
+.scene-origin-info { position: absolute; bottom: 38px; right: 12px; padding: 6px 10px; border: 1px solid #3a4c63; border-radius: 6px; background: #0d1724e8; color: #adbed2; font-size: 12px; pointer-events: none; }
 .capture-marker { position: absolute; width: 14px; height: 14px; box-sizing: border-box; border: 2px solid #6fffd0; border-radius: 50%; background: #09291cb3; box-shadow: 0 0 0 2px #08111d, 0 0 12px #6fffd0; transform: translate(-50%, -50%); pointer-events: none; }
 canvas { width: 100%; height: 100%; display: block; }
 .scene-toolbar { position: absolute; top: 12px; left: 12px; right: 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px; border: 1px solid #3a4c63; border-radius: 10px; background: #0d1724e8; width: fit-content; max-width: calc(100% - 36px); }

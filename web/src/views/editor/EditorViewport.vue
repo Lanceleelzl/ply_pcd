@@ -1,24 +1,28 @@
 <script setup lang="ts">
 import * as pc from 'playcanvas';
-import { onUnmounted, ref, watch } from 'vue';
+import { onUnmounted, ref, shallowRef, watch } from 'vue';
 import type { XYZ } from '../../coordinate-math';
-import type { EditorDisplayClip, EditorRule, EditorTransform } from '../../api/gaussian-editor-api';
+import type { EditorGeography, EditorDisplayClip, EditorRule, EditorTransform } from '../../api/gaussian-editor-api';
 import { loadPreview } from '../../point-cloud';
 import { SingleModelEngine } from '../../engine/core/SingleModelEngine';
-import { keepsEditorPoint } from './editor-rule-preview';
+import EditorReferences from './EditorReferences.vue';
+import ViewportWatermark from '../../components/ViewportWatermark.vue';
+import { activePreviewRules, containsEditorRule, keepsEditorPoint } from './editor-rule-preview';
 import { clipToLocal, clipToScene } from './editor-clip-coordinates';
 import { clipSegmentToNearPlane, projectedSegmentPoint, projectVisiblePoint } from './editor-boundary-projection';
 
 const props = defineProps<{ previewUrl: string; gaussianUrl?: string | null; filename: string; gaussianLod?: number;
-  adaptiveLodPreview?: boolean;
+  adaptiveLodPreview?: boolean; geography?: EditorGeography;
   origin: XYZ; pointCount?: number; lodLabel: string; previewLodLabel: string; previewPointCount?: number;
   transform: EditorTransform; largeOriginalBytes?: number;
   largeOriginalCount?: number;
-  rules: EditorRule[]; polygonDraft: [number, number][]; editingPolygonIndex?: number | null;
+  rules: EditorRule[]; previewRules?: boolean; selectedRuleIndex?: number | null; polygonDraft: [number, number][]; editingPolygonIndex?: number | null;
   snappingPolygon?: boolean; drawingPolygon?: boolean; drawingRectangle?: boolean; editingVolumeIndex?: number | null;
-  clipEditing?: boolean;
+  clipEditing?: boolean; pickingPoint?: boolean;
   clip: EditorDisplayClip }>();
 const emit = defineEmits<{ pick: [point: XYZ]; pickPolygon: [point: [number, number]];
+  closePolygon: []; finishEditing: []; selectRule: [index: number | null]; editRule: [index: number];
+  pickingChanged: [active: boolean];
   insertVertex: [index: number, point: [number, number]];
   notify: [message: string]; clearNotify: [message: string]; moveVertex: [index: number, point: [number, number]];
   moveVolumeCenter: [point: [number, number]]; moveVolumeHeight: [height: number];
@@ -39,7 +43,6 @@ const loadingStage = ref('');
 const loadingSeconds = ref(0);
 const loaded = ref(false);
 const topView = ref(false);
-const query = ref(false);
 const fps = ref(0);
 const submittedSplats = ref(0);
 const allocatedVramMiB = ref(0);
@@ -48,9 +51,9 @@ let gaussianShownAt = 0;
 let slowFpsSamples = 0;
 const previewCount = ref<number | null>(null);
 const sampleCount = ref(0);
-const boundaryLines = ref<Array<{ key: string; points: string; action: 'keep' | 'remove'; draft: boolean; volume: boolean }>>([]);
+const boundaryLines = ref<Array<{ key: string; points: string; action: 'keep' | 'remove'; draft: boolean; volume: boolean; selected: boolean }>>([]);
 const vertexHandles = ref<Array<{ index: number; x: number; y: number }>>([]);
-const snapHint = ref<{ x: number; y: number; kind: 'vertex' | 'midpoint' | 'edge' } | null>(null);
+const snapHint = ref<{ x: number; y: number; kind: 'vertex' | 'midpoint' | 'edge' | 'close' } | null>(null);
 const insertHint = ref<{ x: number; y: number } | null>(null);
 const volumeCenterHandle = ref<{ x: number; y: number } | null>(null);
 const volumeHeightHandle = ref<{ x: number; y: number } | null>(null);
@@ -60,6 +63,7 @@ const boxSizeHandles = ref<Array<{ axis: number; x: number; y: number }>>([]);
 const boxRotationHandles = ref<Array<{ axis: number; x: number; y: number }>>([]);
 const sceneSize = ref({ width: 1, height: 1 });
 let draggingVertex: number | null = null;
+let vertexDragStart: { index: number; x: number; y: number; moved: boolean } | null = null;
 let draggingVolume = false;
 let draggingHeight = false;
 let draggingRadius = false;
@@ -67,6 +71,7 @@ let draggingDepthRadius = false;
 let draggingBoxAxis: number | null = null;
 let draggingRotation: { axis: XYZ; reference: XYZ; center: XYZ; base: [number, number, number, number] } | null = null;
 let engine: SingleModelEngine | null = null;
+const referenceEngine = shallowRef<SingleModelEngine>();
 let aborter: AbortController | null = null;
 let statsTimer: ReturnType<typeof setInterval> | null = null;
 let boundaryFrame: pc.EventHandle | undefined;
@@ -75,6 +80,7 @@ let lastGaussianError = '';
 let displayGeneration = 0;
 let lastPointer: [number, number] | null = null;
 let polygonPointerDown: [number, number] | null = null;
+let rightClickDown: [number, number] | null = null;
 
 function hitDraftSegment(pointer: [number, number]) {
   if (props.editingPolygonIndex == null || props.polygonDraft.length < 3 || !engine) return null;
@@ -149,31 +155,155 @@ function snapPolygon(screenPoint: [number, number]): { point: [number, number]; 
   }
   return result;
 }
+function hitFirstDraftVertex(screenPoint: [number, number]): { x: number; y: number } | null {
+  if (!props.drawingPolygon || props.drawingRectangle || props.polygonDraft.length < 3) return null;
+  const first = vertexHandles.value.find(handle => handle.index === 0);
+  if (!first) return null;
+  return Math.hypot(screenPoint[0] - first.x, screenPoint[1] - first.y) <= 12 ? { x: first.x, y: first.y } : null;
+}
 function updateSnapHint(event: PointerEvent): void {
   if (!canvas.value || !props.snappingPolygon) { snapHint.value = null; insertHint.value = null; return; }
   const rect = canvas.value.getBoundingClientRect();
   lastPointer = [event.clientX - rect.left, event.clientY - rect.top];
+  const closeTarget = hitFirstDraftVertex(lastPointer);
+  if (closeTarget) {
+    snapHint.value = { x: closeTarget.x, y: closeTarget.y, kind: 'close' };
+    insertHint.value = null;
+    return;
+  }
   const candidate = props.drawingPolygon ? snapPolygon(lastPointer) : null;
   snapHint.value = candidate ? { x: candidate.x, y: candidate.y, kind: candidate.kind } : null;
   const segment = !props.drawingPolygon ? hitDraftSegment(lastPointer) : null;
   insertHint.value = segment ? { x: segment.x, y: segment.y } : null;
 }
+function screenToBoundaryPlane(screen: [number, number]): [number, number] | null {
+  if (!engine) return null;
+  const camera = engine.application.camera.camera;
+  if (!camera) return null;
+  const bounds = engine.scene.bounds(), origin = engine.scene.displayOrigin;
+  const z = (bounds.min.z + bounds.max.z) / 2;
+  const near = camera.screenToWorld(screen[0], screen[1], camera.nearClip);
+  const far = camera.screenToWorld(screen[0], screen[1], camera.farClip);
+  const delta = far.z - near.z;
+  if (Math.abs(delta) < 1e-8) return null;
+  const ratio = (z - near.z) / delta;
+  if (ratio < 0 || ratio > 1) return null;
+  return [near.x + (far.x - near.x) * ratio + origin[0],
+    near.y + (far.y - near.y) * ratio + origin[1]];
+}
+function polygonArea(points: [number, number][]): number {
+  let area = 0;
+  for (let index = 0; index < points.length; index++) {
+    const [x1, y1] = points[index], [x2, y2] = points[(index + 1) % points.length];
+    area += x1 * y2 - x2 * y1;
+  }
+  return Math.abs(area) / 2;
+}
+function hitRuleAtScreen(screen: [number, number]): number | null {
+  if (!engine || !props.rules.length) return null;
+  const camera = engine.application.camera.camera;
+  if (!camera) return null;
+  const bounds = engine.scene.bounds(), origin = engine.scene.displayOrigin;
+  const z = (bounds.min.z + bounds.max.z) / 2;
+  const planePoint = screenToBoundaryPlane(screen);
+  let bestIndex: number | null = null;
+  let bestScore = Infinity;
+  const project = (point: [number, number]): [number, number] => {
+    const projected = camera.worldToScreen(new pc.Vec3(point[0] - origin[0], point[1] - origin[1], z));
+    return [projected.x, projected.y];
+  };
+  const depth = (point: [number, number]) => camera.entity.forward.dot(
+    new pc.Vec3(point[0] - origin[0], point[1] - origin[1], z).sub(camera.entity.getPosition()));
+  props.rules.forEach((rule, index) => {
+    if (rule.type === 'polygon') {
+      if (planePoint && containsEditorRule(rule, [planePoint[0], planePoint[1], 0])) {
+        const area = polygonArea(rule.points);
+        if (area < bestScore) { bestScore = area; bestIndex = index; }
+        return;
+      }
+      for (let edge = 0; edge < rule.points.length; edge++) {
+        const a = rule.points[edge], b = rule.points[(edge + 1) % rule.points.length];
+        const segment = clipSegmentToNearPlane([a[0], a[1], 0], [b[0], b[1], 0], depth(a), depth(b), camera.nearClip);
+        if (!segment) continue;
+        const candidate = projectedSegmentPoint([segment[0][0], segment[0][1]], [segment[1][0], segment[1][1]], screen, project, 8);
+        if (candidate && candidate.distance < bestScore) { bestScore = candidate.distance; bestIndex = index; }
+      }
+    } else {
+      const worldCenter = new pc.Vec3(rule.center[0] - origin[0], rule.center[1] - origin[1], rule.center[2] - origin[2]);
+      const centerDepth = camera.entity.forward.dot(worldCenter.clone().sub(camera.entity.getPosition()));
+      if (centerDepth < camera.nearClip) return;
+      const projected = camera.worldToScreen(worldCenter);
+      const distance = Math.hypot(screen[0] - projected.x, screen[1] - projected.y);
+      if (distance <= 18 && distance < bestScore) { bestScore = distance; bestIndex = index; }
+    }
+  });
+  return bestIndex;
+}
+function handleRuleDblClick(event: MouseEvent): void {
+  if (props.drawingPolygon || props.pickingPoint || props.clipEditing || !canvas.value || !engine) return;
+  const rect = canvas.value.getBoundingClientRect();
+  const hit = hitRuleAtScreen([event.clientX - rect.left, event.clientY - rect.top]);
+  if (hit === null || hit === props.editingPolygonIndex || hit === props.editingVolumeIndex) return;
+  emit('editRule', hit);
+}
 function startPolygonPick(event: PointerEvent): void {
   updateSnapHint(event);
-  polygonPointerDown = props.snappingPolygon && (props.drawingPolygon || props.editingPolygonIndex != null)
-    && event.button === 0 && lastPointer ? [...lastPointer] : null;
+  if (!canvas.value) { polygonPointerDown = null; rightClickDown = null; return; }
+  const rect = canvas.value.getBoundingClientRect();
+  const pointer: [number, number] = [event.clientX - rect.left, event.clientY - rect.top];
+  if (event.button === 2) {
+    polygonPointerDown = null;
+    const editing = props.drawingPolygon || props.editingPolygonIndex != null || props.editingVolumeIndex != null;
+    rightClickDown = editing && !props.drawingRectangle ? pointer : null;
+    return;
+  }
+  rightClickDown = null;
+  if (event.button !== 0) { polygonPointerDown = null; return; }
+  const active = props.snappingPolygon && (props.drawingPolygon || props.editingPolygonIndex != null);
+  const selectable = !props.pickingPoint && !props.clipEditing && props.rules.length > 0;
+  polygonPointerDown = active || selectable ? pointer : null;
 }
 function finishPolygonPick(event: PointerEvent): void {
+  if (event.button === 2) {
+    const start = rightClickDown;
+    rightClickDown = null;
+    if (!start || !canvas.value || !engine) return;
+    const rect = canvas.value.getBoundingClientRect();
+    const screen: [number, number] = [event.clientX - rect.left, event.clientY - rect.top];
+    if (Math.hypot(screen[0] - start[0], screen[1] - start[1]) <= 4 && hitRuleAtScreen(screen) === null) {
+      snapHint.value = null;
+      insertHint.value = null;
+      emit('finishEditing');
+    }
+    return;
+  }
   const start = polygonPointerDown;
   polygonPointerDown = null;
-  if (!start || !props.snappingPolygon || !canvas.value || !engine) return;
+  if (!start || !canvas.value || !engine) return;
   const rect = canvas.value.getBoundingClientRect();
   const screen: [number, number] = [event.clientX - rect.left, event.clientY - rect.top];
   if (Math.hypot(screen[0] - start[0], screen[1] - start[1]) > 4) return;
   if (!props.drawingPolygon) {
-    const segment = hitDraftSegment(screen);
-    if (segment) emit('insertVertex', segment.index, segment.point);
+    if (props.snappingPolygon && props.editingPolygonIndex != null) {
+      const segment = hitDraftSegment(screen);
+      if (segment) {
+        emit('insertVertex', segment.index, segment.point);
+        insertHint.value = null;
+        return;
+      }
+    }
+    if (!props.pickingPoint && !props.clipEditing && props.rules.length) {
+      const hit = hitRuleAtScreen(screen);
+      if (hit !== null) emit('selectRule', hit);
+      else if (props.editingPolygonIndex == null && props.editingVolumeIndex == null) emit('selectRule', null);
+    }
     insertHint.value = null;
+    return;
+  }
+  if (!props.snappingPolygon) return;
+  if (hitFirstDraftVertex(screen)) {
+    snapHint.value = null;
+    emit('closePolygon');
     return;
   }
   const snapped = snapPolygon(screen);
@@ -228,9 +358,10 @@ function updateBoundaryLines(): void {
     project3d(vertices.map(([x, y]) => [x, y, z + origin[2]]), closed);
   const lines: typeof boundaryLines.value = [];
   props.rules.forEach((rule, index) => {
+    const selected = index === props.selectedRuleIndex || index === props.editingPolygonIndex || index === props.editingVolumeIndex;
     if (rule.type === 'polygon') {
       project2d(rule.points, true).forEach((points, segment) => lines.push({ key: `rule-${index}-${segment}`,
-        points, action: rule.action, draft: false, volume: false }));
+        points, action: rule.action, draft: false, volume: false, selected }));
     } else if (rule.type === 'sphere') {
       for (let plane = 0; plane < 3; plane++) {
         const points: XYZ[] = Array.from({ length: 32 }, (_, step) => {
@@ -241,7 +372,7 @@ function updateBoundaryLines(): void {
           return point;
         });
         project3d(points, true).forEach((points, segment) => lines.push({ key: `rule-${index}-circle-${plane}-${segment}`,
-          points, action: rule.action, draft: false, volume: true }));
+          points, action: rule.action, draft: false, volume: true, selected }));
       }
     } else {
       const corners: XYZ[] = Array.from({ length: 8 }, (_, corner) => {
@@ -253,12 +384,12 @@ function updateBoundaryLines(): void {
         if (corner & (1 << axis)) continue;
         project3d([corners[corner], corners[corner | (1 << axis)]]).forEach((points, segment) =>
           lines.push({ key: `rule-${index}-edge-${corner}-${axis}-${segment}`,
-            points, action: rule.action, draft: false, volume: true }));
+            points, action: rule.action, draft: false, volume: true, selected }));
       }
     }
   });
   if (props.polygonDraft.length) project2d(props.polygonDraft).forEach((points, segment) =>
-    lines.push({ key: `draft-${segment}`, points, action: 'keep', draft: true, volume: false }));
+    lines.push({ key: `draft-${segment}`, points, action: 'keep', draft: true, volume: false, selected: false }));
   const handles = props.polygonDraft.flatMap(([x, y], index) => {
     if (depth([x, y, z + origin[2]]) < component.nearClip) return [];
     const screen = component.worldToScreen(new pc.Vec3(x - origin[0], y - origin[1], z));
@@ -317,6 +448,10 @@ function updateBoundaryLines(): void {
 
 function moveVertex(event: PointerEvent): void {
   if (draggingVertex === null || !engine || !canvas.value) return;
+  if (vertexDragStart && !vertexDragStart.moved) {
+    if (Math.hypot(event.clientX - vertexDragStart.x, event.clientY - vertexDragStart.y) <= 4) return;
+    vertexDragStart.moved = true;
+  }
   const camera = engine.application.camera.camera;
   if (!camera) return;
   const bounds = engine.scene.bounds();
@@ -338,13 +473,22 @@ function moveVertex(event: PointerEvent): void {
 }
 function startVertexDrag(index: number, event: PointerEvent): void {
   draggingVertex = index;
+  vertexDragStart = { index, x: event.clientX, y: event.clientY, moved: false };
   (event.currentTarget as SVGCircleElement).setPointerCapture(event.pointerId);
   event.stopPropagation();
 }
 function endVertexDrag(event: PointerEvent): void {
+  const start = vertexDragStart;
   draggingVertex = null;
+  vertexDragStart = null;
   snapHint.value = null;
   (event.currentTarget as SVGCircleElement).releasePointerCapture(event.pointerId);
+  if (event.type === 'pointerup' && start && !start.moved && start.index === 0
+    && props.drawingPolygon && !props.drawingRectangle && props.polygonDraft.length >= 3) {
+    emit('closePolygon');
+    return;
+  }
+  applyRules();
 }
 function pointOnVolumePlane(event: PointerEvent): [number, number] | null {
   if (!engine || !canvas.value || props.editingVolumeIndex === null
@@ -400,6 +544,7 @@ function startVolumeDrag(event: PointerEvent): void {
 function endVolumeDrag(event: PointerEvent): void {
   draggingVolume = false;
   (event.currentTarget as SVGCircleElement).releasePointerCapture(event.pointerId);
+  applyRules();
 }
 function moveVolumeHeight(event: PointerEvent): void {
   if (!draggingHeight || props.editingVolumeIndex == null) return;
@@ -424,6 +569,7 @@ function startDepthRadiusDrag(event: PointerEvent): void {
 function endDepthRadiusDrag(event: PointerEvent): void {
   draggingDepthRadius = false;
   (event.currentTarget as SVGCircleElement).releasePointerCapture(event.pointerId);
+  applyRules();
 }
 function startHeightDrag(event: PointerEvent): void {
   draggingHeight = true;
@@ -433,6 +579,7 @@ function startHeightDrag(event: PointerEvent): void {
 function endHeightDrag(event: PointerEvent): void {
   draggingHeight = false;
   (event.currentTarget as SVGCircleElement).releasePointerCapture(event.pointerId);
+  applyRules();
 }
 function startRadiusDrag(event: PointerEvent): void {
   draggingRadius = true;
@@ -442,6 +589,7 @@ function startRadiusDrag(event: PointerEvent): void {
 function endRadiusDrag(event: PointerEvent): void {
   draggingRadius = false;
   (event.currentTarget as SVGCircleElement).releasePointerCapture(event.pointerId);
+  applyRules();
 }
 function moveBoxSize(event: PointerEvent): void {
   if (draggingBoxAxis === null || !engine || !canvas.value || props.editingVolumeIndex == null) return;
@@ -471,6 +619,7 @@ function startBoxSizeDrag(axis: number, event: PointerEvent): void {
 function endBoxSizeDrag(event: PointerEvent): void {
   draggingBoxAxis = null;
   (event.currentTarget as SVGCircleElement).releasePointerCapture(event.pointerId);
+  applyRules();
 }
 function startBoxRotation(axisIndex: number, event: PointerEvent): void {
   if (props.editingVolumeIndex == null) return;
@@ -518,6 +667,7 @@ function moveBoxRotation(event: PointerEvent): void {
 function endBoxRotation(event: PointerEvent): void {
   draggingRotation = null;
   (event.currentTarget as SVGCircleElement).releasePointerCapture(event.pointerId);
+  applyRules();
 }
 
 async function displayGaussian(): Promise<void> {
@@ -578,10 +728,10 @@ function toggleTop(): void {
   if (topView.value) engine?.northView([0, 0, 1], [0, 1, 0]);
   else engine?.perspectiveView();
 }
-function toggleQuery(): void {
-  query.value = !query.value;
-  engine?.setQueryEnabled(query.value && !props.drawingPolygon);
-  engine?.setQueryPicking(query.value && !props.drawingPolygon);
+function syncQueryState(): void {
+  const active = !!props.pickingPoint && !props.drawingPolygon && !props.clipEditing;
+  engine?.setQueryEnabled(active);
+  engine?.setQueryPicking(active);
 }
 function applyClip(): void {
   if (!engine) return;
@@ -594,33 +744,59 @@ function applyClip(): void {
     engine.setOriginPlane(plane, value.visible, value.visible ? value.side : 0);
   }
 }
-function applyRules(): void {
+let lastAppliedRulesKey = '';
+let ruleApplyTimer: ReturnType<typeof setTimeout> | null = null;
+function isDraggingBoundary(): boolean {
+  return draggingVertex !== null || draggingVolume || draggingHeight || draggingRadius
+    || draggingDepthRadius || draggingBoxAxis !== null || draggingRotation !== null;
+}
+function applyRules(force = false): void {
   if (!engine) return;
-  previewCount.value = engine.setPointRuleFilter(props.rules.length
-    ? point => keepsEditorPoint(props.rules, point) : null);
-  engine.gaussian.setEditorRules(props.rules, engine.scene.displayOrigin);
+  const active = activePreviewRules(props.rules, !!props.previewRules);
+  const key = JSON.stringify(active);
+  if (!force && key === lastAppliedRulesKey) return;
+  if (ruleApplyTimer) { clearTimeout(ruleApplyTimer); ruleApplyTimer = null; }
+  lastAppliedRulesKey = key;
+  previewCount.value = engine.setPointRuleFilter(active.length
+    ? point => keepsEditorPoint(active, point) : null);
+  engine.gaussian.setEditorRules(active, engine.scene.displayOrigin);
+}
+function scheduleApplyRules(): void {
+  if (!engine) return;
+  const active = activePreviewRules(props.rules, !!props.previewRules);
+  const key = JSON.stringify(active);
+  if (key === lastAppliedRulesKey) return;
+  if (!isDraggingBoundary()) {
+    applyRules();
+    return;
+  }
+  engine.gaussian.setEditorRules(active, engine.scene.displayOrigin);
+  if (ruleApplyTimer) return;
+  ruleApplyTimer = setTimeout(() => {
+    ruleApplyTimer = null;
+    applyRules();
+  }, 100);
 }
 watch(() => props.clip, applyClip, { deep: true });
 watch(() => props.clipEditing, value => {
-  if (value && query.value) {
-    query.value = false;
-    engine?.setQueryEnabled(false);
-    engine?.setQueryPicking(false);
-  }
+  if (value && props.pickingPoint) emit('pickingChanged', false);
+  syncQueryState();
   engine?.setClipHelpersVisible(!!value);
 });
-watch(() => JSON.stringify(props.rules), applyRules);
+watch(() => props.pickingPoint, syncQueryState);
+watch(() => JSON.stringify(activePreviewRules(props.rules, !!props.previewRules)), scheduleApplyRules);
 watch(() => props.snappingPolygon, value => { if (!value) { snapHint.value = null; insertHint.value = null; lastPointer = null; } });
 watch(() => props.drawingPolygon, value => {
   polygonPointerDown = null;
   if (!value) snapHint.value = null;
-  engine?.setQueryEnabled(query.value && !value);
-  engine?.setQueryPicking(query.value && !value);
+  if (value && props.pickingPoint) emit('pickingChanged', false);
+  syncQueryState();
 });
 
 watch([canvas, () => props.previewUrl], async ([element, url]) => {
   invalidateGaussianLoad();
   boundaryFrame?.off();
+  referenceEngine.value = undefined;
   aborter?.abort(); engine?.destroy(); engine = null; loaded.value = false; previewCount.value = null; sampleCount.value = 0;
   if (statsTimer) { clearInterval(statsTimer); statsTimer = null; }
   if (!element || !url) return;
@@ -633,7 +809,7 @@ watch([canvas, () => props.previewUrl], async ([element, url]) => {
       props.transform,
       point => {
         emit('pick', point);
-        if (query.value && !props.drawingPolygon) queueMicrotask(() => engine?.setQueryPicking(true));
+        emit('pickingChanged', false);
       },
       values => {
         const origin = engine?.scene.displayOrigin ?? [0, 0, 0];
@@ -644,12 +820,12 @@ watch([canvas, () => props.previewUrl], async ([element, url]) => {
           size: [...values.boxSize],
         });
       }, undefined, undefined, undefined, undefined, 'fly', 'editor');
+    referenceEngine.value = engine;
     engine.setClipRotationEnabled(false);
     engine.setClipHelpersVisible(!!props.clipEditing);
-    engine.setQueryEnabled(query.value && !props.drawingPolygon);
-    engine.setQueryPicking(query.value && !props.drawingPolygon);
+    syncQueryState();
     applyClip();
-    applyRules();
+    applyRules(true);
     statsTimer = setInterval(() => {
       const stats = engine?.application.app.stats;
       fps.value = Math.round(stats?.frame.fps ?? 0);
@@ -673,29 +849,34 @@ watch([canvas, () => props.previewUrl], async ([element, url]) => {
   }
 }, { immediate: true, flush: 'post' });
 watch([() => props.gaussianUrl, () => props.gaussianLod], () => { displayPoints(); });
-watch(() => JSON.stringify(props.transform), () => { engine?.applyTransform(props.transform); applyRules(); });
-onUnmounted(() => { invalidateGaussianLoad(); aborter?.abort(); boundaryFrame?.off(); engine?.destroy(); if (statsTimer) clearInterval(statsTimer); });
+watch(() => JSON.stringify(props.transform), () => { engine?.applyTransform(props.transform); applyRules(true); });
+onUnmounted(() => { if (ruleApplyTimer) clearTimeout(ruleApplyTimer); invalidateGaussianLoad(); aborter?.abort(); boundaryFrame?.off(); engine?.destroy(); if (statsTimer) clearInterval(statsTimer); });
 </script>
 
 <template>
   <div class="editor-scene">
     <canvas ref="canvas" tabindex="0" aria-label="高斯编辑三维场景" @pointerdown="startPolygonPick"
-      @pointerup="finishPolygonPick" @pointercancel="polygonPointerDown = null"
+      @pointerup="finishPolygonPick" @pointercancel="polygonPointerDown = null; rightClickDown = null" @dblclick="handleRuleDblClick"
       @pointermove="updateSnapHint" @pointerleave="snapHint = null; insertHint = null; lastPointer = null"></canvas>
     <svg class="editor-boundary-overlay" :viewBox="`0 0 ${sceneSize.width} ${sceneSize.height}`" aria-hidden="true">
       <polyline v-for="line in boundaryLines" :key="line.key" :points="line.points"
-        :class="[line.action, { draft: line.draft, volume: line.volume }]" />
-      <g v-if="snapHint" class="editor-snap-hint">
+        :class="[line.action, { draft: line.draft, volume: line.volume, selected: line.selected }]" />
+      <g v-if="snapHint" class="editor-snap-hint" :class="{ 'is-close': snapHint.kind === 'close' }">
         <rect v-if="snapHint.kind === 'vertex'" :x="snapHint.x - 6" :y="snapHint.y - 6" width="12" height="12" />
         <path v-else-if="snapHint.kind === 'midpoint'" :d="`M ${snapHint.x} ${snapHint.y - 7} L ${snapHint.x - 7} ${snapHint.y + 5} L ${snapHint.x + 7} ${snapHint.y + 5} Z`" />
+        <circle v-else-if="snapHint.kind === 'close'" :cx="snapHint.x" :cy="snapHint.y" r="10" />
         <circle v-else :cx="snapHint.x" :cy="snapHint.y" r="6" />
-        <text :x="snapHint.x + 11" :y="snapHint.y - 9">{{ { vertex: '端点', midpoint: '中点', edge: '边线' }[snapHint.kind] }}</text>
+        <text :x="snapHint.x + 11" :y="snapHint.y - 9">{{ { vertex: '端点', midpoint: '中点', edge: '边线', close: '点击闭合完成' }[snapHint.kind] }}</text>
       </g>
       <g v-if="insertHint" class="editor-insert-hint">
         <circle :cx="insertHint.x" :cy="insertHint.y" r="8" />
         <text :x="insertHint.x + 12" :y="insertHint.y - 10">＋ 点击添加点</text>
       </g>
-      <circle v-for="handle in vertexHandles" :key="handle.index" :cx="handle.x" :cy="handle.y" r="6"
+      <circle v-for="handle in vertexHandles" :key="handle.index"
+        :class="{ 'close-target': drawingPolygon && !drawingRectangle && polygonDraft.length >= 3 && handle.index === 0 }"
+        :cx="handle.x" :cy="handle.y" :r="drawingPolygon && !drawingRectangle && polygonDraft.length >= 3 && handle.index === 0 ? 7 : 6"
+        @pointerenter="drawingPolygon && !drawingRectangle && polygonDraft.length >= 3 && handle.index === 0 ? (snapHint = { x: handle.x, y: handle.y, kind: 'close' }) : undefined"
+        @pointerleave="snapHint?.kind === 'close' ? (snapHint = null) : undefined"
         @pointerdown="startVertexDrag(handle.index, $event)" @pointermove="moveVertex" @pointerup="endVertexDrag"
         @pointercancel="endVertexDrag" />
       <circle v-if="volumeCenterHandle" class="volume-center" :cx="volumeCenterHandle.x" :cy="volumeCenterHandle.y" r="9"
@@ -723,10 +904,10 @@ onUnmounted(() => { invalidateGaussianLoad(); aborter?.abort(); boundaryFrame?.o
       <slot name="level-tool" />
       <button type="button" @click="fit">适配视角</button>
       <button type="button" :class="{ active: topView }" @click="toggleTop">{{ topView ? '返回三维' : '俯视' }}</button>
-      <button type="button" :class="{ active: query }" @click="toggleQuery">场景取点</button>
       <button type="button" :disabled="!gaussianUrl || loading || (!!(largeOriginalBytes || largeOriginalCount) && !loaded)" @click="loaded ? displayPoints() : displayGaussian()">
         {{ loading ? '加载高斯中…' : loaded ? '中心点' : '显示高斯' }}
       </button>
+      <EditorReferences :engine="referenceEngine" :geography="geography" @notify="emit('notify', $event)" />
       <slot name="tools" />
     </div>
     <button class="editor-view-handle" type="button" title="俯视／三维视角" @click="toggleTop">
@@ -736,8 +917,9 @@ onUnmounted(() => { invalidateGaussianLoad(); aborter?.abort(); boundaryFrame?.o
       <span class="editor-loading-spinner" aria-hidden="true" />
       <span>加载高斯：{{ loadingStage || '准备中' }} · 已用 {{ loadingSeconds }} 秒</span>
     </div>
-    <div class="editor-scene-hint" role="status">{{ drawingRectangle ? '单击矩形两个对角点 · 生成后检查顶点并保存' : drawingPolygon ? '单击场景绘制平面边界 · 端点／中点／边线可吸附 · 保存后生效' : editingPolygonIndex != null ? '点击边线插点 · 拖动顶点 · 保存后生效' : volumeRadiusHandle ? '青色手柄移动 X／Y · 紫色手柄移动 Z · 黄色手柄从水平或 Z 向调整半径 · 保存后生效' : boxSizeHandles.length ? '青／紫手柄移动中心 · 实心手柄调整尺寸 · 空心手柄旋转 · 保存后生效' : 'WASD 移动 · Shift 加速 · 滚轮缩放 · 右键／中键平移 · 左键环绕' }}</div>
-    <div class="editor-scene-stats">{{ loaded ? lodLabel : previewLodLabel }} · {{ loaded ? '源层总高斯' : '点云预览源高斯' }} {{ (loaded ? pointCount : previewPointCount)?.toLocaleString() ?? '数量未知' }}<template v-if="loaded"> · 本帧绘制 {{ submittedSplats.toLocaleString() }} · 显存估算 {{ allocatedVramMiB }} MiB<template v-if="adaptiveLodPreview"> · 预览预算 {{ adaptiveBudgetMillions }}M<template v-if="adaptiveBudgetMillions < 24">（低帧率已降低）</template></template></template><template v-if="!loaded && lodLabel !== previewLodLabel"> · 目标 {{ lodLabel }}</template><template v-if="!loaded && rules.length && previewCount !== null"> · 抽样裁剪预览 {{ previewCount.toLocaleString() }}／{{ sampleCount.toLocaleString() }}</template> · {{ fps }} FPS</div>
+    <div class="editor-scene-hint" role="status">{{ pickingPoint ? '单击场景选取参考点 · 选定后自动退出' : drawingRectangle ? '单击矩形两个对角点 · 生成后检查顶点并保存' : drawingPolygon ? '单击场景绘制平面边界 · 点击首点／空白处右击／「完成」闭合保存 · 端点／中点／边线可吸附' : editingPolygonIndex != null ? '点击边线插点 · 拖动顶点 · 空白处右击或点「完成编辑」保存' : volumeRadiusHandle ? '青色手柄移动 X／Y · 紫色手柄移动 Z · 黄色手柄从水平或 Z 向调整半径 · 空白处右击保存' : boxSizeHandles.length ? '青／紫手柄移动中心 · 实心手柄调整尺寸 · 空心手柄旋转 · 空白处右击保存' : 'WASD 移动 · Shift 加速 · 滚轮缩放 · 右键／中键平移 · 左键环绕' }}</div>
+    <div class="editor-scene-stats">{{ loaded ? lodLabel : previewLodLabel }} · {{ loaded ? '源层总高斯' : '点云预览源高斯' }} {{ (loaded ? pointCount : previewPointCount)?.toLocaleString() ?? '数量未知' }}<template v-if="loaded"> · 本帧绘制 {{ submittedSplats.toLocaleString() }} · 显存估算 {{ allocatedVramMiB }} MiB<template v-if="adaptiveLodPreview"> · 预览预算 {{ adaptiveBudgetMillions }}M<template v-if="adaptiveBudgetMillions < 24">（低帧率已降低）</template></template><template v-if="previewRules && rules.length"> · 边界裁剪预览中</template><template v-else-if="rules.length"> · 已设 {{ rules.length }} 条边界</template></template><template v-if="!loaded && lodLabel !== previewLodLabel"> · 目标 {{ lodLabel }}</template><template v-if="!loaded && previewRules && rules.length && previewCount !== null"> · 抽样裁剪预览 {{ previewCount.toLocaleString() }}／{{ sampleCount.toLocaleString() }}</template><template v-else-if="!loaded && rules.length"> · 已设 {{ rules.length }} 条边界（完整底图）</template> · {{ fps }} FPS</div>
+    <ViewportWatermark module="editor" :bottom-offset="10" :right-offset="12" />
   </div>
 </template>
 
@@ -747,13 +929,17 @@ onUnmounted(() => { invalidateGaussianLoad(); aborter?.abort(); boundaryFrame?.o
 .editor-boundary-overlay { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 .editor-boundary-overlay polyline { fill: #56dd9a18; stroke: #56dd9a; stroke-width: 2; vector-effect: non-scaling-stroke; }
 .editor-boundary-overlay polyline.remove { fill: #ff826a18; stroke: #ff826a; }
+.editor-boundary-overlay polyline.selected { fill: #f6d2652e; stroke: #f6d265; stroke-width: 3; }
 .editor-boundary-overlay polyline.draft { fill: none; stroke-dasharray: 6 4; }
 .editor-boundary-overlay polyline.volume { fill: none; stroke-width: 1.5; }
 .editor-boundary-overlay .editor-snap-hint :is(rect, path, circle) { fill: none; stroke: #f6d265; stroke-width: 2; pointer-events: none; }
 .editor-boundary-overlay .editor-snap-hint text { fill: #f6d265; font-size: 13px; paint-order: stroke; stroke: #07121e; stroke-width: 3px; }
+.editor-boundary-overlay .editor-snap-hint.is-close circle { stroke: #56dd9a; }
+.editor-boundary-overlay .editor-snap-hint.is-close text { fill: #56dd9a; }
 .editor-boundary-overlay .editor-insert-hint circle { fill: none; stroke: #8fe3ff; stroke-width: 2; pointer-events: none; }
 .editor-boundary-overlay .editor-insert-hint text { fill: #8fe3ff; font-size: 13px; paint-order: stroke; stroke: #07121e; stroke-width: 3px; }
 .editor-boundary-overlay circle { fill: #f6d265; stroke: #193a39; stroke-width: 2; pointer-events: all; cursor: move; }
+.editor-boundary-overlay circle.close-target { fill: #56dd9a; stroke: #0b2b20; cursor: pointer; }
 .editor-boundary-overlay circle.volume-center { fill: #8fe3ff; stroke: #104a64; stroke-width: 3; }
 .editor-boundary-overlay circle.volume-height { fill: #cb93ff; stroke: #422361; stroke-width: 3; }
 .editor-boundary-overlay circle.volume-radius { fill: #f6d265; stroke: #55420d; stroke-width: 3; cursor: ew-resize; }
@@ -779,6 +965,6 @@ button:disabled { opacity: .55; cursor: default; }
 .editor-loading-spinner { width: 13px; height: 13px; border: 2px solid #56dd9a66; border-top-color: #56dd9a; border-radius: 50%; animation: editor-spin .8s linear infinite; }
 @keyframes editor-spin { to { transform: rotate(360deg); } }
 .editor-scene-hint, .editor-scene-stats { position: absolute; z-index: 3; bottom: 12px; padding: 8px 11px; border: 1px solid #385574; border-radius: 6px; background: #0b1929e8; color: #c5d8e8; font-size: 12px; }
-.editor-scene-hint { left: 12px; }.editor-scene-stats { right: 12px; }
-@media (max-width: 700px) { .editor-scene-hint { bottom: 50px; right: 12px; }.editor-scene-stats { left: 12px; right: auto; } }
+.editor-scene-hint { left: 12px; }.editor-scene-stats { right: 12px; bottom: 38px; }
+@media (max-width: 700px) { .editor-scene-hint { bottom: 50px; right: 12px; }.editor-scene-stats { left: 12px; right: auto; bottom: 12px; } }
 </style>

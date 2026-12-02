@@ -31,9 +31,9 @@ export async function loadPreview(url: string, signal?: AbortSignal): Promise<Pr
   return { positions: new Float32Array(buffer, 40, count * 3), count, min, max };
 }
 
-function createPointCloudMaterial(color: pc.Color, name: string, colored: boolean, adjustable: boolean): PointCloudMaterial {
+function createPointCloudMaterial(color: pc.Color, colored: boolean, adjustable: boolean): PointCloudMaterial {
   const material = new pc.ShaderMaterial({
-    uniqueName: `PointCloudClip-${name}-${colored ? 'rgb' : 'uniform'}-${adjustable}`,
+    uniqueName: `PointCloudClip_${colored ? 'RGB' : 'Solid'}_${adjustable ? 'Adjustable' : 'Fixed'}`,
     attributes: { aPosition: pc.SEMANTIC_POSITION, ...(colored ? {aColor: pc.SEMANTIC_COLOR} : {}) },
     vertexGLSL: `
       attribute vec3 aPosition;
@@ -117,7 +117,7 @@ export function createPointCloudEntity(app: pc.Application, cloud: PreviewCloud,
   mesh.setPositions(cloud.positions);
   if (cloud.colors) mesh.setColors32(cloud.colors);
   mesh.update(pc.PRIMITIVE_POINTS);
-  const material = createPointCloudMaterial(color, name, !!cloud.colors, pointPixels !== undefined);
+  const material = createPointCloudMaterial(color, !!cloud.colors, pointPixels !== undefined);
   if (pointPixels !== undefined) {
     const span = cloud.max.clone().sub(cloud.min);
     const [a,b] = [span.x,span.y,span.z].sort((x,y)=>y-x);

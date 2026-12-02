@@ -66,3 +66,7 @@ export function keepsEditorPoint(rules: EditorRule[], point: XYZ): boolean {
   if (keep.length && !keep.some(rule => containsEditorRule(rule, point))) return false;
   return !rules.some(rule => rule.action === 'remove' && containsEditorRule(rule, point));
 }
+
+export function activePreviewRules(rules: EditorRule[], previewEnabled: boolean): EditorRule[] {
+  return previewEnabled ? rules : [];
+}

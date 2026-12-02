@@ -6,6 +6,7 @@ import { ResourceScope } from '../../shared/resource-scope';
 import { RegistrationApplication } from './Application';
 import { RegistrationScene } from '../modules/RegistrationScene';
 import { ViewportCameraController, type ViewportInputDelegate, type CameraOrientation } from './ViewportCameraController';
+import { AdaptiveNavigation } from './AdaptiveNavigation';
 import { InputController } from './InputController';
 import { ToolManager } from './ToolManager';
 
@@ -25,6 +26,7 @@ export class RegistrationEngine {
   readonly camera: pc.Entity;
   readonly scene: RegistrationScene;
   readonly cameraController: ViewportCameraController;
+  readonly adaptiveNav: AdaptiveNavigation;
   readonly translate: pc.TranslateGizmo;
   readonly rotate: pc.RotateGizmo;
   readonly clipTranslate: pc.TranslateGizmo;
@@ -45,6 +47,14 @@ export class RegistrationEngine {
         camera: this.camera, canvas: options.canvas, orientationChanged: options.orientationChanged,
         baseDiagonal: this.scene.baseDiagonal, getBounds: () => this.scene.bounds(),
       });
+      this.adaptiveNav = new AdaptiveNavigation({
+        app: this.app,
+        canvas: options.canvas,
+        cameraEntity: this.camera,
+        camera: this.cameraController,
+        sceneSize: () => this.scene.baseDiagonal,
+      });
+      this.resources.add(() => this.adaptiveNav.destroy());
       const translate = (name: string) => {
         const gizmo = new pc.TranslateGizmo(this.camera.camera!, pc.TranslateGizmo.createLayer(this.app, name));
         this.resources.add(() => gizmo.destroy());
@@ -71,7 +81,14 @@ export class RegistrationEngine {
 
   bindInput(delegate: ViewportInputDelegate): void {
     if (this.input) throw new Error('Viewport input is already bound');
-    this.input = new InputController(this.options.canvas, this.cameraController, delegate);
+    this.input = new InputController(this.options.canvas, this.cameraController, {
+      ...delegate,
+      dolly: delegate.dolly ?? ((delta) => this.adaptiveNav.dolly(delta)),
+      onOrbit: () => {
+        delegate.onOrbit?.();
+        this.adaptiveNav.notifyRotate();
+      },
+    });
     this.resources.add(() => this.input?.destroy());
   }
 

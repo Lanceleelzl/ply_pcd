@@ -658,3 +658,30 @@ class MergeRouteTest(unittest.IsolatedAsyncioTestCase):
                          [[-6, -1], [-4, -1], [-4, 1], [-6, 1]])
         self.assertEqual((await self.routes["preview"](task_id))["models"],
                          [[[-5, 0, 0]], [[0, 0, 0]]])
+
+    async def test_add_merge_model_appends_model_extends_region_actions_and_merges(self):
+        status = await self.routes["create_merge"](str(uuid.uuid4()), "[1,1]", [
+            gaussian("a-0.ply", 1000), gaussian("b-0.ply", 1004)])
+        task_id = status["task_id"]
+        self.routes["save_regions"](task_id, {"axes": [1, 2, 3], "units_confirmed": True,
+            "corrections": [[0, 0, 0], [0, 0, 0]],
+            "regions": [{"kind": "per_model", "actions": ["none", "remove_inside"],
+                         "polygon": [[3, -1], [5, -1], [5, 1], [3, 1]]}]})
+        updated = await self.routes["add_merge_model"](task_id, [gaussian("c-0.ply", 1010)])
+        self.assertEqual(len(updated["models"]), 3)
+        self.assertEqual(updated["regions"][0]["actions"], ["none", "remove_inside", "none"])
+        self.assertEqual((await self.routes["preview"](task_id))["models"],
+                         [[[0, 0, 0]], [[4, 0, 0]], [[10, 0, 0]]])
+        await self.routes["start_merge"](task_id)
+        await asyncio.wait_for(self.tasks.running[task_id], 5)
+        result = self.tasks.read(task_id)[1]
+        self.assertEqual(result["merge_status"], "ready")
+        self.assertEqual(result["merged_lods"][0]["count"], 2)
+
+    async def test_add_merge_model_rejects_mismatched_lod_count(self):
+        status = await self.routes["create_merge"](str(uuid.uuid4()), "[2,2]", [
+            gaussian("a-0.ply", 1000), gaussian("a-1.ply", 1000),
+            gaussian("b-0.ply", 1004), gaussian("b-1.ply", 1004)])
+        with self.assertRaises(HTTPException) as raised:
+            await self.routes["add_merge_model"](status["task_id"], [gaussian("c-0.ply", 1010)])
+        self.assertEqual(raised.exception.status_code, 422)

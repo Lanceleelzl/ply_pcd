@@ -85,5 +85,6 @@ async function copy() {
       </div>
     </component>
     <p v-if="!collapsibleMatrix || message" class="transform-feedback" :class="{ 'error-text': invalid && !externalFeedback }" :role="externalFeedback ? undefined : 'status'">{{ externalFeedback ? '编辑完成后同步参数与矩阵，支持整块粘贴' : message || '编辑完成后同步参数与矩阵，支持整块粘贴' }}</p>
+    <slot name="footer" />
   </details>
 </template>

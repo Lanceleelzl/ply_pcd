@@ -64,11 +64,21 @@ export class SingleModelScene {
   }
 
   setRuleFilter(filter: ((point: XYZ) => boolean) | null): number {
+    const wasFiltered = this.hasRuleFilter;
     this.ruleFilter = filter ?? (() => true);
     this.hasRuleFilter = filter !== null;
     this.visiblePoint = point => this.visibleClipPoint(point)
       && this.ruleFilter([point.x + this.displayOrigin[0], point.y + this.displayOrigin[1],
         point.z + this.displayOrigin[2]]);
+    if (!this.hasRuleFilter) {
+      if (!wasFiltered) return this.cloud.count;
+      const mesh = this.points.render?.meshInstances[0]?.mesh;
+      if (mesh) {
+        mesh.setPositions(this.cloud.positions);
+        mesh.update(pc.PRIMITIVE_POINTS, false);
+      }
+      return this.cloud.count;
+    }
     return this.refreshRulePreview();
   }
 

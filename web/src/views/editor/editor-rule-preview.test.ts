@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { EditorRule } from '../../api/gaussian-editor-api';
-import { containsEditorRule, keepsEditorPoint, polygonValidationError, rectangleFromCorners } from './editor-rule-preview.ts';
+import { activePreviewRules, containsEditorRule, keepsEditorPoint, polygonValidationError, rectangleFromCorners } from './editor-rule-preview.ts';
 
 test('two opposite corners create a valid axis-aligned polygon', () => {
   const points = rectangleFromCorners([4, 5], [1, 2]);
@@ -87,4 +87,17 @@ test('removing a rotated box also removes centers on its surface', () => {
   const box: EditorRule = { type: 'box', action: 'remove', center: [0, 0, 0],
     size: [2, 1, 1], rotation: [Math.SQRT1_2, 0, 0, Math.SQRT1_2] };
   assert.equal(keepsEditorPoint([box], [0, 1, 0]), false);
+});
+
+test('preview clipping stays off until explicitly enabled so multiple boundaries can be drawn on the full model', () => {
+  const rules: EditorRule[] = [
+    { type: 'polygon', action: 'keep', points: [[0, 0], [4, 0], [4, 4], [0, 4]] },
+    { type: 'polygon', action: 'keep', points: [[10, 0], [14, 0], [14, 4], [10, 4]] },
+  ];
+  assert.deepEqual(activePreviewRules(rules, false), []);
+  assert.equal(activePreviewRules(rules, true).length, 2);
+  assert.equal(keepsEditorPoint(activePreviewRules(rules, false), [7, 2, 0]), true);
+  assert.equal(keepsEditorPoint(activePreviewRules(rules, true), [7, 2, 0]), false);
+  assert.equal(keepsEditorPoint(activePreviewRules(rules, true), [2, 2, 0]), true);
+  assert.equal(keepsEditorPoint(activePreviewRules(rules, true), [12, 2, 0]), true);
 });

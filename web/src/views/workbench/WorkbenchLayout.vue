@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { RegistrationSession } from '../../api/contracts';
 import ViewportCube from '../../components/ViewportCube.vue';
+import ViewportWatermark from '../../components/ViewportWatermark.vue';
 import ViewportToolbar from './ViewportToolbar.vue';
 import type { ToolbarCommand, ToolbarState } from './toolbar-state';
 import type { GaussianViewState } from './gaussian-view-state';
@@ -97,6 +98,7 @@ onBeforeUnmount(() => progressResize?.disconnect());
           <div class="projection-switch"><button data-projection="orthographic">正交</button><button data-projection="perspective" class="active">透视</button></div>
         </div>
         <div id="viewport-help" class="viewport-help">{{ view.help }}</div>
+        <ViewportWatermark module="registration" :bottom-offset="12" :right-offset="14" />
       </section>
       <aside v-show="inspectorOpen" class="inspector-panel">
         <section id="clipping-panel" class="clipping-panel inspector-tool" :hidden="!inspector.clipping"><slot name="clipping" /></section>

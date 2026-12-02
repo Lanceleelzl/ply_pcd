@@ -1,0 +1,36 @@
+{
+  "app_version": "1.0.0",
+  "released_at": "2026-12-02",
+  "modules": {
+    "viewer": {
+      "name": "高斯浏览",
+      "version": "1.0.0",
+      "summary": "流式分块三维高斯浏览、坐标查询、参考图层叠加与离线 LAS 转 COPC"
+    },
+    "gim": {
+      "name": "GIM 模型浏览",
+      "version": "1.0.0",
+      "summary": "GIM 设备装配、构件几何与工程属性浏览，支持与高斯图层共同定位"
+    },
+    "registration": {
+      "name": "视界转换",
+      "version": "1.0.0",
+      "summary": "双点云／高斯世界粗配准与 ICP 精配准、业务预变换、双向矩阵与对应坐标查询"
+    },
+    "streaming": {
+      "name": "高斯流式数据处理",
+      "version": "1.0.0",
+      "summary": "单文件、数据集目录及多 LOD 文件组导入预览、地理定位与 Streamed SOG 生成下载"
+    },
+    "merge": {
+      "name": "高斯合并",
+      "version": "1.0.0",
+      "summary": "多高斯模型自动坐标对齐／米制投影转换、俯视边界裁剪、逐层合并 PLY 与流式生成"
+    },
+    "editor": {
+      "name": "高斯编辑",
+      "version": "1.0.0",
+      "summary": "单模型或 LOD 文件组浏览、抽稀工作层、空间裁剪规则编排、KMZ／KML 参考图层与历史恢复"
+    }
+  }
+}

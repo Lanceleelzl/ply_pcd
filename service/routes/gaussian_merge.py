@@ -434,7 +434,7 @@ def create_merge_router(tasks: MergeTasks) -> APIRouter:
         workspace = workspace_id(workspace)
         try:
             levels = json.loads(model_levels)
-            if not isinstance(levels, list) or len(levels) < 2 or len(levels) > 8 or \
+            if not isinstance(levels, list) or len(levels) < 2 or len(levels) > 32 or \
                     any(not isinstance(count, int) or count < 1 or count > 32 for count in levels) or \
                     sum(levels) != len(files) or len(set(levels)) != 1:
                 raise ValueError("每个模型需提供相同数量、已确认对应的 LOD PLY")
@@ -571,6 +571,109 @@ def create_merge_router(tasks: MergeTasks) -> APIRouter:
         except (OSError, ValueError, ProjError, OverflowError, struct.error, DatasetFormatError) as error:
             shutil.rmtree(directory)
             raise HTTPException(status_code=400, detail=str(error)) from error
+
+    @router.post("/{task_id}/models", status_code=200)
+    async def add_merge_model(task_id: str, files: Annotated[list[UploadFile], File()],
+                              coordinate: Annotated[str, Form()] = "{}") -> dict:
+        directory, status = tasks.read(task_id)
+        if status["merge_status"] in {"queued", "running"} or status["cache_status"] in {"queued", "running"}:
+            raise HTTPException(status_code=409, detail="处理期间不能添加模型")
+        if task_id in tasks.readers:
+            raise HTTPException(status_code=409, detail="成果下载期间不能添加模型")
+        level_count = status["level_count"]
+        if len(status["models"]) >= 32:
+            raise HTTPException(status_code=422, detail="单个合并任务最多支持 32 个模型")
+        if len(files) != level_count:
+            raise HTTPException(status_code=422, detail=f"新增模型需提供 {level_count} 个对应的 LOD PLY 文件")
+        try:
+            supplied = json.loads(coordinate) if coordinate else {}
+            if not isinstance(supplied, dict):
+                raise ValueError("模型坐标输入无效")
+        except (ValueError, TypeError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        model_number = len(status["models"])
+        model_dir = directory / "input" / f"model-{model_number}"
+        while model_dir.exists():
+            model_number += 1
+            model_dir = directory / "input" / f"model-{model_number}"
+        try:
+            lods = []
+            for level, upload in enumerate(files):
+                if Path(upload.filename or "").suffix.lower() != ".ply":
+                    raise ValueError("仅接收 Gaussian PLY 层级文件")
+                path = model_dir / f"lod-{level}.ply"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                size, digest = await save_upload_with_sha256(upload, path)
+                layout = read_layout(path)
+                if size == 0 or layout.count == 0:
+                    raise ValueError("LOD PLY 为空")
+                reference_layout = read_layout(directory / status["models"][0]["lods"][level]["path"])
+                if layout.fields != reference_layout.fields:
+                    raise ValueError("对应 LOD 的 Gaussian 属性结构不一致")
+                lods.append({"level": level, "name": Path(upload.filename or "").name,
+                             "path": path.relative_to(directory).as_posix(), "bytes": size,
+                             "sha256": digest, "count": layout.count})
+            header_geo = read_ply_coordinates(directory / lods[0]["path"])
+            confirmed = supplied.get("confirmed") if "confirmed" in supplied else bool(
+                header_geo["epsg"] and all(value is not None for value in header_geo["offset"]))
+            epsg = supplied.get("epsg") if "epsg" in supplied else header_geo["epsg"]
+            offset = supplied.get("offset") if "offset" in supplied else header_geo["offset"]
+            if not isinstance(confirmed, bool) or not isinstance(epsg, str) or \
+                    not isinstance(offset, list) or len(offset) != 3:
+                raise ValueError("模型坐标输入无效")
+            if confirmed:
+                try:
+                    resolved_offset = [float(value) if value is not None and str(value).strip() else math.nan
+                                       for value in offset]
+                except (TypeError, ValueError) as error:
+                    raise ValueError("已确认模型的 offset 无效") from error
+                if not epsg.isdecimal() or not 0 < int(epsg) < 1000000 or any(
+                        not math.isfinite(value) for value in resolved_offset):
+                    raise ValueError("已确认模型必须填写有效 EPSG 和完整 offset")
+                if not CRS.from_epsg(epsg).is_projected:
+                    raise ValueError("已确认 EPSG 必须是投影坐标系")
+            else:
+                resolved_offset = None
+                epsg = ""
+            model: dict = {"lods": lods, "epsg": epsg, "offset": resolved_offset,
+                           "source": header_geo["source"], "correction": [0, 0, 0],
+                           "rotation": [1, 0, 0, 0], "axes": [1, 2, 3], "unit": "m",
+                           "scale": 1.0, "confirmed": False}
+            target_model_index = status.get("target_model", 0)
+            target = status["models"][target_model_index]
+            target_epsg = str(status.get("scene_epsg") or target.get("epsg") or "")
+            if model["epsg"] and target_epsg and model["epsg"] != target_epsg:
+                if supplied.get("convert_to") != target_epsg:
+                    raise ValueError("模型 EPSG 不一致，请确认自动转换到目标 EPSG")
+                settings = supplied.get("source_settings", {})
+                if not isinstance(settings, dict):
+                    raise ValueError("源模型轴向和单位无效")
+                model_transform(settings)
+                transform = projection(model["epsg"], target_epsg)
+                projected = [*transform.transform(*model["offset"][:2], errcheck=True), model["offset"][2]]
+                model["source_geography"] = {"epsg": model["epsg"], "offset": model["offset"], "settings": settings}
+                for level_item in model["lods"]:
+                    source = directory / level_item["path"]
+                    output = source.with_suffix(".projected.ply")
+                    size, digest = await asyncio.to_thread(reproject_lod, source, output, transform,
+                                                           model["offset"], projected, target_epsg, settings)
+                    level_item.update(source_path=level_item["path"], path=output.relative_to(directory).as_posix(),
+                                      bytes=size, sha256=digest)
+                model.update(epsg=target_epsg, offset=projected)
+            elif model["epsg"] and not target_epsg and any(
+                    item.get("epsg") and item["epsg"] != model["epsg"] for item in status["models"]):
+                raise ValueError("请先指定目标模型的投影 EPSG 和原点")
+            status["models"].append(model)
+            for region in status.get("regions", []):
+                if isinstance(region.get("actions"), list):
+                    region["actions"].append("none")
+            status.update(merge_status="editing", merged_lods=[], level_progress=[],
+                          cache_status="not_requested", cache_path=None)
+            write_status(directory, status)
+            return status
+        except (OSError, ValueError, ProjError, OverflowError, struct.error, DatasetFormatError) as error:
+            shutil.rmtree(model_dir, ignore_errors=True)
+            raise HTTPException(status_code=422, detail=str(error)) from error
 
     @router.get("")
     def list_merges(workspace: str) -> list[dict]:

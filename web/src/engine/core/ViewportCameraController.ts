@@ -15,6 +15,8 @@ export interface ViewportInputDelegate {
   pointerDown?(event: PointerEvent): boolean;
   pointerUp?(event: PointerEvent): void;
   wheel?(event: WheelEvent): void;
+  dolly?(delta: number): void;
+  onOrbit?(): void;
   navigationBlocked?(event: PointerEvent): boolean;
   dragBlocked?(): boolean;
 }
@@ -59,6 +61,9 @@ export class ViewportCameraController {
   private readonly zUp = new pc.Vec3(0, 0, 1);
   private distance = 1;
   private orthoHeight = 1;
+  private hasOri = false;
+  private lastOriDir = new pc.Vec3();
+  private lastOriUp = new pc.Vec3();
 
   constructor(options: ViewportCameraOptions) {
     this.camera = options.camera;
@@ -102,7 +107,35 @@ export class ViewportCameraController {
     this.orbit(dx * 180 / Math.max(1, this.canvas.clientWidth), dy * 180 / Math.max(1, this.canvas.clientHeight));
   }
 
+  lookByPixels(dx: number, dy: number): void {
+    if (!dx && !dy) return;
+    const eye = this.camera.getPosition().clone();
+    this.rotateDirection(dx * 180 / Math.max(1, this.canvas.clientWidth),
+      dy * 180 / Math.max(1, this.canvas.clientHeight));
+    this.target.copy(eye).sub(this.direction.clone().mulScalar(this.distance));
+    this.update();
+  }
+
+  get navigationDistance(): number {
+    return this.camera.camera!.projection === pc.PROJECTION_ORTHOGRAPHIC ? this.orthoHeight : this.distance;
+  }
+
+  reanchorDistance(newDistance: number): void {
+    if (!Number.isFinite(newDistance) || newDistance <= 0) return;
+    const camera = this.camera.camera!;
+    if (camera.projection === pc.PROJECTION_ORTHOGRAPHIC) return;
+    const eye = this.camera.getPosition().clone();
+    this.distance = Math.max(camera.nearClip * 2, newDistance);
+    this.target.copy(eye).sub(this.direction.clone().mulScalar(this.distance));
+    this.update();
+  }
+
   orbit(horizontalDegrees: number, verticalDegrees: number): void {
+    this.rotateDirection(horizontalDegrees, verticalDegrees);
+    this.update();
+  }
+
+  private rotateDirection(horizontalDegrees: number, verticalDegrees: number): void {
     const d = this.direction;
     const horizontal = Math.hypot(d.x, d.y);
     // At a pole the screen's up vector determines the starting meridian.
@@ -111,7 +144,6 @@ export class ViewportCameraController {
     const pitch = Math.atan2(d.z, horizontal) * 180 / Math.PI + verticalDegrees;
     this.setDirectionFromAngles(yaw * 180 / Math.PI + horizontalDegrees, Math.max(-89.9, Math.min(89.9, pitch)));
     this.up.copy(this.zUp);
-    this.update();
   }
 
   moveByLocal(forward: number, right: number, vertical: number): void {
@@ -126,7 +158,8 @@ export class ViewportCameraController {
       ? this.orthoHeight * 2 / Math.max(this.canvas.clientHeight, 1)
       : 2 * this.distance * Math.tan(this.camera.camera!.fov * Math.PI / 360) / Math.max(this.canvas.clientHeight, 1);
     const right = new pc.Vec3().cross(this.up, this.direction).normalize();
-    this.target.add(right.mulScalar(-dx * worldPerPixel)).add(this.up.clone().mulScalar(dy * worldPerPixel));
+    const screenUp = new pc.Vec3().cross(this.direction, right).normalize();
+    this.target.add(right.mulScalar(-dx * worldPerPixel)).add(screenUp.mulScalar(dy * worldPerPixel));
     this.update();
   }
 
@@ -160,11 +193,30 @@ export class ViewportCameraController {
     const widthFactor = 2 * (ortho ? aspect : Math.tan(camera.fov * Math.PI / 360) * (camera.horizontalFov ? 1 : aspect));
     const limit = maxWidth / Math.max(widthFactor, 1e-6);
     const current = ortho ? this.orthoHeight : this.distance;
-    const requested = Math.max(Math.min(current, minDistance), current * Math.exp(deltaY * 0.001));
+    const clampedDelta = Math.max(-180, Math.min(180, deltaY));
+    // Distance-adaptive zoom gain (LCC-style: gentle & precise up close, faster when far away)
+    const distT = Math.max(0, Math.min(1, Math.log10(Math.max(current, 0.5) / 2) / 2.2));
+    const baseGain = 0.00045 + 0.00045 * distT;
+    const gain = !ortho && clampedDelta > 0 ? Math.max(baseGain, 0.00075) : baseGain;
+    const scale = Math.exp(clampedDelta * gain);
+    const escapeLift = !ortho && clampedDelta > 0 && current < 8
+      ? (clampedDelta / 100) * 0.25 * (1 - current / 8)
+      : 0;
+    const rawRequested = current * scale + escapeLift;
+    if (!ortho && clampedDelta < 0 && rawRequested <= minDistance) {
+      // Smoothly push target forward at close range without jumping past nearby poles/features.
+      const pushBase = Math.max(current, 0.35);
+      const pushStep = pushBase * Math.min(0.25, Math.abs(1 - scale));
+      this.target.add(this.direction.clone().mulScalar(-pushStep));
+      this.distance = Math.max(minDistance, Math.min(current, minDistance));
+      this.update();
+      return false;
+    }
+    const requested = Math.max(Math.min(current, minDistance), rawRequested);
     const next = Math.min(requested, limit);
     if (ortho) camera.orthoHeight = this.orthoHeight = next;
     else { this.distance = next; this.update(); }
-    return deltaY > 0 && requested >= limit;
+    return clampedDelta > 0 && requested >= limit;
   }
 
   setProjection(orthographic: boolean): void {
@@ -175,9 +227,22 @@ export class ViewportCameraController {
   private update(): void {
     this.camera.setPosition(this.target.clone().add(this.direction.clone().mulScalar(this.distance)));
     this.camera.lookAt(this.target, this.up);
-    const right = new pc.Vec3().cross(this.up, this.direction).normalize();
-    const cubeUp = new pc.Vec3().cross(this.direction, right).normalize();
-    this.orientationChanged({ right, cubeUp, direction: this.direction });
+    if (
+      !this.hasOri ||
+      Math.abs(this.direction.x - this.lastOriDir.x) > 1e-6 ||
+      Math.abs(this.direction.y - this.lastOriDir.y) > 1e-6 ||
+      Math.abs(this.direction.z - this.lastOriDir.z) > 1e-6 ||
+      Math.abs(this.up.x - this.lastOriUp.x) > 1e-6 ||
+      Math.abs(this.up.y - this.lastOriUp.y) > 1e-6 ||
+      Math.abs(this.up.z - this.lastOriUp.z) > 1e-6
+    ) {
+      this.hasOri = true;
+      this.lastOriDir.copy(this.direction);
+      this.lastOriUp.copy(this.up);
+      const right = new pc.Vec3().cross(this.up, this.direction).normalize();
+      const cubeUp = new pc.Vec3().cross(this.direction, right).normalize();
+      this.orientationChanged({ right, cubeUp, direction: this.direction });
+    }
   }
 
   private setDirectionFromAngles(yawDegrees: number, pitchDegrees: number): void {

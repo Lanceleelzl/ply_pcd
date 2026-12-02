@@ -2,7 +2,7 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useWorkspaceStore } from '../../stores/workspace-store';
-import { createMerge, downloadMerge, listMerges, loadMerge, loadMergeOrigin, previewMergeCoordinates, convertMergeCoordinates, saveMergeOrigin, resetMergeOrigin, loadMergePreview,
+import { addMergeModel, createMerge, downloadMerge, listMerges, loadMerge, loadMergeOrigin, previewMergeCoordinates, convertMergeCoordinates, saveMergeOrigin, resetMergeOrigin, loadMergePreview,
   loadMergedPreview, mergeLodUrl, mergedLodUrl, saveMergeRegions, startMerge, cancelMerge, type MergeTask, type Region,
   type LegacyRegion, type RegionAction, type MergeModelSetting } from '../../api/merge-api';
 import { readPlyHeader, type PlyHeader } from './ply-header';
@@ -11,6 +11,7 @@ import ModuleTopbar from '../../components/ModuleTopbar.vue';
 import '../../styles/module-entry.css';
 import { formatTaskTime } from '../../shared/task-time';
 import { parseRegistrationMatrix, registrationComponents, multiplyQuaternions } from './registration-matrix';
+import { MERGE_MODEL_COLORS } from './model-colors';
 import type { ModelCoordinates } from '../../api/merge-api';
 
 const route = useRoute();
@@ -129,9 +130,10 @@ const mergePercent = computed(() => {
     const count = task.value.models.reduce((sum, model) => sum + (model.lods[level]?.count ?? 0), 0);
     if (!count) return null;
     const progress = task.value.level_progress?.[level];
-    total += count;
-    processed += progress?.status === 'ready' || task.value.merge_status === 'ready' ? count
-      : Math.min(count, Math.max(0, progress?.processed ?? 0));
+    const levelTotal = progress?.total && progress.total > 0 ? progress.total : count * 2;
+    total += levelTotal;
+    processed += progress?.status === 'ready' || task.value.merge_status === 'ready' ? levelTotal
+      : Math.min(levelTotal, Math.max(0, progress?.processed ?? 0));
   }
   return total ? Math.min(100, Math.floor(processed / total * 100)) : null;
 });
@@ -163,6 +165,20 @@ const originEpsg = ref('');
 const originProjected = ref<string[]>(['', '', '']);
 const originWgs84 = ref<string[]>(['', '', '']);
 const originPoint = ref<number[] | null>(null);
+const referenceOrigin = computed(() => {
+  const target = task.value?.models[targetModel.value];
+  const rawEpsg = String(originEpsg.value || target?.epsg || '').trim().replace(/^EPSG:/i, '');
+  const epsg = Number(rawEpsg);
+  const rawOffset = originPoint.value?.length === 3
+    ? originPoint.value
+    : originProjected.value.every(value => value.trim() !== '')
+      ? originProjected.value
+      : target?.offset;
+  if (!Number.isInteger(epsg) || epsg <= 0 || !rawOffset || rawOffset.length !== 3) return undefined;
+  const offset = rawOffset.map(Number);
+  if (!offset.every(Number.isFinite)) return undefined;
+  return { epsg, offset: [offset[0], offset[1], offset[2]] as [number, number, number] };
+});
 const vertexMode = ref<'scene' | 'projected' | 'wgs84'>('scene');
 const vertexInputs = ref<[string, string][]>([]);
 const vertexInputError = ref('');
@@ -308,7 +324,7 @@ function deleteVertex(index: number) {
   snapshotVertices(); vertices.splice(index, 1);
   selectedVertex.value = null;
 }
-const colors = ['#65d9b4', '#f4aa6a', '#8bbdff', '#da9ef7', '#ffe080', '#ff8eac', '#9ce1dc', '#d7bd96'];
+const colors = MERGE_MODEL_COLORS;
 function statusLabel(status: string | undefined): string {
   return ({ editing: '待合并', queued: '排队中', running: '处理中', cancelling: '正在终止', cancelled: '已终止', ready: '已完成', failed: '失败',
     not_selected: '未选择', not_requested: '未生成' } as Record<string, string>)[status ?? ''] ?? '未执行';
@@ -497,6 +513,12 @@ function startDrawing() {
   regionPanel.value = true;
 }
 function editRegion(index: number) {
+  if (editingRegion.value && activeRegion.value === index) {
+    undoVertices.length = 0; redoVertices.length = 0; selectedVertex.value = null;
+    editingRegion.value = false;
+    activeRegion.value = null;
+    return;
+  }
   sceneViewport.value?.top();
   undoVertices.length = 0; redoVertices.length = 0; selectedVertex.value = null;
   activeRegion.value = index;
@@ -671,6 +693,132 @@ async function create() {
   } catch (error) { createError.value = String(error); createPhase.value = 'error'; }
   finally { busy.value = false; }
 }
+const addModalOpen = ref(false);
+const addFiles = ref<File[]>([]);
+const addHeaders = ref<PlyHeader[]>([]);
+const addCoordinate = ref<ModelCoordinates>({ epsg: '', offset: ['', '', ''], confirmed: false });
+const addProjected = ref<number[] | null>(null);
+const addPreviewError = ref('');
+const addApprovedKey = ref('');
+const addBusy = ref(false);
+const addError = ref('');
+const addPhase = ref<'idle' | 'uploading' | 'processing' | 'loading'>('idle');
+const addLoaded = ref(0);
+const addTotal = ref<number | null>(null);
+const addTargetEpsg = computed(() => {
+  const target = task.value?.models[targetModel.value];
+  return String(originEpsg.value || target?.epsg || '').trim().replace(/^EPSG:/i, '');
+});
+const addMismatch = computed(() => Boolean(addTargetEpsg.value && coordinateComplete(addCoordinate.value)
+  && addCoordinate.value.epsg.trim() !== addTargetEpsg.value));
+const addCurrentApprovalKey = computed(() => JSON.stringify([addTargetEpsg.value, addCoordinate.value]));
+watch([addCoordinate, addTargetEpsg, addModalOpen], async () => {
+  addProjected.value = null;
+  addPreviewError.value = '';
+  if (!addModalOpen.value || !addMismatch.value) return;
+  try {
+    addProjected.value = await previewMergeCoordinates(addCoordinate.value.epsg.trim(), addCoordinate.value.offset, addTargetEpsg.value);
+  } catch (error) {
+    addPreviewError.value = error instanceof Error ? error.message : '坐标换算失败，请检查 EPSG 与投影坐标';
+  }
+}, { deep: true });
+function openAddModelModal() {
+  addFiles.value = [];
+  addHeaders.value = [];
+  addCoordinate.value = { epsg: '', offset: ['', '', ''], confirmed: false };
+  addProjected.value = null;
+  addPreviewError.value = '';
+  addApprovedKey.value = '';
+  addError.value = '';
+  addPhase.value = 'idle';
+  addLoaded.value = 0;
+  addTotal.value = null;
+  addModalOpen.value = true;
+}
+async function selectAddModelFiles(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const selected = Array.from(input.files ?? []).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+  input.value = '';
+  addFiles.value = selected;
+  addError.value = '';
+  addHeaders.value = await Promise.all(selected.map(file => readPlyHeader(file)));
+  const first = addHeaders.value[0];
+  const parsedOffset = first?.offset.map(value => value === null ? '' : String(value));
+  addCoordinate.value = {
+    epsg: first?.epsg ?? '',
+    offset: parsedOffset?.length === 3 ? [parsedOffset[0], parsedOffset[1], parsedOffset[2]] : ['', '', ''],
+    confirmed: false,
+  };
+  addApprovedKey.value = '';
+}
+function moveAddModelFile(index: number, delta: number) {
+  const next = index + delta;
+  if (next < 0 || next >= addFiles.value.length) return;
+  [addFiles.value[index], addFiles.value[next]] = [addFiles.value[next], addFiles.value[index]];
+  [addHeaders.value[index], addHeaders.value[next]] = [addHeaders.value[next], addHeaders.value[index]];
+}
+const taskLevelCount = computed(() => task.value?.models[0]?.lods.length ?? 1);
+const addPreflightError = computed(() => {
+  if (!task.value) return '任务未加载';
+  if (addFiles.value.length !== taskLevelCount.value) return `请选择 ${taskLevelCount.value} 个对应的 LOD PLY 文件`;
+  const item = addCoordinate.value;
+  if ((item.epsg !== '' || item.offset.some(value => value.trim() !== '')) && !coordinateComplete(item))
+    return '模型原点须填写有效 EPSG 和完整 XYZ；未知时全部留空';
+  if (addPreviewError.value) return '请检查模型原点的 EPSG 与投影坐标';
+  if (addMismatch.value && addApprovedKey.value !== addCurrentApprovalKey.value)
+    return `模型 EPSG 与目标投影（EPSG:${addTargetEpsg.value}）不同，请先确认自动转换`;
+  return '';
+});
+async function submitAddModel() {
+  if (!task.value || addBusy.value || addPreflightError.value) return;
+  addBusy.value = true;
+  addError.value = '';
+  addPhase.value = 'uploading';
+  addLoaded.value = 0;
+  addTotal.value = null;
+  const currentTaskId = task.value.task_id;
+  try {
+    const item = addCoordinate.value;
+    const updated = await addMergeModel(currentTaskId, addFiles.value, {
+      epsg: item.epsg.trim(),
+      offset: item.offset.map(value => value.trim()),
+      confirmed: coordinateComplete(item),
+      convert_to: addMismatch.value && addApprovedKey.value === addCurrentApprovalKey.value ? addTargetEpsg.value : undefined,
+    }, progress => {
+      if (progress.phase === 'processing') addPhase.value = 'processing';
+      else {
+        addPhase.value = 'uploading';
+        addLoaded.value = progress.loaded;
+        addTotal.value = progress.total;
+      }
+    });
+    addPhase.value = 'loading';
+    task.value = updated;
+    const added = updated.models[updated.models.length - 1];
+    visibleModels.value.push(true);
+    previewTrimmed.value.push(false);
+    gaussianLoading.value.push(false);
+    modelDisplays.value.push('points');
+    gaussianLevels.value.push(added.lods.length - 1);
+    modelSettings.value.push({ axes: [...(added.axes ?? updated.axes)], unit: added.unit ?? 'm', scale: added.scale ?? 1, confirmed: true });
+    corrections.value.push([...added.correction]);
+    rotations.value.push([...(added.rotation ?? [1, 0, 0, 0])]);
+    registrationMatrices.value.push(added.registration_matrix ?? null);
+    registrationDrafts.value.push(matrixText(added.registration_matrix ?? null));
+    registrationErrors.value.push('');
+    persistedRegions.value = updated.regions.map(region => cloneRegion(normalizeRegion(region, updated.models.length)));
+    regions.value = regions.value.map(region => normalizeRegion(region, updated.models.length));
+    mergedPreview.value = false;
+    samples.value = (await loadMergePreview(currentTaskId)).models;
+    addModalOpen.value = false;
+    message.value = `已添加模型 ${updated.models.length}`;
+  } catch (error) {
+    addError.value = error instanceof Error ? error.message : String(error);
+  } finally {
+    addBusy.value = false;
+    addPhase.value = 'idle';
+  }
+}
 function save(includeRegions = false): Promise<void> {
   if (!task.value) return Promise.resolve();
   if (savePromise && includeRegions) return savePromise.then(() => save(true));
@@ -830,7 +978,7 @@ onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); if (tim
         </div></div>
       </div></div>
       <div class="merge-create-footer"><div class="merge-model-controls">
-        <button type="button" :disabled="inputs.length >= 8" @click="inputs.push([]); headers.push([]); coordinates.push({ epsg: '', offset: ['', '', ''], confirmed: false })">增加模型</button>
+        <button type="button" :disabled="inputs.length >= 32" @click="inputs.push([]); headers.push([]); coordinates.push({ epsg: '', offset: ['', '', ''], confirmed: false })">增加模型</button>
         <button type="button" :disabled="inputs.length <= 2" @click="inputs.pop(); headers.pop(); coordinates.pop(); targetModel = Math.min(targetModel, inputs.length - 1)">移除末尾模型</button>
       </div><div class="merge-create-submit"><p v-if="preflightError">{{ preflightError }}</p>
         <button type="button" :disabled="busy || !!preflightError" @click="create">{{ busy && createPhase !== 'idle' ? '正在创建合并任务…' : '上传并创建合并任务' }}</button></div></div>
@@ -850,6 +998,9 @@ onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); if (tim
     </div>
     <div v-else class="merge-workspace">
       <section class="merge-panel controls">
+        <button type="button" class="merge-add-model-btn"
+          :disabled="busy || task.models.length >= 32 || task.merge_status === 'queued' || task.merge_status === 'running' || task.cache_status === 'queued' || task.cache_status === 'running'"
+          @click="openAddModelModal">＋ 添加合并模型</button>
         <div v-for="(model, index) in task.models" :key="index" class="model-input"
           :class="{ selected: selectedModel === index }" @click.capture="selectModelCard(index)">
           <h3><span class="model-card-color" :style="{ backgroundColor: colors[index % colors.length] }"></span>模型 {{ index + 1 }}（{{ index === targetModel ? '目标模型' : '待合入模型' }}）</h3>
@@ -932,7 +1083,7 @@ onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); if (tim
         </div>
       </section>
       <section class="merge-panel scene">
-        <MergeViewport ref="sceneViewport" :samples="sceneSamples" :regions="mergedPreview ? [] : regions" :drawing="drawing" :selected="mergedPreview ? -1 : selectedModel"
+        <MergeViewport ref="sceneViewport" :task-id="task.task_id" :reference-origin="referenceOrigin" :samples="sceneSamples" :regions="mergedPreview ? [] : regions" :drawing="drawing" :selected="mergedPreview ? -1 : selectedModel"
           :target-model="targetModel" :drawing-mode="drawingMode && !mergedPreview"
           :displays="sceneDisplays" :gaussian-urls="gaussianUrls" :gaussian-filenames="gaussianFilenames" :trimmed="previewTrimmed"
           :model-translations="sceneTranslations" :model-rotations="sceneRotations"
@@ -942,7 +1093,7 @@ onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); if (tim
           :editing-region="editingRegion && !mergedPreview ? activeRegion : null" @point="addPoint" @finish="finishPolygon"
           @vertex="updateVertex" @vertex-start="vertexDragChanged = false" @vertex-select="selectedVertex = $event"
           @vertex-insert="insertVertex" @vertex-delete="deleteVertex" @vertex-end="endVertexEdit" @move="moveModel" @rotate="rotateModel" @move-end="save()"
-          @gaussian-loading="setGaussianLoading">
+          @gaussian-loading="setGaussianLoading" @notify="message = $event">
           <template #tools>
             <button type="button" :disabled="mergedPreview" @click="startDrawing">绘制边界</button>
             <button v-if="drawingMode" type="button" :disabled="drawing.length < 3" @click="finishPolygon">完成边界</button>
@@ -1003,7 +1154,7 @@ onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); if (tim
           <template #panel><div v-if="regionPanel && !mergedPreview" class="region-editor"
             :style="{ top: `calc(${62 + task.models.length * 46}px + var(--merge-toolbar-extra, 0px))`, maxHeight: `calc(100% - ${78 + task.models.length * 46}px - var(--merge-toolbar-extra, 0px))` }">
             <ol><li v-for="(region, index) in regions" :key="index">
-              <button type="button" :class="{ active: activeRegion === index && editingRegion }" @click="editRegion(index)">边界 {{ index + 1 }}（{{ region.polygon.length }} 点）</button>
+              <button type="button" :class="{ active: activeRegion === index && editingRegion }" :aria-expanded="activeRegion === index && editingRegion" @click="editRegion(index)">边界 {{ index + 1 }}（{{ region.polygon.length }} 点）</button>
               <button type="button" @click="removeRegion(index)">删除</button>
               <div v-if="activeRegion === index && editingRegion" class="region-detail">
                 <div class="region-model-actions"><label v-for="(_, model) in task.models" :key="model">模型 {{ model + 1 }}
@@ -1033,6 +1184,49 @@ onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); if (tim
             </div>
           </div></template>
         </MergeViewport></section>
+      <div v-if="addModalOpen" class="merge-modal-backdrop" @click.self="!addBusy && (addModalOpen = false)">
+        <section class="merge-modal" role="dialog" aria-modal="true" aria-label="添加合并模型">
+          <header class="merge-modal-header">
+            <h2>添加合并模型（模型 {{ task.models.length + 1 }}）</h2>
+            <button type="button" :disabled="addBusy" aria-label="关闭" @click="addModalOpen = false">×</button>
+          </header>
+          <p class="merge-modal-desc">请选择 {{ taskLevelCount }} 个与当前任务层级对应的 Gaussian PLY 文件（LOD 0 为最精细层）。</p>
+          <input type="file" accept=".ply" multiple :disabled="addBusy" @change="selectAddModelFiles">
+          <ol v-if="addFiles.length" class="merge-modal-files">
+            <li v-for="(file, index) in addFiles" :key="`${index}-${file.name}`">
+              <span>LOD {{ index }}：{{ file.name }}（{{ (file.size / 1048576).toFixed(1) }} MiB）</span>
+              <button v-if="addFiles.length > 1" type="button" :disabled="addBusy || index === 0" @click="moveAddModelFile(index, -1)">上移</button>
+              <button v-if="addFiles.length > 1" type="button" :disabled="addBusy || index === addFiles.length - 1" @click="moveAddModelFile(index, 1)">下移</button>
+            </li>
+          </ol>
+          <div v-if="addFiles.length" class="merge-modal-coords">
+            <h3>模型原点坐标（自动预读，可修改或全部留空）</h3>
+            <div class="coordinate-fields">
+              <label>EPSG<input v-model.trim="addCoordinate.epsg" inputmode="numeric" placeholder="投影 EPSG" :disabled="addBusy"></label>
+              <label v-for="(axis, idx) in ['东 X', '北 Y', '高 Z']" :key="axis">{{ axis }}
+                <input v-model.trim="addCoordinate.offset[idx]" inputmode="decimal" placeholder="未知请留空" :disabled="addBusy">
+              </label>
+            </div>
+            <div v-if="addMismatch" class="merge-modal-convert">
+              <p v-if="addProjected">目标投影 EPSG:{{ addTargetEpsg }} 原点：{{ addProjected.map(v => v.toFixed(4)).join(' / ') }}</p>
+              <button type="button" :disabled="addBusy || !addProjected || addApprovedKey === addCurrentApprovalKey"
+                @click="addApprovedKey = addCurrentApprovalKey">{{ addApprovedKey === addCurrentApprovalKey ? '已确认自动转换' : `确认自动转换到 EPSG:${addTargetEpsg}` }}</button>
+            </div>
+            <p v-if="addPreviewError" class="coordinate-warning">{{ addPreviewError }}</p>
+          </div>
+          <p v-if="addPreflightError && addFiles.length" class="coordinate-warning">{{ addPreflightError }}</p>
+          <div v-if="addBusy" class="create-progress" role="status">
+            <span>{{ addPhase === 'uploading' ? `正在上传${addTotal ? `：${Math.round(addLoaded * 100 / addTotal)}%` : '…'}` : addPhase === 'processing' ? '服务端校验与转换中…' : '正在更新三维场景…' }}</span>
+            <progress v-if="addPhase === 'uploading' && addTotal" :value="addLoaded" :max="addTotal"></progress>
+            <progress v-else></progress>
+          </div>
+          <p v-if="addError" class="create-error">{{ addError }}</p>
+          <footer class="merge-modal-footer">
+            <button type="button" :disabled="addBusy" @click="addModalOpen = false">取消</button>
+            <button type="button" class="merge-modal-submit" :disabled="addBusy || !!addPreflightError" @click="submitAddModel">{{ addBusy ? '正在添加…' : '上传并添加' }}</button>
+          </footer>
+        </section>
+      </div>
     </div>
   </main>
 </template>
@@ -1170,6 +1364,25 @@ a { color: #78d6b8; } .merge-workspace { display: grid; grid-template-columns: m
 button, select, input { margin: 5px; padding: 7px; color: #edf5ff; background: #122238; border: 1px solid #385574; border-radius: 6px; }
 button { cursor: pointer; transition: border-color .16s ease, background-color .16s ease, box-shadow .16s ease, transform .16s ease; } button:disabled { opacity: .5; cursor: default; }
 @media (hover: hover) { .merge-page button:not(:disabled):hover { border-color: #65d9b4; background-color: #1b3a4b; box-shadow: 0 0 0 1px #65d9b43d, 0 3px 10px #0004; transform: translateY(-1px); } }
+.merge-add-model-btn { width: 100%; margin: 0 0 10px; padding: 9px 12px; border: 1px dashed #65d9b4; border-radius: 7px; background: #102a38; color: #78e6a2; font-weight: 600; }
+.merge-modal-backdrop { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; padding: 16px; background: #040a12b8; }
+.merge-modal { box-sizing: border-box; width: min(520px, 100%); max-height: 90vh; overflow-y: auto; padding: 18px; border: 1px solid #3f6082; border-radius: 10px; background: #0e1e31; box-shadow: 0 18px 48px #000b; }
+.merge-modal-header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.merge-modal-header h2 { margin: 0; font-size: 17px; }
+.merge-modal-header button { margin: 0; padding: 4px 10px; }
+.merge-modal-desc { margin: 0 0 10px; font-size: 13px; color: #adbed2; }
+.merge-modal input[type=file] { box-sizing: border-box; width: 100%; margin: 0 0 10px; border-style: dashed; }
+.merge-modal-files { margin: 0 0 12px; padding-left: 20px; font-size: 13px; }
+.merge-modal-files li { margin: 4px 0; }
+.merge-modal-coords { padding: 10px 12px; margin-bottom: 10px; border: 1px solid #2e4963; border-radius: 8px; background: #091727; }
+.merge-modal-coords h3 { margin: 0 0 8px; font-size: 13px; color: #c7daec; }
+.merge-modal-coords .coordinate-fields label { display: grid; grid-template-columns: 52px minmax(0, 1fr); align-items: center; margin: 2px 0; font-size: 13px; }
+.merge-modal-coords .coordinate-fields input { width: 100%; box-sizing: border-box; margin: 2px 0; }
+.merge-modal-convert { margin-top: 8px; font-size: 13px; color: #c7daec; }
+.merge-modal-convert p { margin: 0 0 6px; }
+.merge-modal-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.merge-modal-footer button { margin: 0; }
+.merge-modal-submit { border-color: #65d9b4; background: #143a33; color: #d8fff0; }
 .scene canvas { display: block; max-width: 100%; height: auto; margin: auto; cursor: crosshair; border: 1px solid #385574; }
 @media (max-width: 950px) { .model-input-content { grid-template-columns: 1fr; } }
 @media (max-width: 1050px) { .coordinate-origin-grid { grid-template-columns: 1fr; } }

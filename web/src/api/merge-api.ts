@@ -73,6 +73,32 @@ export async function createMerge(workspace: string, models: File[][],
   });
 }
 
+export function addMergeModel(id: string, files: File[],
+  coordinate?: { epsg: string; offset: string[]; confirmed: boolean; convert_to?: string },
+  onProgress: (event: MergeUploadProgress) => void = () => {}): Promise<MergeTask> {
+  const form = new FormData();
+  if (coordinate) form.append('coordinate', JSON.stringify(coordinate));
+  files.forEach(file => form.append('files', file));
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open('POST', `/api/v2/gaussian-merges/${encodeURIComponent(id)}/models`);
+    authenticateRequest(request);
+    request.upload.addEventListener('loadstart', () => onProgress({ phase: 'upload', loaded: 0, total: null }));
+    request.upload.addEventListener('progress', event => onProgress({ phase: 'upload', loaded: event.loaded,
+      total: event.lengthComputable ? event.total : null }));
+    request.upload.addEventListener('load', () => onProgress({ phase: 'processing' }));
+    request.addEventListener('load', () => {
+      let body: (MergeTask & { detail?: string }) | null = null;
+      try { body = JSON.parse(request.responseText) as MergeTask & { detail?: string }; } catch { /* handled below */ }
+      if (request.status >= 200 && request.status < 300 && body?.task_id) resolve(body);
+      else reject(new Error(body?.detail ?? `HTTP ${request.status}`));
+    });
+    request.addEventListener('error', () => reject(new Error('上传连接中断，请检查网络后重试')));
+    request.addEventListener('abort', () => reject(new Error('上传已中断')));
+    request.send(form);
+  });
+}
+
 export async function loadMerge(id: string): Promise<MergeTask> {
   return json<MergeTask>(await apiFetch(`/api/v2/gaussian-merges/${encodeURIComponent(id)}`));
 }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { apiFetch } from '../../api/api-auth';
 import { createEditorTask, decimateEditorTask, editorDownloadUrl, editorExportUrl, editorManifestUrl, editorStreamedUrl,
@@ -73,6 +73,11 @@ function operationElapsed(status: string | undefined, startedAt: number | undefi
     ? Math.max(0, Math.floor(clock.value / 1000 - startedAt)) : null;
 }
 const message = ref('');
+let messageTimer: ReturnType<typeof setTimeout> | null = null;
+watch(message, value => {
+  if (messageTimer) { clearTimeout(messageTimer); messageTimer = null; }
+  if (value) messageTimer = setTimeout(() => { message.value = ''; messageTimer = null; }, 3000);
+});
 function clearNotify(expected: string): void {
   if (message.value === expected) message.value = '';
 }
@@ -98,6 +103,14 @@ function initialGeography(source: EditorTask): EditorGeography {
     axes: source.coordinate_metadata?.axes ?? [1, 2, 3], metres_per_unit: 1,
     source_epsg: Number(source.coordinate_metadata?.epsg ?? 0) };
 }
+const referenceGeography = computed(() => {
+  const source = task.value;
+  if (!source) return;
+  if (currentState.value.geography) return currentState.value.geography;
+  const hints = source.coordinate_metadata;
+  if (Number(hints?.epsg) > 0 && hints?.offset.length === 3 && hints.offset.every(v => v != null))
+    return initialGeography(source);
+});
 const defaultClip = (): EditorDisplayClip => ({
     mode: 'off', min: [-1e30, -1e30, -1e30], max: [1e30, 1e30, 1e30],
     center: [0, 0, 0], size: [1, 1, 1],
@@ -111,6 +124,7 @@ function copyClip(value: EditorDisplayClip): EditorDisplayClip {
 const clipThickness = ref(1);
 const workLevel = ref(0);
 const lastPoint = ref<XYZ | null>(null);
+const pickingPoint = ref(false);
 const polygonDraft = ref<[number, number][]>([]);
 const drawingPolygon = ref(false);
 const drawingRectangle = ref(false);
@@ -122,6 +136,10 @@ function copyVolume(rule: Extract<EditorRule, { type: 'sphere' | 'box' }>): type
     : { ...rule, center: [...rule.center], size: [...rule.size], rotation: [...rule.rotation] };
 }
 const boundaryAction = ref<'keep' | 'remove'>('keep');
+const boundaryTab = ref<'polygon' | 'sphere' | 'box'>('polygon');
+const previewRules = ref(false);
+const selectedRuleIndex = ref<number | null>(null);
+const ruleItems = ref<HTMLElement[]>([]);
 const sphereRadius = ref(1);
 const boxSize = ref<XYZ>([1, 1, 1]);
 const boxRotation = ref<XYZ>([0, 0, 0]);
@@ -138,6 +156,13 @@ const displayRules = computed(() => currentState.value.rules.map((rule, index) =
     return { type: 'polygon', action: boundaryAction.value, points: polygonDraft.value } as EditorRule;
   return index === editingVolume.value && volumeDraft.value ? volumeDraft.value : rule;
 }));
+watch([panel, boundaryTab], ([nextPanel, nextTab]) => {
+  if (nextPanel !== 'coordinates' && !(nextPanel === 'bounds' && nextTab !== 'polygon')) pickingPoint.value = false;
+});
+watch(() => displayRules.value.length, count => {
+  if (!count) previewRules.value = false;
+  if (selectedRuleIndex.value !== null && selectedRuleIndex.value >= count) selectedRuleIndex.value = null;
+});
 watch([() => task.value?.task_id, () => JSON.stringify(currentState.value.display_clip ?? null)], () => {
   clip.value = currentState.value.display_clip ? copyClip(currentState.value.display_clip) : defaultClip();
 }, { immediate: true });
@@ -229,14 +254,15 @@ watch(() => route.params.taskId, id => {
   if (!downloadClosing.value) downloadController?.abort();
   feedback.value = {};
   task.value = null; taskLoading.value = typeof id === 'string'; taskLoadError.value = ''; geographyTaskId = '';
-  lastPoint.value = null; coordinateResult.value = null; restoreVersionId.value = '';
+  lastPoint.value = null; pickingPoint.value = false; coordinateResult.value = null; restoreVersionId.value = '';
   polygonDraft.value = []; editingPolygon.value = null; drawingPolygon.value = false; drawingRectangle.value = false;
+  previewRules.value = false; selectedRuleIndex.value = null;
   editingVolume.value = null; volumeDraft.value = null; message.value = ''; panel.value = 'lod';
   void refresh();
 }, { immediate: true });
 timer = setInterval(() => { clock.value = Date.now(); if (route.params.taskId && !taskLoadError.value && submittingTask.value !== 'export') void refresh(); }, 1500);
 onMounted(() => window.addEventListener('keydown', historyShortcut));
-onUnmounted(() => { if (timer) clearInterval(timer); window.removeEventListener('keydown', historyShortcut);
+onUnmounted(() => { if (timer) clearInterval(timer); if (messageTimer) clearTimeout(messageTimer); window.removeEventListener('keydown', historyShortcut);
   if (!downloadClosing.value) downloadController?.abort(); });
 
 function selectFiles(event: Event): void {
@@ -321,9 +347,30 @@ async function addPolygon(): Promise<void> {
   drawingRectangle.value = false;
   editingPolygon.value = null;
 }
+function selectRule(index: number | null): void {
+  selectedRuleIndex.value = index;
+  if (index === null || panel.value !== 'bounds') return;
+  void nextTick(() => ruleItems.value[index]?.scrollIntoView({ block: 'nearest' }));
+}
+function editRuleFromScene(index: number): void {
+  const rule = currentState.value.rules[index];
+  if (!rule) return;
+  panel.value = 'bounds';
+  selectedRuleIndex.value = index;
+  if (rule.type === 'polygon') {
+    editingVolume.value = null; volumeDraft.value = null;
+    editPolygon(index);
+  } else {
+    polygonDraft.value = []; editingPolygon.value = null; drawingPolygon.value = false; drawingRectangle.value = false;
+    editVolume(index);
+  }
+  void nextTick(() => ruleItems.value[index]?.scrollIntoView({ block: 'nearest' }));
+}
 function editPolygon(index: number): void {
   const rule = currentState.value.rules[index];
   if (rule.type !== 'polygon') return;
+  boundaryTab.value = 'polygon';
+  selectedRuleIndex.value = index;
   editingPolygon.value = index;
   drawingPolygon.value = false;
   drawingRectangle.value = false;
@@ -333,6 +380,7 @@ function editPolygon(index: number): void {
 function editVolume(index: number): void {
   const rule = currentState.value.rules[index];
   if (rule.type === 'polygon') return;
+  selectedRuleIndex.value = index;
   editingVolume.value = index;
   volumeDraft.value = copyVolume(rule);
 }
@@ -388,7 +436,8 @@ function addBox(): void {
     rotation }, '新增长方体边界');
 }
 function removeRule(index: number): void {
-  editingVolume.value = null; volumeDraft.value = null;
+  if (editingPolygon.value !== null) { polygonDraft.value = []; editingPolygon.value = null; }
+  editingVolume.value = null; volumeDraft.value = null; selectedRuleIndex.value = null;
   void saveEdit('移除边界', { ...currentState.value, rules: currentState.value.rules.filter((_, i) => i !== index) });
 }
 function picked(point: XYZ): void {
@@ -409,6 +458,22 @@ function pickPolygonPoint(point: [number, number]): void {
   polygonDraft.value = rectangle;
   drawingRectangle.value = false;
   message.value = '矩形草稿已生成，请检查顶点后保存边界';
+}
+async function togglePolygonDrawing(): Promise<void> {
+  if (!drawingPolygon.value) {
+    drawingPolygon.value = true;
+    return;
+  }
+  if (!polygonDraft.value.length) {
+    drawingPolygon.value = false;
+    return;
+  }
+  await addPolygon();
+}
+async function finishBoundaryEditing(): Promise<void> {
+  if (drawingPolygon.value) { await togglePolygonDrawing(); return; }
+  if (editingPolygon.value !== null) { await addPolygon(); return; }
+  if (editingVolume.value !== null) await saveVolume();
 }
 function toggleRectangleDrawing(): void {
   if (drawingRectangle.value) {
@@ -785,15 +850,16 @@ async function downloadManifest(version: string, level: number, format: 'ply' | 
       </div>
     </template>
     <div v-else class="editor-stage" :style="{ '--editor-toolbar-bottom': `${toolbarBottom}px` }">
-      <EditorViewport v-if="task.status === 'ready' && task.preview_url && task.metadata" :preview-url="task.preview_url"
+      <EditorViewport v-if="task.status === 'ready' && task.preview_url && task.metadata" :key="task.task_id" :geography="referenceGeography" :preview-url="task.preview_url"
         :gaussian-url="currentUrl" :filename="currentFilename" :gaussian-lod="task.available_levels.length > 1 && !selectedLod && !useDerived ? workLevel : undefined" :origin="task.metadata.origin"
         :point-count="levelCount" :lod-label="`LOD ${workLevel}`" :preview-lod-label="`LOD ${previewLevel}`"
         :preview-point-count="task.metadata.source_point_count" :clip="clip" :transform="currentTransform"
-        :rules="displayRules" :polygon-draft="polygonDraft" :editing-polygon-index="editingPolygon"
+        :rules="displayRules" :preview-rules="previewRules" :selected-rule-index="selectedRuleIndex" :polygon-draft="polygonDraft" :editing-polygon-index="editingPolygon"
         :snapping-polygon="panel === 'bounds'" :drawing-polygon="panel === 'bounds' && (drawingPolygon || drawingRectangle)"
         :drawing-rectangle="panel === 'bounds' && drawingRectangle"
-        :clip-editing="panel === 'slice' && !taskOperationBusy" @clip-values-changed="updateClipValues"
-        :editing-volume-index="editingVolume" @pick-polygon="pickPolygonPoint"
+        :clip-editing="panel === 'slice' && !taskOperationBusy" :picking-point="pickingPoint" @picking-changed="pickingPoint = $event" @clip-values-changed="updateClipValues"
+        :editing-volume-index="editingVolume" @pick-polygon="pickPolygonPoint" @close-polygon="addPolygon"
+        @finish-editing="finishBoundaryEditing" @select-rule="selectRule" @edit-rule="editRuleFromScene"
         :large-original-bytes="largeOriginalBytes" :large-original-count="largeOriginalCount" @pick="picked"
         :adaptive-lod-preview="adaptiveStreamPreview"
         @toolbar-height-changed="toolbarBottom = $event"
@@ -844,37 +910,90 @@ async function downloadManifest(version: string, level: number, format: 'ply' | 
           <p v-if="pendingEdit" role="status">{{ pendingEdit }}</p>
         </template>
         <template v-else-if="panel === 'bounds'">
-          <p>多边形逐点绘制；矩形在场景中点击两个对角点即可生成四点草稿。平面边界沿模型全高生效；「场景取点」用于球心或坐标查询。</p>
-          <p>紧贴边界的高斯可能受预览精度影响，请以处理成果为准。</p>
-          <p v-if="lastPoint">当前取点：{{ lastPoint.map(value => value.toFixed(3)).join('，') }}</p>
-          <label>边界规则<select v-model="boundaryAction"><option value="keep">保留内部</option><option value="remove">剔除内部</option></select></label>
-          <button type="button" :disabled="drawingRectangle" @click="drawingPolygon = !drawingPolygon">{{ drawingPolygon ? '结束 2D 绘制' : '开始 2D 绘制' }}</button>
-          <button type="button" :disabled="drawingPolygon || (!drawingRectangle && !!polygonDraft.length)" @click="toggleRectangleDrawing">{{ drawingRectangle ? '取消矩形绘制' : '两点绘制 2D 矩形' }}</button>
-          <p>{{ editingPolygon === null ? '平面草稿' : '正在编辑平面边界' }}：{{ polygonDraft.length }} 点</p>
-          <div v-for="(point, index) in polygonDraft" :key="index" class="editor-clip-row editor-vertex-row"><span>{{ index + 1 }}</span><input v-model.number="point[0]" type="number" step="any" :aria-label="`顶点 ${index + 1} X`"><input v-model.number="point[1]" type="number" step="any" :aria-label="`顶点 ${index + 1} Y`"><button type="button" @click="polygonDraft.splice(index, 1)">删点</button></div>
-          <button type="button" :disabled="polygonDraft.length < 3" @click="addPolygon">{{ editingPolygon === null ? '完成 2D 平面边界' : '保存平面边界' }}</button>
-          <button type="button" :disabled="!polygonDraft.length" @click="polygonDraft = []; editingPolygon = null; drawingPolygon = false; drawingRectangle = false">清空草稿</button>
-          <label>球半径<input v-model.number="sphereRadius" type="number" min="0.001" step="any"></label>
-          <button type="button" :disabled="!lastPoint || sphereRadius <= 0" @click="addSphere">以取点为球心添加球体</button>
-          <div class="editor-size"><label v-for="(_, axis) in boxSize" :key="axis">{{ ['X','Y','Z'][axis] }} 尺寸<input v-model.number="boxSize[axis]" type="number" min="0.001" step="any"></label></div>
-          <div class="editor-size"><label v-for="(_, axis) in boxRotation" :key="axis">{{ ['X','Y','Z'][axis] }} 旋转角度<input v-model.number="boxRotation[axis]" type="number" step="any"></label></div>
-          <button type="button" :disabled="!lastPoint || boxSize.some(value => value <= 0)" @click="addBox">以取点为中心添加长方体</button>
-          <h3>已有边界</h3><p v-if="!currentState.rules.length">暂无边界</p>
-          <div v-for="(rule, index) in currentState.rules" :key="index" class="editor-rule"><span>{{ index + 1 }}．{{ { polygon: '平面', sphere: '球体', box: '长方体' }[rule.type] }} · {{ rule.action === 'keep' ? '保留内部' : '剔除内部' }}</span><button v-if="rule.type === 'polygon'" type="button" @click="editPolygon(index)">编辑顶点</button><button v-else type="button" @click="editVolume(index)">编辑体积</button><button type="button" @click="removeRule(index)">移除</button></div>
-          <template v-if="volumeDraft">
+          <div class="editor-bounds-top">
+            <div class="editor-segment" role="radiogroup" aria-label="边界规则">
+              <button type="button" :class="{ active: boundaryAction === 'keep', keep: true }" @click="boundaryAction = 'keep'">保留内部</button>
+              <button type="button" :class="{ active: boundaryAction === 'remove', remove: true }" @click="boundaryAction = 'remove'">剔除内部</button>
+            </div>
+            <button type="button" class="editor-full-btn" :class="{ active: previewRules }" :disabled="!displayRules.length" @click="previewRules = !previewRules">{{ previewRules ? '退出裁剪预览（恢复完整底图）' : '预览边界裁剪效果' }}</button>
+          </div>
+          <div class="editor-bounds-card">
+            <div class="editor-type-tabs" role="tablist" aria-label="边界类型">
+              <button type="button" role="tab" :aria-selected="boundaryTab === 'polygon'" :class="{ active: boundaryTab === 'polygon' }" @click="boundaryTab = 'polygon'">平面</button>
+              <button type="button" role="tab" :aria-selected="boundaryTab === 'sphere'" :class="{ active: boundaryTab === 'sphere' }" @click="boundaryTab = 'sphere'">球体</button>
+              <button type="button" role="tab" :aria-selected="boundaryTab === 'box'" :class="{ active: boundaryTab === 'box' }" @click="boundaryTab = 'box'">长方体</button>
+            </div>
+            <div v-if="boundaryTab === 'polygon'" class="editor-tab-body">
+              <div class="editor-btn-pair">
+                <button type="button" :class="{ active: drawingPolygon }" :disabled="drawingRectangle" @click="togglePolygonDrawing">{{ drawingPolygon ? '完成' : '添加边界' }}</button>
+                <button type="button" :class="{ active: drawingRectangle }" :disabled="drawingPolygon || (!drawingRectangle && !!polygonDraft.length)" @click="toggleRectangleDrawing">{{ drawingRectangle ? '取消矩形' : '两点画矩形' }}</button>
+              </div>
+              <p class="editor-sub-hint">沿全高生效 · 点击首点或空白处右击可快速闭合保存</p>
+              <div v-if="polygonDraft.length || editingPolygon !== null" class="editor-draft-box">
+                <div class="editor-draft-head">
+                  <span>{{ editingPolygon === null ? '当前草稿' : `编辑边界 #${editingPolygon + 1}` }}（{{ polygonDraft.length }} 点）</span>
+                  <div class="editor-draft-actions">
+                    <button type="button" class="active" :disabled="polygonDraft.length < 3" @click="addPolygon">{{ editingPolygon === null ? '保存' : '完成编辑' }}</button>
+                    <button type="button" @click="polygonDraft = []; editingPolygon = null; drawingPolygon = false; drawingRectangle = false">清空</button>
+                  </div>
+                </div>
+                <div class="editor-vertex-list">
+                  <div v-for="(point, index) in polygonDraft" :key="index" class="editor-clip-row editor-vertex-row"><span>{{ index + 1 }}</span><input v-model.number="point[0]" type="number" step="any" :aria-label="`顶点 ${index + 1} X`"><input v-model.number="point[1]" type="number" step="any" :aria-label="`顶点 ${index + 1} Y`"><button type="button" @click="polygonDraft.splice(index, 1)">删</button></div>
+                </div>
+              </div>
+            </div>
+            <div v-else-if="boundaryTab === 'sphere'" class="editor-tab-body">
+              <button type="button" class="editor-full-btn" :class="{ active: pickingPoint }" @click="pickingPoint = !pickingPoint">{{ pickingPoint ? '请在场景中点击球心（点此取消）' : lastPoint ? '重新选取球心' : '在场景中选取球心' }}</button>
+              <p v-if="lastPoint" class="editor-pick-status ready">球心：{{ lastPoint.map(value => value.toFixed(2)).join('，') }}</p>
+              <label class="editor-inline-field"><span>球半径 (m)</span><input v-model.number="sphereRadius" type="number" min="0.001" step="any"></label>
+              <button type="button" class="editor-full-btn" :disabled="!lastPoint || sphereRadius <= 0" @click="addSphere">添加球体边界</button>
+            </div>
+            <div v-else class="editor-tab-body">
+              <button type="button" class="editor-full-btn" :class="{ active: pickingPoint }" @click="pickingPoint = !pickingPoint">{{ pickingPoint ? '请在场景中点击中心（点此取消）' : lastPoint ? '重新选取中心点' : '在场景中选取中心点' }}</button>
+              <p v-if="lastPoint" class="editor-pick-status ready">中心：{{ lastPoint.map(value => value.toFixed(2)).join('，') }}</p>
+              <span class="editor-field-group-label">尺寸 (m)</span>
+              <div class="editor-size"><label v-for="(_, axis) in boxSize" :key="axis">{{ ['X','Y','Z'][axis] }}<input v-model.number="boxSize[axis]" type="number" min="0.001" step="any"></label></div>
+              <span class="editor-field-group-label">旋转角度 (°)</span>
+              <div class="editor-size"><label v-for="(_, axis) in boxRotation" :key="axis">{{ ['X','Y','Z'][axis] }}<input v-model.number="boxRotation[axis]" type="number" step="any"></label></div>
+              <button type="button" class="editor-full-btn" :disabled="!lastPoint || boxSize.some(value => value <= 0)" @click="addBox">添加长方体边界</button>
+            </div>
+          </div>
+          <div class="editor-rules-section">
+            <div class="editor-rules-head">
+              <h3>已有边界</h3>
+              <span class="editor-rules-count">{{ currentState.rules.length }}</span>
+            </div>
+            <p v-if="!currentState.rules.length" class="editor-sub-hint">暂无边界 · 多个保留边界取并集，再减去剔除边界</p>
+            <div v-for="(rule, index) in currentState.rules" :key="index" ref="ruleItems" class="editor-rule" :class="{ selected: selectedRuleIndex === index || editingPolygon === index || editingVolume === index }" @click="selectedRuleIndex = index">
+              <span class="editor-rule-name"><i class="editor-rule-dot" :class="rule.action" aria-hidden="true" />{{ index + 1 }}. {{ { polygon: '平面', sphere: '球体', box: '长方体' }[rule.type] }} · {{ rule.action === 'keep' ? '保留' : '剔除' }}</span>
+              <div class="editor-rule-ops">
+                <button v-if="rule.type === 'polygon'" type="button" :class="{ active: editingPolygon === index }" @click.stop="editingPolygon === index ? addPolygon() : editPolygon(index)">{{ editingPolygon === index ? '完成编辑' : '编辑顶点' }}</button>
+                <button v-else type="button" :class="{ active: editingVolume === index }" @click.stop="editVolume(index)">编辑体积</button>
+                <button type="button" @click.stop="removeRule(index)">移除</button>
+              </div>
+            </div>
+          </div>
+          <div v-if="volumeDraft" class="editor-bounds-card editor-volume-edit">
             <h3>编辑{{ volumeDraft.type === 'sphere' ? '球形' : '长方体' }}边界</h3>
-            <p>拖动青色手柄调整中心 X／Y、紫色手柄调整中心 Z；{{ volumeDraft.type === 'sphere' ? '拖动水平或 Z 向黄色手柄调整球半径；' : '拖动实心手柄调整三轴尺寸，空心手柄绕对应局部轴旋转；' }}保存后写入一条历史记录。</p>
-            <label>范围规则<select v-model="volumeDraft.action"><option value="keep">保留内部</option><option value="remove">剔除内部</option></select></label>
-            <div class="editor-size"><label v-for="(_, axis) in volumeDraft.center" :key="axis">中心 {{ ['X','Y','Z'][axis] }}<input v-model.number="volumeDraft.center[axis]" type="number" step="any"></label></div>
-            <label v-if="volumeDraft.type === 'sphere'">球半径<input v-model.number="volumeDraft.radius" type="number" min="0.001" step="any"></label>
+            <p class="editor-sub-hint">青色手柄移 X／Y · 紫色移 Z · {{ volumeDraft.type === 'sphere' ? '黄色调半径' : '实心调尺寸 · 空心旋转' }}</p>
+            <div class="editor-segment" role="radiogroup" aria-label="范围规则">
+              <button type="button" :class="{ active: volumeDraft.action === 'keep', keep: true }" @click="volumeDraft.action = 'keep'">保留内部</button>
+              <button type="button" :class="{ active: volumeDraft.action === 'remove', remove: true }" @click="volumeDraft.action = 'remove'">剔除内部</button>
+            </div>
+            <span class="editor-field-group-label">中心</span>
+            <div class="editor-size"><label v-for="(_, axis) in volumeDraft.center" :key="axis">{{ ['X','Y','Z'][axis] }}<input v-model.number="volumeDraft.center[axis]" type="number" step="any"></label></div>
+            <label v-if="volumeDraft.type === 'sphere'" class="editor-inline-field"><span>球半径 (m)</span><input v-model.number="volumeDraft.radius" type="number" min="0.001" step="any"></label>
             <template v-else>
-              <div class="editor-size"><label v-for="(_, axis) in volumeDraft.size" :key="axis">{{ ['X','Y','Z'][axis] }} 尺寸<input v-model.number="volumeDraft.size[axis]" type="number" min="0.001" step="any"></label></div>
-              <p>旋转四元数按 W／X／Y／Z 输入，保存时归一化。</p>
+              <span class="editor-field-group-label">尺寸 (m)</span>
+              <div class="editor-size"><label v-for="(_, axis) in volumeDraft.size" :key="axis">{{ ['X','Y','Z'][axis] }}<input v-model.number="volumeDraft.size[axis]" type="number" min="0.001" step="any"></label></div>
+              <span class="editor-field-group-label">旋转四元数 (W / X / Y / Z)</span>
               <div class="editor-size editor-quaternion"><label v-for="(_, axis) in volumeDraft.rotation" :key="axis">{{ ['W','X','Y','Z'][axis] }}<input v-model.number="volumeDraft.rotation[axis]" type="number" step="any"></label></div>
             </template>
-            <button type="button" @click="saveVolume">保存体积边界</button>
-            <button type="button" @click="editingVolume = null; volumeDraft = null">取消编辑</button>
-          </template>
+            <div class="editor-btn-pair">
+              <button type="button" class="active" @click="saveVolume">保存体积边界</button>
+              <button type="button" @click="editingVolume = null; volumeDraft = null">取消编辑</button>
+            </div>
+          </div>
         </template>
         <template v-else-if="panel === 'slice'">
           <p>剖切仅改变场景显示；裁剪导出请使用「边界」规则。</p>
@@ -912,6 +1031,7 @@ async function downloadManifest(version: string, level: number, format: 'ply' | 
           <button type="button" :disabled="originBusy || historyBusy || !lastPoint" @click="setProjectedOriginFromWgs84(true)">将场景取点定位到此经纬度</button>
           <h3>东／北／上对应文件轴</h3><label v-for="(_, axis) in geographyDraft.axes" :key="axis">{{ ['东','北','上'][axis] }}<select v-model.number="geographyDraft.axes[axis]"><option v-for="candidate in [1,-1,2,-2,3,-3]" :key="candidate" :value="candidate">{{ candidate > 0 ? '+' : '−' }}{{ ['X','Y','Z'][Math.abs(candidate) - 1] }}</option></select></label>
           <button type="button" :disabled="originBusy" @click="saveGeography">保存坐标设置</button>
+          <button type="button" :class="{ active: pickingPoint }" @click="pickingPoint = !pickingPoint">{{ pickingPoint ? '点击场景取点（点此取消）' : '在场景中取点' }}</button>
           <p v-if="lastPoint">场景／文件坐标：{{ lastPoint.map(value => value.toFixed(3)).join('，') }}</p>
           <button type="button" :disabled="coordinateBusy || !lastPoint || !currentState.geography" @click="queryCoordinates">{{ coordinateBusy ? '正在转换…' : '查询取点坐标' }}</button>
           <template v-if="coordinateResult"><p>独立场景坐标：{{ coordinateResult.independent.join('，') }}</p><p>原 EPSG 投影坐标：{{ coordinateResult.projected.join('，') }}</p><p>WGS84：{{ coordinateResult.longitude.toFixed(8) }}°，{{ coordinateResult.latitude.toFixed(8) }}°</p><p>{{ coordinateResult.height_note }}</p></template>
@@ -956,9 +1076,8 @@ async function downloadManifest(version: string, level: number, format: 'ply' | 
             </p>
           </section>
           </template>
-          <div v-if="!task.versions.length">
-            <p>先处理选中层级，再按层生成单文件 SOG，或将整组层级生成为流式 SOG。</p>
-            <button type="button" @click="panel = 'lod'">选择并处理层级</button>
+          <div v-if="!task.versions.length && task.process_status !== 'queued' && task.process_status !== 'running'">
+            <button type="button" @click="panel = 'lod'">前往层级／抽稀</button>
           </div>
         </template>
       </aside>
@@ -991,14 +1110,53 @@ async function downloadManifest(version: string, level: number, format: 'ply' | 
 .editor-panel-history .editor-history { overflow-y: auto; margin: 4px 0 0; padding-right: 6px; }
 .editor-panel header { display: flex; justify-content: space-between; align-items: center; }.editor-panel header h2 { margin: 0 0 12px; font-size: 18px; }
 .editor-panel button { margin: 3px; padding: 7px 9px; border: 1px solid #4a6a84; border-radius: 6px; color: #edf5ff; background: #17334c; }
+.editor-panel button.active { border-color: #78d6b8; color: #78d6b8; background: #12382f; }
+.editor-bounds-top { display: grid; gap: 8px; margin-bottom: 10px; }
+.editor-segment { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px; padding: 3px; border: 1px solid #35526d; border-radius: 7px; background: #091828; }
+.editor-segment button { margin: 0; padding: 6px 8px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: #9db4ca; font-size: 13px; }
+.editor-segment button.active.keep { border-color: #56dd9a88; background: #12382f; color: #78e6a2; }
+.editor-segment button.active.remove { border-color: #ff826a88; background: #3b1d1c; color: #ff9c8a; }
+.editor-full-btn { width: 100%; margin: 0 !important; }
+.editor-bounds-card { padding: 10px; border: 1px solid #2e4963; border-radius: 8px; background: #0b1a2be0; }
+.editor-type-tabs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 4px; margin-bottom: 10px; padding: 3px; border-radius: 6px; background: #071320; }
+.editor-type-tabs button { margin: 0; padding: 6px 4px; border: 1px solid transparent; border-radius: 5px; background: transparent; color: #9db4ca; font-size: 13px; }
+.editor-type-tabs button.active { border-color: #4f7da0; background: #173550; color: #edf5ff; }
+.editor-tab-body { display: grid; gap: 8px; }
+.editor-btn-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.editor-btn-pair button { margin: 0; }
+.editor-sub-hint { margin: 0; font-size: 12px; color: #91aac2 !important; line-height: 1.4; }
+.editor-pick-status { margin: 0; padding: 6px 8px; border: 1px dashed #3b5873; border-radius: 5px; font-size: 12px; color: #9db4ca !important; background: #081523; }
+.editor-pick-status.ready { border-style: solid; border-color: #56dd9a66; color: #9be8c4 !important; }
+.editor-inline-field { display: flex !important; align-items: center; justify-content: space-between; gap: 10px; margin: 0 !important; font-size: 13px; }
+.editor-inline-field input { width: 140px !important; margin-top: 0 !important; }
+.editor-field-group-label { font-size: 12px; color: #9db4ca; }
+.editor-tab-body .editor-size label, .editor-volume-edit .editor-size label { margin: 0; font-size: 12px; color: #9db4ca; }
+.editor-draft-box { padding-top: 8px; border-top: 1px solid #263f57; }
+.editor-draft-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px; font-size: 12px; color: #c7daec; }
+.editor-draft-actions { display: flex; gap: 4px; }
+.editor-draft-actions button { margin: 0; padding: 4px 8px; font-size: 12px; }
+.editor-vertex-list { max-height: 180px; overflow-y: auto; padding-right: 2px; }
+.editor-rules-section { margin-top: 12px; }
+.editor-rules-head { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.editor-rules-head h3 { margin: 0; font-size: 14px; }
+.editor-rules-count { padding: 1px 7px; border-radius: 999px; background: #19354f; color: #9ec5e6; font-size: 12px; }
+.editor-rule-name { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; }
+.editor-rule-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.editor-rule-dot.keep { background: #56dd9a; }
+.editor-rule-dot.remove { background: #ff826a; }
+.editor-rule-ops { display: flex; gap: 4px; }
+.editor-rule-ops button { margin: 0; padding: 4px 8px; font-size: 12px; }
+.editor-volume-edit { display: grid; gap: 8px; margin-top: 10px; }
+.editor-volume-edit h3 { margin: 0; font-size: 14px; }
 .editor-panel label { display: block; margin: 10px 0; }.editor-panel :is(input[type=number], select) { box-sizing: border-box; width: 100%; margin-top: 4px; padding: 7px; border: 1px solid #42617d; border-radius: 5px; background: #091828; color: #edf5ff; }
 .editor-panel input[type=checkbox] { margin-right: 7px; }.editor-panel p { color: #c0d1e0; line-height: 1.45; }
-.editor-size { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }.editor-rule { display: flex; align-items: center; justify-content: space-between; gap: 6px; border-top: 1px solid #324b63; }
+.editor-size { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }.editor-rule { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 6px; border-top: 1px solid #324b63; border-left: 3px solid transparent; border-radius: 4px; cursor: pointer; }
+.editor-rule.selected { border-left-color: #f6d265; background: #243f58; }
 .editor-quaternion { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .editor-clip-row { display: grid; grid-template-columns: 20px 1fr 1fr; gap: 6px; margin: 6px 0; }.editor-clip-row input { min-width: 0; padding: 6px; border: 1px solid #42617d; border-radius: 5px; background: #091828; color: #edf5ff; }
 .editor-vertex-row { grid-template-columns: 20px 1fr 1fr auto; }
 .editor-history { padding-left: 0; list-style: none; }.editor-history button { display: block; width: 100%; text-align: left; }.editor-history button.active { border-color: #78d6b8; color: #78d6b8; }.editor-history small { display: block; color: #a8bbcc; }
-.editor-message { position: absolute; z-index: 6; left: 12px; bottom: 56px; max-width: min(600px, calc(100% - 24px)); padding: 9px 12px; border: 1px solid #78d6b8; border-radius: 6px; background: #12382f; pointer-events: none; }
+.editor-message { position: absolute; z-index: 6; top: var(--editor-toolbar-bottom, 60px); left: 50%; transform: translateX(-50%); margin: 0; max-width: min(600px, calc(100% - 24px)); padding: 9px 14px; border: 1px solid #78d6b8; border-radius: 6px; background: #12382fe8; box-shadow: 0 8px 24px #0008; pointer-events: none; }
 .editor-edit-status { position: absolute; z-index: 6; left: 12px; bottom: 98px; margin: 0; padding: 7px 10px; border-radius: 6px; background: #102136e8; pointer-events: none; }
 .editor-download-progress { position: absolute; z-index: 6; right: 12px; bottom: 44px; margin: 0; padding: 7px 10px; border-radius: 6px; background: #102136e8; }
 .editor-entry-message { margin: 0 auto; width: min(1040px, calc(100% - 40px)); }

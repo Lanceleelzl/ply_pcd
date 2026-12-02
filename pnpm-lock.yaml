@@ -41,6 +41,9 @@ importers:
       vue-router:
         specifier: 4.6.4
         version: 4.6.4(vue@3.5.42(typescript@5.9.3))
+      web-ifc:
+        specifier: 0.0.81
+        version: 0.0.81
     devDependencies:
       '@types/node':
         specifier: ^26.2.0
@@ -577,6 +580,9 @@ packages:
       typescript:
         optional: true
 
+  web-ifc@0.0.81:
+    resolution: {integrity: sha512-1RV6EGpny6im7USgSXMn0HYavy4VCNZCp9UV+zfy1xffku3OBLL5DxQR475HMgs1CCfMvxG41dqGtQYAkGS5lw==}
+
   webgpu@0.4.0:
     resolution: {integrity: sha512-F5pimn3Aoi0zWjuRdiVs5TnrUwSzD2lESBohsIUsqyitWkGRQlXU2fhV6ycXlQTa1bvAf3sjqiUpBEpmSQ5ptA==}
 
@@ -1006,6 +1012,8 @@ snapshots:
       '@vue/shared': 3.5.42
     optionalDependencies:
       typescript: 5.9.3
+
+  web-ifc@0.0.81: {}
 
   webgpu@0.4.0:
     dependencies:

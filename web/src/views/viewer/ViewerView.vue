@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, toRaw, watch } from 'vue';
-import CoordinateAnnotations from './CoordinateAnnotations.vue';
+import { markRaw, computed, onMounted, onUnmounted, reactive, ref, shallowRef, toRaw, watch } from 'vue';
+import CoordinateAnnotations, { type AnnotationMarkData } from './CoordinateAnnotations.vue';
 import ViewportCube from '../../components/ViewportCube.vue';
+import ViewportWatermark from '../../components/ViewportWatermark.vue';
 import { providers, readMapService, type Provider, type RasterLayer } from './map-service';
 import type { MapOptions } from './project-map';
 import type { ViewerSection } from './viewer-sections';
@@ -11,24 +12,749 @@ import type { TransformParameters } from '../../coordinate-math';
 import { readOrigin, cgcsProjections, isGeographic, metricCode, convertOrigin, geographicPosition, sceneOffset, type GeoOrigin } from './viewer-origin';
 import { mountViewControls } from '../workbench/view-controls';
 import '../../view-gizmo.css';
-import { GaussianViewer } from '../../engine/modules/GaussianViewer';
-import { collectDirectoryFiles, pickDirectory, type PickedDirectoryHandle } from '../../shared/directory-selection';
+import { GaussianViewer, renderQualities, type RenderQuality } from '../../engine/modules/GaussianViewer';
+import {
+  describeVectorHeightFallback,
+  VIEWER_VECTOR_DISPLAY_OPTIONS,
+  type CoordDisplayFormat,
+  type CoordLabelMode,
+  type GaussianProjectionMode,
+  type TowerGroupInfo,
+  type TowerLabelStyle,
+  type TowerOverride,
+} from './vector-projection';
+import {
+  collectDirectoryFiles,
+  ensureHandlePermission,
+  pickDirectory,
+  pickFile,
+  type PickedDirectoryHandle,
+  type PickedFileHandle,
+  type PickedHandle,
+} from '../../shared/directory-selection';
+import {
+  attachStoredHandles,
+  deleteSceneRecord,
+  downloadSceneConfig,
+  listSavedScenes,
+  parseSceneConfig,
+  sanitizeVectorDataForSave,
+  saveSceneRecord,
+  type SavedAnnotationRecord,
+  type SavedLayerRecord,
+  type SavedSceneRecord,
+  type SavedVectorRecord,
+} from '../gim/gim-scene-store';
+import type { VectorData } from './vector-data';
 import { localModel } from './local-model';
 import { readLocalLas } from './local-las';
 import {copcApi,submitCopc,type CopcJob} from '../../api/copc';
 import {getApiKey} from '../../api/api-auth';
 import {useBackgroundCacheStore} from '../../stores/background-cache-store';
+import {gimFingerprint,isCollapsedWrapper,readGim,treeNodeFor,type GimData,type Part} from '../gim/gim-data';
+import GimTree from '../gim/GimTree.vue';
+const props=defineProps<{gimMode?:boolean}>();
+const gimPicker=ref<HTMLInputElement>();
+const gimLoading=ref<{title:string;detail:string;percent?:number}|null>(null);
+const modelLoading=ref<{title:string;detail:string;percent?:number}|null>(null);
+const activeLoading=computed(()=>gimLoading.value??modelLoading.value);
+const sceneLoadingTitle=ref('');
+const staticGaussianNames=computed(()=>layers.filter(l=>!l.loading && l.visible && !l.gim && l.format && /^(PLY|PLY Compressed|SPZ|SOG)$/i.test(l.format)).map(l=>l.name));
+const streamedGaussianNames=computed(()=>layers.filter(l=>!l.loading && l.visible && !l.gim && l.format && /^(流式 SOG|LCC2?)$/i.test(l.format)).map(l=>l.name));
+const renderQualityHint=computed(()=>{
+  if(!staticGaussianNames.value.length) return '';
+  if(streamedGaussianNames.value.length){
+    return `渲染质量预算仅对流式模型（${streamedGaussianNames.value.join('、')}）生效；单文件模型（${staticGaussianNames.value.join('、')}）将全量渲染并占用总预算。`;
+  }
+  return `渲染质量预算仅对流式 SOG、LCC、LCC2 等多级 LOD 数据生效；当前单文件模型（${staticGaussianNames.value.join('、')}）不支持按预算裁剪，此设置不会生效，将按全量高斯渲染。`;
+});
+type GimState={hidden:Set<number>;storageKey:string;data:GimData;chosen?:Part;loadingId?:number;revision:number;azimuth?:number};
+async function setPartVisible(part:Part,visible:boolean){
+  const layer=selected.value;
+  const state=layer?.gim;
+  if(!layer||!state||!viewer)return;
+  if(visible){
+    state.hidden.delete(part.id);
+    viewer.gimPartVisible(layer.id,part,true);
+    for(let p=part.parent;p;p=p.parent){
+      if(state.hidden.has(p.id)){
+        state.hidden.delete(p.id);
+        viewer.gimPartVisible(layer.id,p,true);
+      }
+    }
+    if(part.kind==='ifc' && !part.children.length){
+      const res=resources.get(layer.id);
+      if(!res)return;
+      state.loadingId=part.id;
+      layer.status='正在加载 '+part.label;
+      gimLoading.value={title:'正在加载内嵌 IFC',detail:part.label};
+      try{
+        const added=await viewer.loadGimIfc(layer.id,part,res.controller.signal);
+        state.revision++;
+        layer.status='已叠加 '+part.label+'（'+added+' 个几何实例）';
+      }catch(error){
+        state.hidden.add(part.id);
+        viewer.gimPartVisible(layer.id,part,false);
+        layer.status=String(error);
+      }finally{
+        if(state.loadingId===part.id)state.loadingId=undefined;
+        gimLoading.value=null;
+      }
+    }
+  }else{
+    state.hidden.add(part.id);
+    viewer.gimPartVisible(layer.id,part,false);
+  }
+}
+function choosePart(part:Part){
+  const state=selected.value?.gim;
+  if(!state)return;
+  state.chosen=treeNodeFor(part);
+  viewer?.highlightGim(selectedId.value,state.chosen);
+}
+function focusPart(part:Part){
+  choosePart(part);
+  if(!viewer?.focusGimPart(selectedId.value,part)){
+    showNotice(part.kind==='ifc' ? '请先勾选该 IFC 文件后再双击定位' : '当前构件无可聚焦的几何');
+  }
+}
+type PropertySection={name:string;rows:[string,string][];defaultOpen:boolean};
+function mergeGroupedRows(rawRows:Part['rows']){
+  const groupOrder=['设计参数','基本属性','工程属性','IFC'];
+  const byGroup=new Map<string,[string,string][]>();
+  for(const [rawGroup,rawKey,rawVal] of rawRows){
+    const group=rawGroup?.trim() || '其他属性';
+    const key=rawKey?.trim() || '';
+    const val=rawVal?.trim() || '';
+    if(!key && !val) continue;
+    let list=byGroup.get(group);
+    if(!list){ list=[]; byGroup.set(group,list); }
+    const existing=key ? list.find(item=>item[0]===key) : undefined;
+    if(existing){
+      if(!existing[1] && val) existing[1]=val;
+      else if(val && existing[1]!==val) list.push([key,val]);
+    }else{
+      list.push([key || '属性',val]);
+    }
+  }
+  const rank=(name:string)=>{const i=groupOrder.indexOf(name);return i>=0?i:groupOrder.length;};
+  return [...byGroup.entries()].sort((a,b)=>rank(a[0])-rank(b[0]));
+}
+const propertyGroups=computed<PropertySection[]>(()=>{
+  const chosen=selected.value?.gim?.chosen;
+  if(!chosen)return [];
+  const ownRows:Part['rows']=[];
+  for(const child of chosen.children){
+    if(isCollapsedWrapper(child) && child.rows.length) ownRows.push(...child.rows);
+  }
+  if(chosen.rows.length) ownRows.push(...chosen.rows);
+  return mergeGroupedRows(ownRows).map(([name,rows],idx)=>({name,rows,defaultOpen:idx<3}));
+});
+function parseBlha(raw?:string){
+  if(!raw)return;
+  const parts=raw.split(',').map(v=>Number(v.trim()));
+  if(parts.length<3 || !parts.slice(0,3).every(Number.isFinite))return;
+  const [lat,lng,height,azimuth]=parts;
+  if(Math.abs(lat)>90 || Math.abs(lng)>180)return;
+  return {lat,lng,height,azimuth:Number.isFinite(azimuth)?azimuth:undefined};
+}
+function normalizeAngle(deg:number){
+  const v=(((deg%360)+540)%360)-180;
+  return Math.round(v*1e6)/1e6;
+}
+function fillOriginFromBlha(layer:typeof layers[number]){
+  const parsed=parseBlha(layer.gim?.data.blha);
+  if(!parsed)return;
+  layer.originDraft={
+    epsg:'4490',
+    offset:[String(parsed.lng),String(parsed.lat),String(parsed.height)],
+    azimuth:parsed.azimuth!==undefined?String(parsed.azimuth):'',
+    heightDatum:layer.originDraft?.heightDatum || '待确认',
+    message:'已按工程 BLHA 填入 CGCS2000 经纬度'+(parsed.azimuth!==undefined?`与方位角 ${parsed.azimuth}°（Z 轴旋转 ${Number(normalizeAngle(parsed.azimuth).toFixed(3))}°）`:'')+'，确认后点击「应用坐标」。',
+  };
+}
+function saveGimPose(layer:typeof layers[number]){
+  if(!layer.gim||!layer.origin)return;
+  try{
+    localStorage.setItem(layer.gim.storageKey,JSON.stringify({origin:layer.origin,baseline:layer.baseline,
+      transform:layer.transform,heightDatum:layer.heightDatum,azimuth:layer.gim.azimuth,reference:base}));
+    showNotice('已保存此 GIM 的坐标与变换');
+  }catch(error){message.value=String(error);}
+}
+function restoreGimPose(layer:typeof layers[number]){
+  if(!layer.gim)return;
+  try{
+    const raw=localStorage.getItem(layer.gim.storageKey);
+    if(!raw)return;
+    const saved=JSON.parse(raw);
+    const valid=(value:unknown)=>Array.isArray(value)&&value.length===3&&value.every(Number.isFinite);
+    for(const pose of [saved.baseline,saved.transform]){
+      if(!pose || !valid(pose.translation)||!valid(pose.rotation_degrees)||!valid(pose.scale)||pose.scale.includes(0))
+        throw Error('保存的变换矩阵无效');
+    }
+    for(const origin of [saved.origin,saved.reference])
+      if(!origin||!Number.isInteger(origin.epsg)||!valid(origin.offset))throw Error('保存的坐标无效');
+    if(!base)rememberBase(saved.reference);
+    layer.baseline=saved.baseline;layer.transform=saved.transform;
+    if(typeof saved.azimuth==='number' && Number.isFinite(saved.azimuth)) layer.gim.azimuth=saved.azimuth;
+    positionLayer(layer,saved.origin,base ?? saved.reference,layer.gim.azimuth ?? 0);
+    layer.projected=!isGeographic(saved.origin.epsg);layer.heightDatum=saved.heightDatum;
+    layer.originDraft=undefined;viewer?.transform(layer.id,layer.transform);
+  }catch(error){message.value='无法恢复 GIM 配准：'+String(error);}
+}
+async function displayGimRoot(layer:typeof layers[number]){
+  const state=layer.gim;
+  if(!state||!viewer)return;
+  layer.loading=true;
+  try{
+    layer.status='正在生成全站几何';
+    gimLoading.value={title:'正在生成全站三维几何',detail:layer.name,percent:0};
+    const result=await viewer.displayGim(layer.id,state.data.root,resources.get(layer.id)!.controller.signal,(count,total)=>{
+      const percent=total?Math.min(100,Math.round(count*100/total)):100;
+      layer.status='已生成 '+count+' / '+total+' 个几何构件';
+      gimLoading.value={title:'正在生成全站三维几何',detail:`已处理 ${count.toLocaleString('zh-CN')} / ${total.toLocaleString('zh-CN')} 个构件`,percent};
+    });
+    state.chosen=undefined;
+    layer.status=result.count+' 个可见几何实例'+(result.skipped.length?' · 未绘制类型：'+result.skipped.join('、'):'');
+  }catch(error){layer.status=String(error);}
+  finally{layer.loading=false;gimLoading.value=null;}
+}
+const ALIGN_CLIP_ID = -999;
+let press=[0,0];
+type AlignRole = 'source' | 'target';
+type AlignRef = { pair: 0 | 1; role: AlignRole };
+type AlignPair = { source?: [number, number, number]; target?: [number, number, number]; sourceSnap?: string };
+const align=reactive<{
+  active:boolean;
+  step:AlignRef|null;
+  pairs:[AlignPair, AlignPair];
+  selectedPoint:AlignRef|null;
+  snapGim:boolean;
+  fineNav:boolean;
+  autoClip:boolean;
+  hover?:{point:[number,number,number];kind:string;screen:{x:number;y:number}};
+  screens:{source?:{x:number;y:number};target?:{x:number;y:number}}[];
+}>({
+  active:false,
+  step:null,
+  pairs:[{},{}],
+  selectedPoint:null,
+  snapGim:true,
+  fineNav:true,
+  autoClip:false,
+  screens:[],
+});
+const alignSolution=computed(()=>{
+  const p0=align.pairs[0], p1=align.pairs[1];
+  const has0=!!(p0.source && p0.target);
+  const has1=!!(p1.source && p1.target);
+  if(!has0 && !has1) return undefined;
+  if(has0 && has1){
+    const s1=p0.source!, t1=p0.target!, s2=p1.source!, t2=p1.target!;
+    const sdx=s2[0]-s1[0], sdy=s2[1]-s1[1], tdx=t2[0]-t1[0], tdy=t2[1]-t1[1];
+    const sLen=Math.hypot(sdx,sdy), tLen=Math.hypot(tdx,tdy);
+    if(sLen>0.05 && tLen>0.05){
+      const dRad=Math.atan2(tdy,tdx)-Math.atan2(sdy,sdx);
+      const dDeg=normalizeAngle(dRad*180/Math.PI);
+      const sMid:[number,number,number]=[(s1[0]+s2[0])/2,(s1[1]+s2[1])/2,(s1[2]+s2[2])/2];
+      const tMid:[number,number,number]=[(t1[0]+t2[0])/2,(t1[1]+t2[1])/2,(t1[2]+t2[2])/2];
+      const delta:[number,number,number]=[tMid[0]-sMid[0],tMid[1]-sMid[1],tMid[2]-sMid[2]];
+      const residual=Math.abs(tLen-sLen);
+      return {mode:'rigid' as const,dDeg,dRad,sMid,tMid,delta,residual};
+    }
+  }
+  const active=has0?p0:p1;
+  const s=active.source!, t=active.target!;
+  return {mode:'translate' as const,dDeg:0,dRad:0,sMid:s,tMid:t,delta:[t[0]-s[0],t[1]-s[1],t[2]-s[2]] as [number,number,number],residual:0};
+});
+function syncAlignClip(){
+  const idx=sceneTarget.sections.findIndex(s=>s.id===ALIGN_CLIP_ID);
+  const pts:([number,number,number])[]=[];
+  for(const p of align.pairs){ if(p.source) pts.push(p.source); if(p.target) pts.push(p.target); }
+  if(!align.active || !align.autoClip || pts.length<2){
+    if(idx>=0){
+      sceneTarget.sections.splice(idx,1);
+      viewer?.setSections(0,sceneTarget.sections);
+    }
+    return;
+  }
+  let minX=Infinity,minY=Infinity,minZ=Infinity,maxX=-Infinity,maxY=-Infinity,maxZ=-Infinity;
+  for(const [x,y,z] of pts){
+    if(x<minX)minX=x; if(y<minY)minY=y; if(z<minZ)minZ=z;
+    if(x>maxX)maxX=x; if(y>maxY)maxY=y; if(z>maxZ)maxZ=z;
+  }
+  const span=Math.hypot(maxX-minX,maxY-minY,maxZ-minZ);
+  const pad=Math.max(4,Math.min(30,span*0.65));
+  const box:TransformParameters={
+    translation:[(minX+maxX)/2,(minY+maxY)/2,(minZ+maxZ)/2],
+    rotation_degrees:[0,0,0],
+    scale:[maxX-minX+pad*2,maxY-minY+pad*2,maxZ-minZ+pad*2],
+  };
+  if(idx>=0){
+    sceneTarget.sections[idx].box=box;
+    sceneTarget.sections[idx].enabled=true;
+    sceneTarget.sections[idx].boundary=true;
+  }else{
+    sceneTarget.sections.push({id:ALIGN_CLIP_ID,axis:'box',box,cut:0,enabled:true,boundary:true,positive:true});
+  }
+  sceneTarget.activeSection=ALIGN_CLIP_ID;
+  viewer?.setSections(0,sceneTarget.sections);
+}
+function syncAlignNav(){
+  viewer?.setNavigationScale(align.active && align.fineNav ? 0.25 : 1);
+}
+function syncAlignOverlay(){
+  viewer?.setAlignOverlay(
+    align.active ? align.pairs.map(p=>({source:p.source,target:p.target})) : [],
+    align.active ? screens=>{align.screens=screens;} : undefined,
+  );
+}
+function attachAlignHandle(){
+  if(!align.active || !align.selectedPoint){ viewer?.setAnnotationHandle(); return; }
+  const {pair,role}=align.selectedPoint;
+  const pt=align.pairs[pair][role];
+  if(!pt){ viewer?.setAnnotationHandle(); return; }
+  viewer?.setAnnotationHandle(pt,world=>{
+    align.pairs[pair][role]=[world[0],world[1],world[2]];
+    if(role==='source') align.pairs[pair].sourceSnap=undefined;
+    syncAlignOverlay();
+    syncAlignClip();
+  });
+}
+function isAlignSelected(pair:0|1,role:AlignRole){
+  return align.selectedPoint?.pair===pair && align.selectedPoint?.role===role;
+}
+function isAlignPicking(pair:0|1,role:AlignRole){
+  return align.step?.pair===pair && align.step?.role===role;
+}
+function selectAlignPoint(pair:0|1,role:AlignRole){
+  if(!align.pairs[pair][role])return;
+  align.step=null;
+  align.hover=undefined;
+  align.selectedPoint=isAlignSelected(pair,role)?null:{pair,role};
+  attachAlignHandle();
+}
+function startAlignPick(pair:0|1,role:AlignRole){
+  align.step={pair,role};
+  align.selectedPoint=null;
+  align.hover=undefined;
+  viewer?.setAnnotationHandle();
+}
+function toggleAlignClip(){
+  if(!alignSolution.value)return;
+  align.autoClip=!align.autoClip;
+  syncAlignClip();
+}
+function stopAlignTool(){
+  if(!align.active)return;
+  align.active=false;
+  align.step=null;
+  align.pairs=[{},{}];
+  align.selectedPoint=null;
+  align.autoClip=false;
+  align.hover=undefined;
+  align.screens=[];
+  viewer?.setAnnotationHandle();
+  syncAlignOverlay();
+  syncAlignClip();
+  syncAlignNav();
+}
+function toggleAlignTool(){
+  if(align.active){ stopAlignTool(); return; }
+  align.active=true;
+  align.step={pair:0,role:'source'};
+  align.pairs=[{},{}];
+  align.selectedPoint=null;
+  align.autoClip=false;
+  align.hover=undefined;
+  align.screens=[];
+  syncAlignOverlay();
+  syncAlignNav();
+}
+function clearAlignPoints(){
+  align.pairs=[{},{}];
+  align.selectedPoint=null;
+  align.step={pair:0,role:'source'};
+  align.autoClip=false;
+  align.hover=undefined;
+  align.screens=[];
+  viewer?.setAnnotationHandle();
+  syncAlignOverlay();
+  syncAlignClip();
+}
+function applyAlignShift(){
+  const layer=selected.value;
+  const sol=alignSolution.value;
+  if(!layer||!sol||!viewer)return;
+  const [px,py,pz]=layer.transform.translation;
+  let nx:number, ny:number, nz:number, nrz=layer.transform.rotation_degrees[2];
+  if(sol.mode==='rigid'){
+    const cos=Math.cos(sol.dRad), sin=Math.sin(sol.dRad);
+    const rx=px-sol.sMid[0], ry=py-sol.sMid[1];
+    nx=sol.tMid[0]+cos*rx-sin*ry;
+    ny=sol.tMid[1]+sin*rx+cos*ry;
+    nz=pz+(sol.tMid[2]-sol.sMid[2]);
+    nrz=normalizeAngle(layer.transform.rotation_degrees[2]+sol.dDeg);
+  }else{
+    nx=px+sol.delta[0];
+    ny=py+sol.delta[1];
+    nz=pz+sol.delta[2];
+  }
+  const next:TransformParameters={
+    translation:[Math.round(nx*1e4)/1e4,Math.round(ny*1e4)/1e4,Math.round(nz*1e4)/1e4],
+    rotation_degrees:[layer.transform.rotation_degrees[0],layer.transform.rotation_degrees[1],nrz],
+    scale:[...layer.transform.scale],
+  };
+  layer.transform=next;
+  viewer.transform(layer.id,next);
+  align.autoClip=false;
+  const clipIdx=sceneTarget.sections.findIndex(s=>s.id===ALIGN_CLIP_ID);
+  if(clipIdx>=0){ sceneTarget.sections.splice(clipIdx,1); viewer.setSections(0,sceneTarget.sections); }
+  for(const pair of align.pairs){
+    if(pair.source && pair.target){
+      if(sol.mode==='rigid'){
+        const cos=Math.cos(sol.dRad), sin=Math.sin(sol.dRad);
+        const rx=pair.source[0]-sol.sMid[0], ry=pair.source[1]-sol.sMid[1];
+        pair.source=[sol.tMid[0]+cos*rx-sin*ry,sol.tMid[1]+sin*rx+cos*ry,pair.source[2]+(sol.tMid[2]-sol.sMid[2])];
+      }else{
+        pair.source=[...pair.target];
+      }
+      pair.sourceSnap=undefined;
+    }
+  }
+  syncAlignOverlay();
+  attachAlignHandle();
+  showNotice(sol.mode==='rigid'
+    ? `已旋转并平移对齐（ΔZ 旋转 ${sol.dDeg.toFixed(3)}°，误差 ${sol.residual.toFixed(3)} m）`
+    : `已平移对齐（ΔX ${sol.delta[0].toFixed(3)} m，ΔY ${sol.delta[1].toFixed(3)} m，ΔZ ${sol.delta[2].toFixed(3)} m）`);
+}
+let hoverRaf=0;
+let pendingHoverPos:[number,number]|undefined;
+function canHoverSnapRole(role?:AlignRole):boolean{
+  if(!align.active || !align.snapGim || !role) return false;
+  if(role==='source') return !!selected.value?.gim;
+  return layers.some(l=>l.id!==selectedId.value && l.visible && !!l.gim);
+}
+function runHoverSnap(cx:number,cy:number,role:AlignRole){
+  return role==='source'
+    ? viewer?.hoverGimSnap(cx,cy,selectedId.value)
+    : viewer?.hoverGimSnap(cx,cy,undefined,selectedId.value);
+}
+function hoverAlignSnap(event:PointerEvent){
+  const role=align.step?.role;
+  if(!canHoverSnapRole(role) || event.buttons){
+    pendingHoverPos=undefined;
+    if(align.hover) align.hover=undefined;
+    return;
+  }
+  pendingHoverPos=[event.clientX,event.clientY];
+  if(hoverRaf) return;
+  hoverRaf=requestAnimationFrame(()=>{
+    hoverRaf=0;
+    const curRole=align.step?.role;
+    if(!pendingHoverPos || !canHoverSnapRole(curRole)) return;
+    const [cx,cy]=pendingHoverPos;
+    align.hover=runHoverSnap(cx,cy,curRole!);
+  });
+}
+async function pickPart(event:PointerEvent){
+  if(event.button!==0||Math.hypot(event.clientX-press[0],event.clientY-press[1])>4)return;
+  if(align.active){
+    if(viewer?.consumeAnnotationInteraction())return;
+    if(!align.step)return;
+    try{
+      const {pair,role}=align.step;
+      let hit:{point:[number,number,number];snap?:string}|undefined;
+      if(canHoverSnapRole(role)){
+        const live=runHoverSnap(event.clientX,event.clientY,role) || align.hover;
+        if(live) hit={point:live.point,snap:live.kind};
+      }
+      if(!hit){
+        const mode=role==='source'?'selected':'other';
+        hit=await viewer?.pickWorldPoint(event.clientX,event.clientY,mode,selectedId.value,align.snapGim);
+      }
+      if(!hit){ showNotice(role==='source'?'未命中模型表面，请点击模型上的特征点':'未命中目标场景表面，请点击高斯或参考模型'); return; }
+      align.pairs[pair][role]=hit.point;
+      if(role==='source') align.pairs[pair].sourceSnap=hit.snap;
+      align.hover=undefined;
+      if(role==='source' && !align.pairs[pair].target){
+        align.step={pair,role:'target'};
+        align.selectedPoint=null;
+        if(hit.snap) showNotice(`已捕捉 GIM ${hit.snap}（点对 ${pair+1}），请点击目标参考点`);
+      }else{
+        align.step=null;
+        align.selectedPoint={pair,role};
+      }
+      syncAlignOverlay();
+      attachAlignHandle();
+      syncAlignClip();
+    }catch(error){message.value=String(error);}
+    return;
+  }
+  if (clipPick.active) {
+    try {
+      let hit = await viewer?.pickWorldPoint(event.clientX, event.clientY, 'any', undefined, true);
+      if (!hit) {
+        const snap = viewer?.hoverGimSnap(event.clientX, event.clientY);
+        if (snap) hit = { point: snap.point, snap: snap.kind };
+      }
+      if (!hit) {
+        showNotice('未命中模型表面，请点击模型上的对角点');
+        return;
+      }
+      if (!clipPick.first) {
+        clipPick.first = hit.point;
+        showNotice('已选第 1 个对角点，请点击第 2 个对角点');
+        return;
+      }
+      const p1 = clipPick.first, p2 = hit.point;
+      const box: TransformParameters = {
+        translation: [
+          Math.round(((p1[0] + p2[0]) / 2) * 1e4) / 1e4,
+          Math.round(((p1[1] + p2[1]) / 2) * 1e4) / 1e4,
+          Math.round(((p1[2] + p2[2]) / 2) * 1e4) / 1e4,
+        ],
+        rotation_degrees: [0, 0, 0],
+        scale: [
+          Math.round(Math.max(0.5, Math.abs(p2[0] - p1[0])) * 1e4) / 1e4,
+          Math.round(Math.max(0.5, Math.abs(p2[1] - p1[1])) * 1e4) / 1e4,
+          Math.round(Math.max(1.5, Math.abs(p2[2] - p1[2])) * 1e4) / 1e4,
+        ],
+      };
+      const owner = target.value;
+      const rule = owner?.sections.find((s) => s.id === clipPick.ruleId);
+      if (owner && rule && rule.axis === 'box') {
+        rule.box = box;
+        rule.boundary = true;
+        viewer?.setSections(owner.id, owner.sections);
+        viewer?.editBoxNode(rule.box);
+      }
+      stopClipBoxPick();
+      showNotice('已按两点对角生成剖切盒');
+    } catch (error) {
+      message.value = String(error);
+    }
+    return;
+  }
+  if(!props.gimMode || panel.value==='annotations'||transformOpen.value)return;
+  try{
+    const hit=await viewer?.pickGim(event.clientX,event.clientY);
+    if(hit){selectLayer(hit.id);choosePart(hit.part);}
+  }catch(error){message.value=String(error);}
+}
 const pointChoices=ref<{file:File;path:string;sidecar?:File}[]>([]);
 const canvas = ref<HTMLCanvasElement>(),
   viewport = ref<HTMLElement>();
 const filePicker = ref<HTMLInputElement>(),
   directoryPicker = ref<HTMLInputElement>();
-const kmlPicker=ref<HTMLInputElement>(),shpPicker=ref<HTMLInputElement>();
-const vectors=reactive<{id:number;name:string;format:string;crs:string;visible:boolean;overlay:boolean;heights:string;features:{name:string;attributes:Record<string,unknown>}[]}[]>([]);
-const vectorFeature=ref(0);
-const currentVector=computed(()=>vectors.find(v=>v.id===selectedId.value));
+const kmlPicker=ref<HTMLInputElement>(),shpPicker=ref<HTMLInputElement>(),elevationPicker=ref<HTMLInputElement>();
+interface VectorItem {
+  id: number;
+  name: string;
+  format: string;
+  crs: string;
+  visible: boolean;
+  overlay: boolean;
+  projectToGaussian: boolean;
+  projectionMode: GaussianProjectionMode;
+  coordLabelMode: CoordLabelMode;
+  coordFormat: CoordDisplayFormat;
+  sideLabel: boolean;
+  sideLabelOffset: number;
+  showLineLabels: boolean;
+  heightOffset: number;
+  elevationFileName?: string;
+  elevationSummary?: string;
+  towerOverrides: Record<string, TowerOverride>;
+  isTowerList: boolean;
+  towers: TowerGroupInfo[];
+  towersExpanded: boolean;
+  expandedTowerId?: string;
+  towerSearch: string;
+  projecting: boolean;
+  heights: string;
+  features: { name: string; attributes: Record<string, unknown> }[];
+  origin: GeoOrigin;
+  rawData: VectorData;
+  data: VectorData;
+}
+const vectors = reactive<VectorItem[]>([]);
+const currentVector = computed(() => vectors.find((v) => v.id === selectedId.value));
+const vectorHeightHint = computed(() => {
+  if (!currentVector.value) return undefined;
+  const terrainActive =
+    mapLoaded.value &&
+    parentVisible.value &&
+    mapOptions.dem &&
+    !mapStatus.value.includes('已按平面显示');
+  return describeVectorHeightFallback(
+    currentVector.value.data,
+    currentVector.value.projectionMode,
+    terrainActive,
+  );
+});
+async function updateVectorOptions(v: VectorItem, resampleSurface = false) {
+  if (!viewer) return;
+  v.projectToGaussian = v.projectionMode !== 'off';
+  v.projecting = true;
+  try {
+    await viewer.setVectorOptions(
+      v.id,
+      {
+        projectToGaussian: v.projectToGaussian,
+        projectionMode: v.projectionMode,
+        coordLabelMode: v.coordLabelMode,
+        coordFormat: v.coordFormat,
+        sideLabel: v.sideLabel,
+        sideLabelOffset: v.sideLabelOffset,
+        showLineLabels: v.showLineLabels,
+        heightOffset: Number.isFinite(v.heightOffset) ? v.heightOffset : 0,
+        towerOverrides: { ...v.towerOverrides },
+      },
+      resampleSurface,
+    );
+    syncVectorTowers(v);
+  } finally {
+    v.projecting = false;
+  }
+}
+function syncVectorTowers(v: VectorItem) {
+  if (!viewer) return;
+  const info = viewer.getVectorTowers(v.id);
+  v.isTowerList = info.isTowerList;
+  v.towers = info.items;
+}
+const filteredVectorTowers = computed(() => {
+  const v = currentVector.value;
+  if (!v) return [];
+  const q = v.towerSearch.trim().toUpperCase();
+  if (!q) return v.towers;
+  return v.towers.filter((t) => t.name.toUpperCase().includes(q));
+});
+function getTowerOverride(v: VectorItem, towerId: string): TowerOverride {
+  return v.towerOverrides[towerId] ?? {};
+}
+function isTowerVisible(v: VectorItem, towerId: string): boolean {
+  return v.towerOverrides[towerId]?.visible !== false;
+}
+function getTowerLabelStyle(v: VectorItem, towerId: string): TowerLabelStyle {
+  return v.towerOverrides[towerId]?.labelStyle ?? 'inherit';
+}
+function getTowerLabelOffset(v: VectorItem, towerId: string): number {
+  return v.towerOverrides[towerId]?.labelOffset ?? v.sideLabelOffset;
+}
+function getTowerShowFrameVertices(v: VectorItem, towerId: string): boolean {
+  const explicit = v.towerOverrides[towerId]?.showFrameVertices;
+  if (explicit !== undefined) return explicit;
+  return v.coordLabelMode === 'all';
+}
+function updateTowerOverride(v: VectorItem, towerId: string, patch: Partial<TowerOverride>) {
+  const prev = v.towerOverrides[towerId] ?? {};
+  v.towerOverrides[towerId] = { ...prev, ...patch };
+  void updateVectorOptions(v, false);
+}
+function resetTowerOverride(v: VectorItem, towerId: string) {
+  delete v.towerOverrides[towerId];
+  void updateVectorOptions(v, false);
+}
+function focusTower(v: VectorItem, towerId: string) {
+  if (!viewer) return;
+  if (viewer.focusVectorTower(v.id, towerId)) {
+    const match = v.towers.find((t) => t.id === towerId);
+    if (match) showNotice(`已定位到 ${match.name}`);
+  }
+}
+function locateMatchedTower(v: VectorItem) {
+  const q = v.towerSearch.trim().toUpperCase();
+  const list = filteredVectorTowers.value;
+  if (!list.length) {
+    showNotice(q ? `未找到匹配「${v.towerSearch.trim()}」的${v.isTowerList ? '塔位' : '要素'}` : '暂无可定位项');
+    return;
+  }
+  const exact = q ? list.find((t) => t.name.toUpperCase() === q || t.name.toUpperCase().endsWith(q)) : undefined;
+  const target = exact ?? list[0];
+  v.towersExpanded = true;
+  v.expandedTowerId = target.id;
+  focusTower(v, target.id);
+}
+function chooseElevationFile() {
+  elevationPicker.value?.click();
+}
+function selectElevationFile(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (file && currentVector.value) void applyElevationFileToVector(currentVector.value, file);
+}
+async function applyElevationFileToVector(v: VectorItem, file: File) {
+  if (!viewer) return;
+  v.projecting = true;
+  try {
+    const { parseCassDat, applyElevationControlPoints } = await import('./vector-elevation');
+    const controls = parseCassDat(await file.text());
+    const origin = base ?? v.origin;
+    const bound = applyElevationControlPoints(v.rawData, controls, origin);
+    v.data = markRaw(bound.data);
+    v.heights = [...new Set(bound.data.features.flatMap((f) => f.shapes.map((s) => s.mode)))].join('、');
+    v.elevationFileName = file.name;
+    v.elevationSummary = `匹配 ${bound.matchedPoints} 个点位 / ${bound.controlPointCount} 个控制点`;
+    v.projectionMode = 'off';
+    v.projectToGaussian = false;
+    await viewer.replaceVectorData(v.id, bound.data, origin, {
+      projectToGaussian: false,
+      projectionMode: 'off',
+      coordLabelMode: v.coordLabelMode,
+      coordFormat: v.coordFormat,
+      sideLabel: v.sideLabel,
+      sideLabelOffset: v.sideLabelOffset,
+      showLineLabels: v.showLineLabels,
+      heightOffset: Number.isFinite(v.heightOffset) ? v.heightOffset : 0,
+      towerOverrides: { ...v.towerOverrides },
+    });
+    viewer.setVectorOverlay(v.id, v.overlay);
+    syncVectorTowers(v);
+    showNotice(`已用 ${file.name} 配准高程（匹配 ${bound.matchedPoints} 点）`);
+  } catch (error) {
+    showNotice(error instanceof Error ? error.message : String(error));
+  } finally {
+    v.projecting = false;
+  }
+}
+async function clearElevationFile(v: VectorItem) {
+  if (!viewer) return;
+  v.projecting = true;
+  try {
+    const origin = base ?? v.origin;
+    v.data = markRaw(v.rawData);
+    v.heights = [...new Set(v.rawData.features.flatMap((f) => f.shapes.map((s) => s.mode)))].join('、');
+    v.elevationFileName = undefined;
+    v.elevationSummary = undefined;
+    await viewer.replaceVectorData(v.id, v.rawData, origin, {
+      projectToGaussian: v.projectToGaussian,
+      projectionMode: v.projectionMode,
+      coordLabelMode: v.coordLabelMode,
+      coordFormat: v.coordFormat,
+      sideLabel: v.sideLabel,
+      sideLabelOffset: v.sideLabelOffset,
+      showLineLabels: v.showLineLabels,
+      heightOffset: Number.isFinite(v.heightOffset) ? v.heightOffset : 0,
+      towerOverrides: { ...v.towerOverrides },
+    });
+    viewer.setVectorOverlay(v.id, v.overlay);
+    syncVectorTowers(v);
+    showNotice('已清除高程配准，恢复原始矢量高程');
+  } catch (error) {
+    showNotice(error instanceof Error ? error.message : String(error));
+  } finally {
+    v.projecting = false;
+  }
+}
+async function refreshVectorProjections() {
+  if (!viewer || !vectors.some((v) => v.projectToGaussian)) return;
+  await viewer.refreshVectorProjections();
+}
 function selectVector(id:number,focus=false){
-  selectedId.value=id; panel.value='vector';vectorFeature.value=0;
+  selectedId.value=id; panel.value='vector';
   if(focus)viewer?.focusLayer(id);
 }
 function removeVector(id:number){
@@ -49,34 +775,126 @@ async function importVectors(files:File[],paths?:string[]){
   const previous=pending;
   let done!:()=>void;
   pending=new Promise(resolve=>{done=resolve;});
-  await previous;
-  message.value='正在读取矢量数据';
   try {
+    await previous;
+    const datFiles: File[] = [];
+    const vectorFiles: File[] = [];
+    const vectorPaths: string[] = [];
+    files.forEach((file, idx) => {
+      if (/\.dat$/i.test(file.name)) datFiles.push(file);
+      else {
+        vectorFiles.push(file);
+        if (paths?.[idx]) vectorPaths.push(paths[idx]);
+      }
+    });
+    if (datFiles.length && !vectorFiles.length) {
+      if (currentVector.value) {
+        await applyElevationFileToVector(currentVector.value, datFiles[0]);
+      } else {
+        showNotice('请与 KML／KMZ 一并选择 .DAT 高程文件，或在矢量属性中点选配准');
+      }
+      return;
+    }
+    message.value='正在读取矢量数据';
     const {readVectors}=await import('./vector-data');
-    const datasets=await readVectors(files,name=>window.prompt(name+' 缺少投影定义，请输入源 EPSG 编号或投影 WKT'),paths);
-    for(const data of datasets){
+    const datasets=await readVectors(vectorFiles,name=>window.prompt(name+' 缺少投影定义，请输入源 EPSG 编号或投影 WKT'),vectorPaths.length?vectorPaths:undefined);
+    let pairedControls: Awaited<ReturnType<typeof import('./vector-elevation')['parseCassDat']>> = [];
+    let pairedDatName: string | undefined;
+    if (datFiles.length) {
+      const { parseCassDat } = await import('./vector-elevation');
+      for (const df of datFiles) pairedControls.push(...parseCassDat(await df.text()));
+      pairedDatName = datFiles.map((f) => f.name).join('、');
+    }
+    for(const rawData of datasets){
       lifetime.signal.throwIfAborted();
-      const shape=data.features[0].shapes[0],point=shape.rings[0][0];
+      const shape=rawData.features[0].shapes[0],point=shape.rings[0][0];
       const origin:GeoOrigin=base??{epsg:4326,offset:mapLoaded.value?[lng.value,lat.value,altitude.value]:[point[0],point[1],shape.mode==='绝对高度'?point[2]:0]};
       const id=nextLayerId++;
       const firstVisibleLayer=!vectors.some(v=>v.visible) && !layers.some(l=>l.visible && viewer?.loaded(l.id));
-      await viewer.addVector(id,data,origin);
+      let displayData = rawData;
+      let elevationFileName: string | undefined;
+      let elevationSummary: string | undefined;
+      const initialOptions = { ...VIEWER_VECTOR_DISPLAY_OPTIONS };
+      if (pairedControls.length) {
+        const { applyElevationControlPoints } = await import('./vector-elevation');
+        const bound = applyElevationControlPoints(rawData, pairedControls, origin);
+        displayData = bound.data;
+        elevationFileName = pairedDatName;
+        elevationSummary = `匹配 ${bound.matchedPoints} 个点位 / ${bound.controlPointCount} 个控制点`;
+        initialOptions.projectionMode = 'off';
+        initialOptions.projectToGaussian = false;
+      }
+      await viewer.addVector(id, displayData, origin, initialOptions);
       if(!base)rememberBase(origin);
-      vectors.push({id,name:data.name,format:data.format,crs:data.crs,visible:true,overlay:false,
-        heights:[...new Set(data.features.flatMap(f=>f.shapes.map(s=>s.mode)))].join('、'),
-        features:data.features.map(f=>({name:f.name,attributes:f.attributes}))});
-      layersOpen.value=true;selectVector(id,firstVisibleLayer);
+      const towerInfo = viewer.getVectorTowers(id);
+      vectors.push({
+        id,
+        name: displayData.name,
+        format: displayData.format,
+        crs: displayData.crs,
+        visible: true,
+        overlay: false,
+        projectToGaussian: initialOptions.projectToGaussian,
+        projectionMode: initialOptions.projectionMode,
+        coordLabelMode: initialOptions.coordLabelMode,
+        coordFormat: initialOptions.coordFormat,
+        sideLabel: initialOptions.sideLabel,
+        sideLabelOffset: initialOptions.sideLabelOffset,
+        showLineLabels: initialOptions.showLineLabels,
+        heightOffset: initialOptions.heightOffset,
+        elevationFileName,
+        elevationSummary,
+        towerOverrides: {},
+        isTowerList: towerInfo.isTowerList,
+        towers: towerInfo.items,
+        towersExpanded: false,
+        towerSearch: '',
+        projecting: false,
+        heights: [...new Set(displayData.features.flatMap((f) => f.shapes.map((s) => s.mode)))].join('、'),
+        features: displayData.features.map((f) => ({ name: f.name, attributes: f.attributes })),
+        origin,
+        rawData: markRaw(rawData),
+        data: markRaw(displayData),
+      });
+      if (elevationFileName) showNotice(`已用 ${elevationFileName} 自动配准高程`);
+      selectVector(id,firstVisibleLayer);
     }
     message.value='';
   }catch(error){message.value=String(error);}
   finally{done();}
 }
 const menu = ref<HTMLDetailsElement>();
+const sceneMenu = ref<HTMLDetailsElement>();
+const sceneConfigPicker = ref<HTMLInputElement>();
+const annotationsRef = ref<InstanceType<typeof CoordinateAnnotations>>();
+const recentScenes = shallowRef<SavedSceneRecord[]>([]);
+const saveDialog = reactive({ open: false, name: '', busy: false });
+function clonePlain<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+type PendingLayerLink = {
+  layerIndex: number;
+  record: SavedLayerRecord;
+  files?: File[];
+  paths?: string[];
+  handle?: PickedHandle;
+  ready: boolean;
+};
+const relinkDialog = reactive<{
+  open: boolean;
+  scene?: SavedSceneRecord;
+  items: PendingLayerLink[];
+  busy: boolean;
+}>({ open: false, items: [], busy: false });
+const activeSceneId = ref<string | undefined>();
+type LayerSource = { kind: 'gim' | 'file' | 'directory'; fileName: string; handle?: PickedHandle };
 const layers = reactive<
   {
     id: number;
     name: string;
     format?: string;
+    source?: LayerSource;
+    gim?: GimState;
     splatCount?: number;
     sections: ViewerSection[];
     activeSection?: number;
@@ -93,7 +911,7 @@ const layers = reactive<
     origin?: GeoOrigin;
     projected?: boolean;
     heightDatum: string;
-    originDraft?: { epsg: string; offset: [string, string, string]; heightDatum: string; message: string };
+    originDraft?: { epsg: string; offset: [string, string, string]; azimuth?: string; heightDatum: string; message: string };
     baseline?: TransformParameters;
     transform: TransformParameters;
   }[]
@@ -108,10 +926,37 @@ function togglePanel(next: Panel) {
 function selectLayer(id: number) {
   selectedId.value = id;
   panel.value = 'properties';
+  const layer = layers.find((l) => l.id === id);
+  if (layer?.gim) {
+    layer.gim.chosen = undefined;
+    viewer?.highlightGim(id, undefined);
+  }
 }
 const selected = computed(() => layers.find((l) => l.id === selectedId.value));
+const inspectingGimPart = computed(() => Boolean(selected.value?.gim?.chosen && selected.value.gim.chosen !== selected.value.gim.data.root));
 const transformOpen = ref(false);
-watch([panel, selectedId], () => { transformOpen.value = false; layerClipOpen.value=false; });
+const clipPick = reactive<{ active: boolean; ruleId?: number; first?: [number, number, number] }>({ active: false });
+function stopClipBoxPick() {
+  if (!clipPick.active) return;
+  clipPick.active = false;
+  clipPick.ruleId = undefined;
+  clipPick.first = undefined;
+  updateTool();
+}
+function toggleClipBoxPick(rule: ViewerSection) {
+  if (clipPick.active && clipPick.ruleId === rule.id) {
+    stopClipBoxPick();
+    showNotice('已取消两点定盒');
+    return;
+  }
+  stopAlignTool();
+  clipPick.active = true;
+  clipPick.ruleId = rule.id;
+  clipPick.first = undefined;
+  updateTool();
+  showNotice('请点击场景中剖切盒的第 1 个对角点');
+}
+watch([panel, selectedId], () => { transformOpen.value = false; layerClipOpen.value=false; stopAlignTool(); stopClipBoxPick(); });
 const sceneTarget = reactive({id:0, name:'整个场景', visible:true, loading:false, sections:[] as ViewerSection[], activeSection:undefined as number|undefined});
 const layerClipOpen = ref(false);
 const target = computed(() => panel.value==='clip' ? sceneTarget : selected.value);
@@ -119,14 +964,14 @@ const editingClip = computed(() => panel.value==='clip' || (panel.value==='prope
 const active = computed(() => target.value?.sections.find(rule=>rule.id===target.value?.activeSection));
 function updateTool() {
   const rule = active.value;
-  viewer?.axisTools(editingClip.value && target.value?.visible ? target.value.id : undefined);
-  if (editingClip.value && target.value?.visible && rule?.axis==='box' && rule.boundary) {
+  viewer?.axisTools(editingClip.value && target.value?.visible && !clipPick.active ? target.value.id : undefined);
+  if (editingClip.value && target.value?.visible && rule?.axis==='box' && rule.boundary && !clipPick.active) {
     viewer?.editBoxNode(rule.box);
     viewer?.boxTool(value=>{rule.box=value;});
     return;
   }
   const layer = selected.value;
-  viewer?.edit(layer?.id ?? 0, panel.value === 'properties' && layer?.visible && !editingClip.value ? transformOpen.value : false, (value) => {
+  viewer?.edit(layer?.id ?? 0, panel.value === 'properties' && layer?.visible && !editingClip.value && !align.active && !clipPick.active ? transformOpen.value : false, (value) => {
     if (layer) layer.transform = value;
   });
 }
@@ -144,7 +989,7 @@ interface SourceProfile extends MapOptions {
   endpoint: string; protocol: 'WMS' | 'WMTS'; terrain: 'default' | 'tianditu' | 'local' | 'WMS' | 'WMTS';
 }
 function defaults(provider: Provider): SourceProfile {
-  return { provider, key:'', keyParameter:'key', elevationParameter:'key', imagery:true, labels:false, dem:false, heightOffset:0, endpoint:'',
+  return { provider, key:'', keyParameter:'key', elevationParameter:'key', imagery:false, labels:false, dem:false, heightOffset:0, endpoint:'',
     protocol:provider==='wms'?'WMS':'WMTS', demUrl:'', encoding:'terrarium',terrain:'default' };
 }
 const profiles: Partial<Record<Provider,SourceProfile>> = Object.fromEntries(
@@ -201,8 +1046,7 @@ function changeSource(provider: Provider) {
   if (profiles[provider]) void saveProfile();
 }
 catalog.value=[initial.imageLayer,initial.labelLayer].filter((v): v is RasterLayer=>!!v);
-const configured = ref(!!profiles[initial.provider]), expanded = ref(true), parentVisible = ref(true);
-if (configured.value) layersOpen.value = true;
+const configured = ref(!!profiles[initial.provider]), expanded = ref(true), parentVisible = ref(false);
 const mapLayers = computed(()=> ([
   {key:'imagery', name:'影像'}, {key:'labels', name:'注记'}, {key:'dem', name:'地形'},
 ] as const).filter(l=>l.key!=='labels'||mapOptions.provider==='tianditu'||!!mapOptions.labelLayer));
@@ -218,10 +1062,11 @@ async function saveProfile() {
   if (next.terrain==='local' && !['{z}','{x}','{y}'].every(token=>next.demUrl.includes(token))) { mapStatus.value='地形地址须包含 {z}、{x}、{y}'; return; }
   const revision=++selectionRevision;
   switching.value=true;
+  if (next.imagery || next.labels || next.dem) parentVisible.value = true;
   try {
     if (!await applyMap(next) || revision!==selectionRevision) return;
     Object.assign(mapOptions,{imageLayer:undefined,labelLayer:undefined,elevationLayer:undefined},next);
-    configured.value=layersOpen.value=true;
+    configured.value=true;
     profiles[next.provider]=next;
     try { localStorage.setItem(profileKey,JSON.stringify({active:next.provider,sources:profiles})); }
     catch { mapStatus.value='地图已切换，浏览器未允许保存配置'; }
@@ -229,9 +1074,13 @@ async function saveProfile() {
 }
 let mapRevision = 0;
 let mapWasVisible = false;
-watch(parentVisible, () => {
-  if (configured.value) void applyMap();
-});
+function hasVisibleMapLayer(settings: SourceProfile = mapOptions) {
+  return parentVisible.value && (settings.imagery || settings.labels || settings.dem);
+}
+function toggleMap() {
+  parentVisible.value = !parentVisible.value;
+  if (configured.value && (mapLoaded.value || hasVisibleMapLayer())) void applyMap();
+}
 function toggleMapLayer(kind: 'imagery'|'labels'|'dem') {
   mapOptions[kind]=!mapOptions[kind];
   if (draft.value.provider===mapOptions.provider) draft.value[kind]=mapOptions[kind];
@@ -241,7 +1090,7 @@ function rememberBase(origin: GeoOrigin) {
   const point = geographicPosition(origin);
   base = origin; hasBase.value = true;
   [lng.value, lat.value] = point; altitude.value = origin.offset[2];
-  if (configured.value) void applyMap();
+  if (configured.value && (mapLoaded.value || hasVisibleMapLayer())) void applyMap();
 }
 async function applyMap(settings: SourceProfile = mapOptions) {
   if (!viewer) return;
@@ -267,7 +1116,7 @@ async function applyMap(settings: SourceProfile = mapOptions) {
     const visible = options.imagery || options.labels || options.dem;
     if (visible && !mapWasVisible) showGrid.value = false;
     mapWasVisible = visible;
-    mapLoaded.value = layersOpen.value = true;
+    mapLoaded.value = true;
 
     const imagery = options.provider==='tianditu' ? '天地图（CGCS2000／球面墨卡托）'
       : providers[options.provider] + '（' + (options.imageLayer?.crs || options.labelLayer?.crs || '坐标系未知') + '）';
@@ -292,20 +1141,45 @@ function showNotice(text: string) {
   clearTimeout(limitTimer);
   limitTimer = setTimeout(() => { notice.value = ''; }, 2000);
 }
+function handleSpeedKey(event: KeyboardEvent) {
+  if (!viewer || event.ctrlKey || event.metaKey || event.altKey) return;
+  const target = event.target as HTMLElement | null;
+  if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
+  const plus = event.code === 'Equal' || event.code === 'NumpadAdd' || event.key === '+';
+  const minus = event.code === 'Minus' || event.code === 'NumpadSubtract' || event.key === '-';
+  if (!plus && !minus) return;
+  event.preventDefault();
+  const scale = viewer.adjustSpeed(plus ? 1.5 : 1 / 1.5);
+  showNotice(`漫游速度：${scale.toFixed(2)}×${align.active && align.fineNav ? '（精细模式）' : ''}`);
+}
 onMounted(() => {
+  window.addEventListener('keydown', handleSpeedKey, { signal: lifetime.signal });
+  void listSavedScenes().then((items) => { recentScenes.value = items; });
   controls = mountViewControls(viewport.value!, {
     direction: (value) => viewer?.direction(value),
     orbit: (x, y) => viewer?.orbit(x, y),
     projection: (o) => viewer?.projection(o),
   });
   try {
-    viewer = new GaussianViewer(canvas.value!, viewport.value!, value => { stats.value = value; }, o => controls?.update(o), () => showNotice('已缩放至全球范围'));
-    if (configured.value) void applyMap();
+    viewer = new GaussianViewer(canvas.value!, viewport.value!, value => { stats.value = value; }, o => controls?.update(o), () => showNotice('已缩放至全球范围'),
+      dimensions => { renderDimensions.value = dimensions; });
+    if (configured.value && hasVisibleMapLayer()) void applyMap();
   } catch (error) { message.value = String(error); }
 });
+const nativeResolution = ref(true);
+const renderDimensions = ref('');
+watch(nativeResolution, enabled => viewer?.setNativeResolution(enabled));
+const gaussianToneMapping = ref(false);
+watch(gaussianToneMapping, enabled => viewer?.setGaussianToneMapping(enabled));
+const renderQuality = ref<RenderQuality>('standard');
+watch(renderQuality, value => viewer?.setRenderQuality(value));
 const showGrid = ref(true), showAxes = ref(true);
+const projectionMode = ref<'perspective' | 'ortho'>('perspective');
 watch([showGrid, showAxes], ([grid, axes]) => {
   if (viewer) { viewer.showGrid = grid; viewer.showAxes = axes; }
+});
+watch(projectionMode, (mode) => {
+  viewer?.projection(mode === 'ortho');
 });
 const message = ref(''),
   stats = ref('');
@@ -313,7 +1187,7 @@ let nextSectionId = 1;
 const newAxis = ref<ViewerSection['axis']>('box');
 const boxAlreadyPresent = computed(() => newAxis.value === 'box' && target.value?.sections.some(rule => rule.axis === 'box'));
 const lifetime = new AbortController();
-watch([panel, editingClip, active, selectedId, transformOpen, () => active.value?.boundary, () => target.value?.visible], updateTool);
+watch([panel, editingClip, active, selectedId, transformOpen, () => align.active, () => active.value?.boundary, () => target.value?.visible], updateTool);
 watch(() => target.value?.sections, sections=>{
   if (sections && target.value) viewer?.setSections(target.value.id,sections);
   if (active.value?.axis==='box') viewer?.editBoxNode(active.value.box);
@@ -407,7 +1281,7 @@ function unloadLayer(id: number) {
 }
 let viewer: GaussianViewer | undefined;
 let pending = Promise.resolve();
-function positionLayer(layer: typeof layers[number], origin: GeoOrigin, reference = base ?? origin) {
+function positionLayer(layer: typeof layers[number], origin: GeoOrigin, reference = base ?? origin, azimuth = 0) {
   const translation = sceneOffset(origin, reference);
   let angle = 0, scale = 1;
   if (!isGeographic(origin.epsg) && origin.epsg !== reference.epsg) {
@@ -419,7 +1293,8 @@ function positionLayer(layer: typeof layers[number], origin: GeoOrigin, referenc
     angle = (Math.atan2(dy, dx) * 180) / Math.PI;
     scale = Math.hypot(dx, dy);
   }
-  const next: TransformParameters = { translation, rotation_degrees: [0, 0, angle], scale: [scale, scale, 1] };
+  const totalZ = azimuth ? normalizeAngle(angle + azimuth) : angle;
+  const next: TransformParameters = { translation, rotation_degrees: [0, 0, totalZ], scale: [scale, scale, 1] };
   if (layer.baseline) {
     for (let i = 0; i < 3; i++) {
       layer.transform.translation[i] += translation[i] - layer.baseline.translation[i];
@@ -449,7 +1324,8 @@ const projectionLabel = computed(() => {
 function editCoordinates() {
   const origin = selected.value?.origin;
   if (origin && selected.value) selected.value.originDraft = {
-    heightDatum:selected.value.heightDatum, epsg: String(origin.epsg), offset: origin.offset.map(String) as [string, string, string], message: '',
+    heightDatum:selected.value.heightDatum, epsg: String(origin.epsg), offset: origin.offset.map(String) as [string, string, string],
+    azimuth: selected.value.gim?.azimuth !== undefined ? String(selected.value.gim.azimuth) : '', message: '',
   };
 }
 async function readPlyFields(event: Event, layer: typeof layers[number]) {
@@ -477,14 +1353,19 @@ function applyLayerOrigin(layer: typeof layers[number]) {
     const point = geographicPosition({ epsg, offset });
     if (!point.every(Number.isFinite) || Math.abs(point[0]) > 180 || Math.abs(point[1]) > 90)
       throw Error('原点超出经纬度范围，请核对坐标系和单位');
+    const rawAzimuth = draft.azimuth?.trim() ?? '';
+    const azimuth = rawAzimuth ? Number(rawAzimuth) : 0;
+    if (rawAzimuth && !Number.isFinite(azimuth)) throw Error('请填写有效的方位角（度）');
     const origin = {epsg,offset};
-    if(layer.origin?.epsg===epsg && offset.every((v,i)=>v===layer.origin!.offset[i])) {
+    const prevAzimuth = layer.gim?.azimuth ?? 0;
+    if(layer.origin?.epsg===epsg && offset.every((v,i)=>v===layer.origin!.offset[i]) && azimuth===prevAzimuth) {
       layer.heightDatum=draft.heightDatum;
       layer.originDraft=undefined;
       return;
     }
+    if (layer.gim) layer.gim.azimuth = rawAzimuth ? azimuth : undefined;
     const establishBase = !base || (layers.length === 1 && !!layer.origin);
-    positionLayer(layer, origin, establishBase ? origin : base);
+    positionLayer(layer, origin, establishBase ? origin : base, azimuth);
     viewer.transform(layer.id, layer.transform);
     if (establishBase) rememberBase(origin);
     layer.heightDatum=draft.heightDatum;
@@ -554,6 +1435,7 @@ async function open(
   paths = files.map((file) => file.webkitRelativePath || file.name),
   sidecar?: File,
   directoryChecked=false,
+  options?: { source?: LayerSource; preset?: SavedLayerRecord },
 ) {
   if (!files.length) return;
   if (directory && !paths.some(p=>/(?:^|\/)(lod-meta\.json|meta\.json|[^/]+\.lcc2?)$/i.test(p))) {
@@ -568,34 +1450,156 @@ async function open(
     if (paths.some(path=>/\.(shp|kml|kmz)$/i.test(path)) && !paths.some(path=>/\.(ply|sog|spz)$/i.test(path))) return importVectors(files,paths);
   }
   message.value = '';
+  let gimHash: string | undefined;
+  if (props.gimMode && /\.gim$/i.test(files[0].name)) {
+    gimLoading.value = { title: '正在校验 GIM 文件', detail: files[0].name };
+    try {
+      gimHash = await gimFingerprint(files[0]);
+      if (lifetime.signal.aborted) return;
+      const existing = layers.find(l => l.gim?.storageKey === 'gim-pose-v1:' + gimHash);
+      if (existing) {
+        gimLoading.value = null;
+        selectLayer(existing.id);
+        if (!existing.loading) viewer?.focusLayer(existing.id);
+        showNotice('该 GIM 模型已加载，已直接复用现有图层');
+        return;
+      }
+    } catch (error) {
+      gimLoading.value = null;
+      message.value = String(error);
+      return;
+    }
+  }
   const id = nextLayerId++;
   const controller = new AbortController(), urls: string[] = [];
   resources.set(id, { controller, urls });
+  const isGimFile = Boolean(props.gimMode && /\.gim$/i.test(files[0].name));
+  const defaultFileName = directory ? paths[0].split('/')[0] : files[0].name;
+  const source: LayerSource = options?.source ?? {
+    kind: isGimFile ? 'gim' : directory ? 'directory' : 'file',
+    fileName: defaultFileName,
+  };
+  if (source.handle) source.handle = markRaw(source.handle);
   layers.push({
     id,
-    name: directory ? paths[0].split('/')[0] : files[0].name,
-    visible: true,
+    name: options?.preset?.name || defaultFileName,
+    source,
+    visible: options?.preset ? options.preset.visible : true,
     sections: [],
     projected: false,
     heightDatum: '待确认',
-    pointPixels: 0,
+    pointPixels: options?.preset?.pointPixels ?? 0,
     status: '正在读取本地模型',
     loading: true,
     geo: '未确定地理原点',
     transform: { translation: [0, 0, 0], rotation_degrees: [0, 0, 0], scale: [1, 1, 1] },
   });
-  layersOpen.value = true;
   selectLayer(id);
   const layer = layers[layers.length - 1];
   const previous = pending;
   let done!: () => void;
+  let pendingReleased = false;
+  const releasePending = () => {
+    if (!pendingReleased) {
+      pendingReleased = true;
+      done();
+    }
+  };
   pending = new Promise<void>((resolve) => {
     done = resolve;
   });
-  await previous;
   try {
+    layer.status = '等待前序任务完成…';
+    await previous;
+    layer.status = '正在读取本地模型';
     lifetime.signal.throwIfAborted();
+    controller.signal.throwIfAborted();
+    if(props.gimMode && /\.gim$/i.test(files[0].name)){
+      if(!viewer)throw Error('三维视口未初始化');
+      layer.format='GIM';layer.status='正在读取解析缓存或解析模型';
+      try{
+        const hash=gimHash || await gimFingerprint(files[0]);
+        const data=markRaw(await readGim(files[0],controller.signal,hash,stage=>{
+          if(stage==='memory'){
+            layer.status='命中本地解析缓存，正在读取装配树';
+            gimLoading.value={title:'复用本地解析缓存',detail:files[0].name+'（跳过重新解析）'};
+          }else if(stage==='server-cache'){
+            layer.status='命中服务端解析缓存，正在读取装配树';
+            gimLoading.value={title:'复用服务端解析缓存',detail:files[0].name+'（跳过重新解包）'};
+          }else{
+            layer.status='正在上传并解析装配与属性';
+            gimLoading.value={title:'正在解析 GIM 模型',detail:files[0].name+'（上传、解包与读取装配树）'};
+          }
+        }));
+        if(lifetime.signal.aborted){data.close();return;}
+        const storageKey='gim-pose-v1:'+hash;
+        lifetime.signal.throwIfAborted();
+        const hidden=new Set<number>();
+        if(data.ifcGroup)hidden.add(data.ifcGroup.id);
+        for(const ifc of data.ifcFiles)hidden.add(ifc.id);
+        layer.gim={hidden,storageKey,data,revision:0};
+        viewer.addGim(id,data);
+        for(const partId of hidden)viewer.gimPartVisible(id,data.parts[partId],false);
+        layer.originDraft={epsg:'',offset:['','',''],heightDatum:'待确认',message:''};
+        if(options?.preset){
+          const preset=options.preset;
+          if(preset.gimHiddenIds){
+            hidden.clear();
+            for(const pid of preset.gimHiddenIds) if(data.parts[pid]) hidden.add(pid);
+            for(const part of data.parts) viewer.gimPartVisible(id,part,!hidden.has(part.id));
+          }
+          if(preset.gimAzimuth!==undefined) layer.gim.azimuth=preset.gimAzimuth;
+          if(preset.origin){
+            layer.origin=clonePlain(preset.origin);
+            layer.projected=preset.projected ?? !isGeographic(preset.origin.epsg);
+            layer.heightDatum=preset.heightDatum || '待确认';
+            layer.originDraft=undefined;
+          }
+          if(preset.baseline) layer.baseline=clonePlain(preset.baseline);
+          layer.transform=clonePlain(preset.transform);
+          layer.visible=preset.visible;
+          layer.sections=clonePlain(preset.sections);
+          for(const s of layer.sections) if(s.id>=nextSectionId) nextSectionId=s.id+1;
+          viewer.visible(id,layer.visible);
+          viewer.transform(id,layer.transform);
+          viewer.setSections(id,layer.sections);
+        }else{
+          restoreGimPose(layer);
+        }
+        await displayGimRoot(layer);
+        releasePending();
+        if(options?.preset){
+          if(options.preset.gimLoadedIfcs?.length && !(data.ifcGroup && hidden.has(data.ifcGroup.id))){
+            const wanted=new Set(options.preset.gimLoadedIfcs);
+            for(const ifc of data.ifcFiles){
+              if(!wanted.has(ifc.source) || ifc.children.length || hidden.has(ifc.id)) continue;
+              gimLoading.value={title:'正在恢复内嵌 IFC',detail:ifc.label};
+              try{ await viewer.loadGimIfc(id,ifc,controller.signal); }catch{ /* ignore single IFC failure */ }
+            }
+            if(options.preset.gimHiddenIds){
+              hidden.clear();
+              for(const pid of options.preset.gimHiddenIds) if(data.parts[pid]) hidden.add(pid);
+              for(const part of data.parts) viewer.gimPartVisible(id,part,!hidden.has(part.id));
+            }
+            layer.gim.revision++;
+          }
+          viewer.visible(id,layer.visible);
+          viewer.transform(id,layer.transform);
+          viewer.setSections(id,layer.sections);
+        }
+        return;
+      }finally{
+        gimLoading.value=null;
+      }
+    }
     let candidate: GeoOrigin | undefined;
+    const totalBytes = files.reduce((sum, f) => sum + (f.size || 0), 0);
+    const sizeLabel = totalBytes >= 1024 * 1024 ? `（${(totalBytes / (1024 * 1024)).toFixed(1)} MB）` : '';
+    const loadingTitle = sceneLoadingTitle.value || `正在加载 ${layer.name}`;
+    modelLoading.value = {
+      title: loadingTitle,
+      detail: `${layer.name}${sizeLabel} · 正在读取索引与坐标…`,
+    };
     const entries = new Map(files.map((file, i) => [paths[i], file]));
     const onOrigin=(origin:GeoOrigin) => {
       try {
@@ -625,35 +1629,117 @@ async function open(
     lifetime.signal.throwIfAborted();
     if (!viewer) throw new Error('三维视口初始化失败，请刷新页面重试');
     if (model.environment) layer.environment={file:model.environment, visible:false, expanded:false, busy:false};
-    const loading = viewer.add(id, model, (value) => {
-      layer.status = value;
-    });
+    if (options?.preset) {
+      const preset = options.preset;
+      if (preset.origin) {
+        layer.origin = clonePlain(preset.origin);
+        layer.projected = preset.projected ?? !isGeographic(preset.origin.epsg);
+        layer.heightDatum = preset.heightDatum || '待确认';
+        layer.originDraft = undefined;
+      }
+      if (preset.baseline) layer.baseline = clonePlain(preset.baseline);
+      layer.transform = clonePlain(preset.transform);
+      layer.visible = preset.visible;
+      if (preset.pointPixels !== undefined) layer.pointPixels = preset.pointPixels;
+      layer.sections = clonePlain(preset.sections);
+      for (const s of layer.sections) if (s.id >= nextSectionId) nextSectionId = s.id + 1;
+    }
+    layer.status = '正在解析并加载三维模型…';
+    modelLoading.value = {
+      title: loadingTitle,
+      detail: `${layer.name}${sizeLabel} · 正在解析三维模型并上传显存…`,
+    };
+    const loading = viewer.add(
+      id,
+      model,
+      (value) => {
+        layer.status = value;
+        if (value && modelLoading.value) {
+          modelLoading.value = { ...modelLoading.value, detail: `${layer.name}${sizeLabel} · ${value}` };
+        }
+      },
+      controller.signal,
+      (percent, detail) => {
+        modelLoading.value = {
+          title: loadingTitle,
+          detail: `${layer.name}${sizeLabel} · ${detail || '正在解析三维模型…'}`,
+          percent,
+        };
+      },
+    );
     viewer.visible(id, layer.visible);
     viewer.transform(id, layer.transform);
     const result = await loading;
     layer.splatCount = result?.count;
     if (result?.displayed !== undefined) layer.displayedPoints = result.displayed;
     if (layer.format === 'PLY' && result?.compressed) layer.format = 'PLY Compressed';
-    if (viewer.loaded(id) && !candidate)
-      layer.originDraft = { epsg: '', offset: ['', '', ''], heightDatum:'待确认', message: '' };
-    if (viewer.loaded(id) && candidate) {
-      if (!base) rememberBase(candidate);
-      if (layer.visible) viewer.focusLayer(id);
+    if (options?.preset) {
+      viewer.visible(id, layer.visible);
+      viewer.transform(id, layer.transform);
+      if (layer.pointPixels) viewer.setPointSize(id, layer.pointPixels);
+      if (layer.sections.length) viewer.setSections(id, layer.sections);
+      if (layer.environment && options.preset.environmentVisible) {
+        layer.environment.visible = true;
+        try { await viewer.showEnvironment(id, layer.environment.file, true); } catch { /* ignore */ }
+      }
+    } else {
+      if (viewer.loaded(id) && !candidate)
+        layer.originDraft = { epsg: '', offset: ['', '', ''], heightDatum:'待确认', message: '' };
+      if (viewer.loaded(id) && candidate) {
+        if (!base) rememberBase(candidate);
+        if (layer.visible) viewer.focusLayer(id);
+      }
     }
     updateTool();
+    if (viewer.loaded(id) && vectors.some((v) => v.projectToGaussian)) {
+      void refreshVectorProjections();
+    }
   } catch (error) {
     layer.status = String(error);
   } finally {
     layer.loading = false;
-    done();
+    if (!sceneLoadingTitle.value) modelLoading.value = null;
+    releasePending();
+  }
+}
+async function chooseGim() {
+  if (menu.value) menu.value.open = false;
+  try {
+    const picked = await pickFile({ description: 'GIM 模型文件', extensions: ['.gim'] }, () => gimPicker.value?.click());
+    if (picked) {
+      await open([picked.file], false, [picked.file.name], undefined, false, {
+        source: { kind: 'gim', fileName: picked.file.name, handle: picked.handle },
+      });
+    }
+  } catch (error) {
+    message.value = String(error);
   }
 }
 async function choose(directory: boolean) {
   if (menu.value) menu.value.open = false;
-  if (!directory) { filePicker.value?.click(); return; }
+  if (!directory) {
+    try {
+      const picked = await pickFile(
+        { description: '高斯 / 点云模型文件', extensions: ['.ply', '.spz', '.sog', '.zip', '.las', '.laz'] },
+        () => filePicker.value?.click(),
+      );
+      if (picked) {
+        await open([picked.file], false, [picked.file.name], undefined, false, {
+          source: { kind: 'file', fileName: picked.file.name, handle: picked.handle },
+        });
+      }
+    } catch (error) {
+      message.value = String(error);
+    }
+    return;
+  }
   try {
     const picked = await pickDirectory(() => directoryPicker.value?.click());
-    if (picked) await open(picked.files, true, picked.paths);
+    if (picked) {
+      await open(picked.files, true, picked.paths, undefined, false, {
+        source: { kind: 'directory', fileName: picked.name, handle: picked.handle },
+      });
+    }
   } catch (error) {
     message.value = String(error);
   }
@@ -674,23 +1760,546 @@ async function drop(event: DragEvent) {
         }
       ).getAsFileSystemHandle?.();
       if (!handle) {
-        message.value = '请在「加载模型」中选择「加载数据集目录」';
+        message.value = '请在「加载模型」中选择「加载目录（流式 SOG／LCC／LCC2）」';
         return;
       }
       const files: File[] = [],
         paths: string[] = [];
       await collectDirectoryFiles(handle, handle.name, files, paths);
-      await open(files, true, paths);
+      await open(files, true, paths, undefined, false, {
+        source: { kind: 'directory', fileName: handle.name, handle },
+      });
     } catch (error) {
       message.value = String(error);
     }
-  } else if (file) await open([file], false);
+  } else if (file) {
+    let handle: PickedFileHandle | undefined;
+    try {
+      const maybe = await (
+        item as DataTransferItem & {
+          getAsFileSystemHandle?(): Promise<PickedHandle>;
+        }
+      ).getAsFileSystemHandle?.();
+      if (maybe?.kind === 'file') handle = maybe;
+    } catch {
+      // Fallback without persistent handle
+    }
+    const isGim = Boolean(props.gimMode && /\.gim$/i.test(file.name));
+    await open([file], false, [file.name], undefined, false, {
+      source: { kind: isGim ? 'gim' : 'file', fileName: file.name, handle },
+    });
+  }
 }
 function select(event: Event, directory: boolean) {
   const input = event.target as HTMLInputElement;
   const files = Array.from(input.files ?? []);
   input.value = '';
   void open(files, directory);
+}
+function normalizeSectionsForSave(sections: ViewerSection[]): ViewerSection[] {
+  let seq = 1;
+  for (const s of sections) if (s.id >= seq) seq = s.id + 1;
+  return clonePlain(sections).map((s) => (s.id > 0 ? s : { ...s, id: seq++ }));
+}
+function buildCurrentSceneRecord(name: string): SavedSceneRecord {
+  const readyLayers = layers.filter((l) => !l.loading);
+  const layerIdToIndex = new Map<number, number>();
+  const layerIdToName = new Map<number, string>();
+  const cleanLayers: SavedLayerRecord[] = readyLayers.map((l, idx) => {
+    layerIdToIndex.set(l.id, idx);
+    layerIdToName.set(l.id, l.name);
+    const kind = l.source?.kind ?? (l.gim ? 'gim' : 'file');
+    const fileName = l.source?.fileName || l.name;
+    return {
+      kind,
+      name: l.name,
+      fileName,
+      format: l.format,
+      visible: l.visible,
+      environmentVisible: l.environment?.visible,
+      transform: clonePlain(toRaw(l.transform)),
+      baseline: l.baseline ? clonePlain(toRaw(l.baseline)) : undefined,
+      origin: l.origin ? clonePlain(toRaw(l.origin)) : undefined,
+      projected: l.projected,
+      heightDatum: l.heightDatum,
+      gimAzimuth: l.gim?.azimuth,
+      gimHiddenIds: l.gim ? [...l.gim.hidden] : undefined,
+      gimLoadedIfcs: l.gim && !(l.gim.data.ifcGroup && l.gim.hidden.has(l.gim.data.ifcGroup.id))
+        ? l.gim.data.ifcFiles
+            .filter((f) => f.children.length > 0 && !l.gim!.hidden.has(f.id))
+            .map((f) => f.source)
+        : undefined,
+      pointPixels: l.pointPixels,
+      sections: normalizeSectionsForSave(toRaw(l.sections)),
+      handle: l.source?.handle ? (toRaw(l.source.handle) as PickedHandle) : undefined,
+    };
+  });
+  const savedAnnotations: SavedAnnotationRecord[] = (annotationsRef.value?.exportMarks() ?? []).flatMap((m) => {
+    const layerIndex = layerIdToIndex.get(m.modelId);
+    if (layerIndex === undefined) return [];
+    return [
+      {
+        id: m.id,
+        layerIndex,
+        layerName: layerIdToName.get(m.modelId),
+        point: [...m.point] as [number, number, number],
+        title: m.title,
+        content: m.content,
+        showTitle: m.showTitle,
+        showCoords: m.showCoords,
+        showContent: m.showContent,
+        color: m.color,
+      },
+    ];
+  });
+  const savedVectors: SavedVectorRecord[] = vectors.map((v) => ({
+    name: v.name,
+    format: v.format,
+    crs: v.crs,
+    visible: v.visible,
+    overlay: v.overlay,
+    projectToGaussian: v.projectToGaussian,
+    projectionMode: v.projectionMode,
+    coordLabelMode: v.coordLabelMode,
+    coordFormat: v.coordFormat,
+    sideLabel: v.sideLabel,
+    sideLabelOffset: v.sideLabelOffset,
+    showLineLabels: v.showLineLabels,
+    data: sanitizeVectorDataForSave(toRaw(v.data)),
+  }));
+  return {
+    schemaVersion: 1,
+    id: activeSceneId.value || `scene-${Date.now()}`,
+    name:
+      name.trim() ||
+      [...cleanLayers.map((l) => l.name), ...savedVectors.map((v) => v.name)].join(' + ') ||
+      '未命名场景',
+    savedAt: Date.now(),
+    base: base ? clonePlain(base) : undefined,
+    settings: {
+      gaussianToneMapping: gaussianToneMapping.value,
+      nativeResolution: nativeResolution.value,
+      renderQuality: renderQuality.value,
+      showGrid: showGrid.value,
+      showAxes: showAxes.value,
+      projection: projectionMode.value,
+    },
+    map: {
+      visible: parentVisible.value,
+      imagery: mapOptions.imagery,
+      labels: mapOptions.labels,
+      dem: mapOptions.dem,
+      lng: lng.value,
+      lat: lat.value,
+      altitude: altitude.value,
+    },
+    sceneSections: normalizeSectionsForSave(toRaw(sceneTarget.sections)),
+    layers: cleanLayers,
+    vectors: savedVectors.length ? savedVectors : undefined,
+    annotations: savedAnnotations.length ? savedAnnotations : undefined,
+  };
+}
+function openSaveSceneDialog() {
+  if (sceneMenu.value) sceneMenu.value.open = false;
+  const ready = layers.filter((l) => !l.loading);
+  if (!ready.length && !vectors.length) {
+    showNotice('请先加载至少一个模型或矢量图层再保存场景');
+    return;
+  }
+  const existing = recentScenes.value.find((s) => s.id === activeSceneId.value);
+  saveDialog.name = existing?.name || [...ready.map((l) => l.name), ...vectors.map((v) => v.name)].join(' + ');
+  saveDialog.open = true;
+}
+async function confirmSaveScene(alsoExport: boolean) {
+  if (saveDialog.busy) return;
+  saveDialog.busy = true;
+  try {
+    const record = buildCurrentSceneRecord(saveDialog.name);
+    activeSceneId.value = record.id;
+    try {
+      recentScenes.value = await saveSceneRecord(record);
+    } catch {
+      const portable: SavedSceneRecord = { ...record, layers: record.layers.map(({ handle: _h, ...rest }) => rest) };
+      recentScenes.value = await saveSceneRecord(portable);
+    }
+    if (alsoExport) downloadSceneConfig(record, props.gimMode ? '.gim-scene.json' : '.scene.json');
+    saveDialog.open = false;
+    const missingHandles = record.layers.filter((l) => !l.handle).length;
+    showNotice(
+      alsoExport
+        ? `已保存并导出场景「${record.name}」`
+        : missingHandles
+          ? `已保存场景「${record.name}」（有 ${missingHandles} 个模型下次需重新定位）`
+          : `已保存场景「${record.name}」`,
+    );
+  } catch (error) {
+    message.value = '保存场景失败：' + String(error);
+  } finally {
+    saveDialog.busy = false;
+  }
+}
+function triggerImportSceneConfig() {
+  if (sceneMenu.value) sceneMenu.value.open = false;
+  sceneConfigPicker.value?.click();
+}
+async function handleImportSceneConfig(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const parsed = parseSceneConfig(text);
+    const hydrated = await attachStoredHandles(parsed);
+    await openSavedScene(hydrated);
+  } catch (error) {
+    message.value = '导入场景配置失败：' + String(error);
+  }
+}
+async function resolveLayerFilesFromHandle(
+  record: SavedLayerRecord,
+): Promise<{ files: File[]; paths: string[]; handle: PickedHandle } | null> {
+  const handle = record.handle;
+  if (!handle) return null;
+  const ok = await ensureHandlePermission(handle);
+  if (!ok) return null;
+  try {
+    if (handle.kind === 'directory') {
+      const files: File[] = [];
+      const paths: string[] = [];
+      await collectDirectoryFiles(handle, handle.name, files, paths);
+      return files.length ? { files, paths, handle } : null;
+    }
+    const file = await handle.getFile();
+    return { files: [file], paths: [file.name], handle };
+  } catch {
+    return null;
+  }
+}
+async function openSavedScene(record: SavedSceneRecord) {
+  if (sceneMenu.value) sceneMenu.value.open = false;
+  if (layers.some((l) => l.loading)) {
+    showNotice('请等待当前模型加载完成后再切换场景');
+    return;
+  }
+  modelLoading.value = { title: `正在打开场景「${record.name}」`, detail: '正在读取本地文件授权…' };
+  const items: PendingLayerLink[] = await Promise.all(
+    record.layers.map(async (layerRec, idx) => {
+      const resolved = await resolveLayerFilesFromHandle(layerRec);
+      return {
+        layerIndex: idx,
+        record: layerRec,
+        files: resolved?.files,
+        paths: resolved?.paths,
+        handle: resolved?.handle,
+        ready: Boolean(resolved),
+      };
+    }),
+  );
+  if (items.every((item) => item.ready)) {
+    await loadSceneWithItems(record, items);
+  } else {
+    modelLoading.value = null;
+    relinkDialog.scene = record;
+    relinkDialog.items = items;
+    relinkDialog.open = true;
+  }
+}
+async function authorizeMissingLayer(index: number) {
+  const item = relinkDialog.items[index];
+  if (!item?.record.handle) return;
+  try {
+    const resolved = await resolveLayerFilesFromHandle(item.record);
+    if (resolved) {
+      item.files = resolved.files;
+      item.paths = resolved.paths;
+      item.handle = resolved.handle;
+      item.ready = true;
+    } else {
+      item.record = { ...item.record, handle: undefined };
+      showNotice('未能授权读取原文件（可能已移动或未允许），请点击重新选择');
+    }
+  } catch (error) {
+    message.value = String(error);
+  }
+}
+async function linkMissingLayer(index: number) {
+  const item = relinkDialog.items[index];
+  if (!item) return;
+  try {
+    if (item.record.kind === 'directory') {
+      const picked = await pickDirectory(() => showNotice('当前浏览器不支持目录句柄选择'));
+      if (!picked) return;
+      item.files = picked.files;
+      item.paths = picked.paths;
+      item.handle = picked.handle;
+      item.ready = true;
+    } else {
+      const isGim = item.record.kind === 'gim';
+      const picked = await pickFile(
+        isGim
+          ? { description: 'GIM 模型文件', extensions: ['.gim'] }
+          : { description: '高斯 / 点云模型文件', extensions: ['.ply', '.spz', '.sog', '.zip', '.las', '.laz'] },
+        () => showNotice('请使用支持本地文件句柄的浏览器'),
+      );
+      if (!picked) return;
+      item.files = [picked.file];
+      item.paths = [picked.file.name];
+      item.handle = picked.handle;
+      item.ready = true;
+    }
+  } catch (error) {
+    message.value = String(error);
+  }
+}
+async function confirmRelinkAndLoad() {
+  if (!relinkDialog.scene || relinkDialog.busy) return;
+  const readyItems = relinkDialog.items.filter((i) => i.ready && i.files?.length);
+  if (!readyItems.length) {
+    showNotice('请至少定位一个模型文件');
+    return;
+  }
+  relinkDialog.busy = true;
+  const scene = relinkDialog.scene;
+  try {
+    relinkDialog.open = false;
+    await loadSceneWithItems(scene, readyItems);
+  } finally {
+    relinkDialog.busy = false;
+  }
+}
+async function loadSceneWithItems(record: SavedSceneRecord, items: PendingLayerLink[]) {
+  stopAlignTool();
+  annotationsRef.value?.clearMarks();
+  transformOpen.value = false;
+  layerClipOpen.value = false;
+  for (const existing of [...layers]) {
+    viewer?.removeLayer(existing.id);
+    releaseLayer(existing.id);
+  }
+  layers.splice(0, layers.length);
+  pending = Promise.resolve();
+  for (const existingVector of [...vectors]) {
+    viewer?.removeLayer(existingVector.id);
+  }
+  vectors.splice(0, vectors.length);
+  selectedId.value = 0;
+  sceneTarget.sections = [];
+  sceneTarget.activeSection = undefined;
+  viewer?.setSections(0, []);
+  if (record.base) {
+    rememberBase(clonePlain(record.base));
+  } else {
+    base = undefined;
+    hasBase.value = false;
+  }
+  activeSceneId.value = record.id;
+  const indexToLayerId = new Map<number, number>();
+  const nameToLayerId = new Map<string, number>();
+  const loadableItems = items.filter((it) => it.files?.length);
+  sceneLoadingTitle.value = `正在打开场景「${record.name}」`;
+  try {
+  for (let itemIdx = 0; itemIdx < loadableItems.length; itemIdx++) {
+    const item = loadableItems[itemIdx];
+    sceneLoadingTitle.value = `正在打开场景「${record.name}」（${itemIdx + 1}/${loadableItems.length}）`;
+    modelLoading.value = {
+      title: sceneLoadingTitle.value,
+      detail: `正在准备 ${item.record.fileName}…`,
+    };
+    const isDir = item.record.kind === 'directory';
+    const rawHandle = item.handle ? (toRaw(item.handle) as PickedHandle) : undefined;
+    const source: LayerSource = {
+      kind: item.record.kind,
+      fileName: item.record.fileName,
+      handle: rawHandle,
+    };
+    const beforeIds = new Set(layers.map((l) => l.id));
+    await open(item.files!, isDir, item.paths ?? item.files!.map((f) => f.name), undefined, false, {
+      source,
+      preset: clonePlain({ ...item.record, handle: undefined }),
+    });
+    const created = layers.find((l) => !beforeIds.has(l.id));
+    if (created) {
+      indexToLayerId.set(item.layerIndex, created.id);
+      if (!nameToLayerId.has(item.record.name)) nameToLayerId.set(item.record.name, created.id);
+    }
+  }
+  if (record.vectors?.length && viewer) {
+    modelLoading.value = {
+      title: `正在打开场景「${record.name}」`,
+      detail: `正在恢复 ${record.vectors.length} 个矢量图层…`,
+    };
+    for (const vecRec of record.vectors) {
+      const data = sanitizeVectorDataForSave(vecRec.data);
+      const firstShape = data.features[0]?.shapes[0];
+      const firstPoint = firstShape?.rings[0]?.[0];
+      if (!firstShape || !firstPoint) continue;
+      const origin: GeoOrigin =
+        base ?? {
+          epsg: 4326,
+          offset: mapLoaded.value
+            ? [lng.value, lat.value, altitude.value]
+            : [firstPoint[0], firstPoint[1], firstShape.mode === '绝对高度' ? firstPoint[2] : 0],
+        };
+      const id = nextLayerId++;
+      const vecOptions = {
+        projectToGaussian: vecRec.projectionMode !== 'off',
+        projectionMode: vecRec.projectionMode,
+        coordLabelMode: vecRec.coordLabelMode,
+        coordFormat: vecRec.coordFormat,
+        sideLabel: vecRec.sideLabel,
+        sideLabelOffset: vecRec.sideLabelOffset,
+        showLineLabels: vecRec.showLineLabels,
+      };
+      try {
+        await viewer.addVector(id, data, origin, vecOptions);
+        if (!base) rememberBase(origin);
+        viewer.visible(id, vecRec.visible);
+        viewer.setVectorOverlay(id, vecRec.overlay);
+        const towerInfo = viewer.getVectorTowers(id);
+        vectors.push({
+          id,
+          name: vecRec.name,
+          format: vecRec.format,
+          crs: vecRec.crs,
+          visible: vecRec.visible,
+          overlay: vecRec.overlay,
+          projectToGaussian: vecOptions.projectToGaussian,
+          projectionMode: vecOptions.projectionMode,
+          coordLabelMode: vecOptions.coordLabelMode,
+          coordFormat: vecOptions.coordFormat,
+          sideLabel: vecOptions.sideLabel,
+          sideLabelOffset: vecOptions.sideLabelOffset,
+          showLineLabels: vecOptions.showLineLabels,
+          heightOffset: 0,
+          towerOverrides: {},
+          isTowerList: towerInfo.isTowerList,
+          towers: towerInfo.items,
+          towersExpanded: false,
+          towerSearch: '',
+          projecting: false,
+          heights: [...new Set(data.features.flatMap((f) => f.shapes.map((s) => s.mode)))].join('、'),
+          features: data.features.map((f) => ({ name: f.name, attributes: f.attributes })),
+          origin,
+          rawData: markRaw(data),
+          data: markRaw(data),
+        });
+      } catch (error) {
+        console.warn('恢复矢量图层失败：', vecRec.name, error);
+      }
+    }
+  }
+  if (record.annotations?.length) {
+    const restored: AnnotationMarkData[] = record.annotations.flatMap((ann) => {
+      const modelId =
+        indexToLayerId.get(ann.layerIndex) ??
+        (ann.layerName ? nameToLayerId.get(ann.layerName) : undefined);
+      if (modelId === undefined) return [];
+      return [
+        {
+          id: ann.id,
+          modelId,
+          point: [...ann.point] as [number, number, number],
+          title: ann.title,
+          content: ann.content,
+          showTitle: ann.showTitle,
+          showCoords: ann.showCoords,
+          showContent: ann.showContent,
+          color: ann.color || '#057894',
+        },
+      ];
+    });
+    if (restored.length) annotationsRef.value?.restoreMarks(restored);
+  }
+  if (record.settings) {
+    if (record.settings.gaussianToneMapping !== undefined) {
+      gaussianToneMapping.value = record.settings.gaussianToneMapping;
+      viewer?.setGaussianToneMapping(record.settings.gaussianToneMapping);
+    }
+    if (record.settings.nativeResolution !== undefined) {
+      nativeResolution.value = record.settings.nativeResolution;
+      viewer?.setNativeResolution(record.settings.nativeResolution);
+    }
+    if (record.settings.renderQuality) {
+      renderQuality.value = record.settings.renderQuality;
+      viewer?.setRenderQuality(record.settings.renderQuality);
+    }
+    if (record.settings.showGrid !== undefined) {
+      showGrid.value = record.settings.showGrid;
+      if (viewer) viewer.showGrid = record.settings.showGrid;
+    }
+    if (record.settings.showAxes !== undefined) {
+      showAxes.value = record.settings.showAxes;
+      if (viewer) viewer.showAxes = record.settings.showAxes;
+    }
+    if (record.settings.projection) {
+      projectionMode.value = record.settings.projection;
+      viewer?.projection(record.settings.projection === 'ortho');
+    }
+  }
+  if (record.map) {
+    parentVisible.value = record.map.visible;
+    mapOptions.imagery = record.map.imagery;
+    mapOptions.labels = record.map.labels;
+    mapOptions.dem = record.map.dem;
+    if (record.map.lng !== undefined) lng.value = record.map.lng;
+    if (record.map.lat !== undefined) lat.value = record.map.lat;
+    if (record.map.altitude !== undefined) altitude.value = record.map.altitude;
+    if (configured.value && (mapLoaded.value || hasVisibleMapLayer())) void applyMap();
+  }
+  sceneTarget.sections = normalizeSectionsForSave(record.sceneSections || []);
+  for (const s of sceneTarget.sections) if (s.id >= nextSectionId) nextSectionId = s.id + 1;
+  viewer?.setSections(0, sceneTarget.sections);
+  const updated: SavedSceneRecord = {
+    schemaVersion: 1,
+    id: record.id,
+    name: record.name,
+    savedAt: Date.now(),
+    base: record.base ? clonePlain(record.base) : undefined,
+    settings: record.settings ? clonePlain(record.settings) : undefined,
+    map: record.map ? clonePlain(record.map) : undefined,
+    sceneSections: normalizeSectionsForSave(record.sceneSections || []),
+    layers: record.layers.map((l, idx) => {
+      const { handle: prevHandle, ...rest } = l;
+      const nextHandle = items.find((it) => it.layerIndex === idx)?.handle ?? prevHandle;
+      return {
+        ...clonePlain(rest),
+        handle: nextHandle ? (toRaw(nextHandle) as PickedHandle) : undefined,
+      };
+    }),
+    vectors: record.vectors?.length
+      ? record.vectors.map((v) => ({ ...clonePlain(v), data: sanitizeVectorDataForSave(v.data) }))
+      : undefined,
+    annotations: record.annotations?.length ? clonePlain(record.annotations) : undefined,
+  };
+  try {
+    recentScenes.value = await saveSceneRecord(updated);
+  } catch {
+    // Ignore IDB update failure on read-only environments
+  }
+  viewer?.fit();
+  showNotice(`已加载场景「${record.name}」`);
+  } finally {
+    sceneLoadingTitle.value = '';
+    modelLoading.value = null;
+  }
+}
+async function removeRecentScene(id: string) {
+  try {
+    recentScenes.value = await deleteSceneRecord(id);
+    if (activeSceneId.value === id) activeSceneId.value = undefined;
+  } catch (error) {
+    message.value = String(error);
+  }
+}
+function exportRecentScene(record: SavedSceneRecord) {
+  downloadSceneConfig(record, props.gimMode ? '.gim-scene.json' : '.scene.json');
+  showNotice(`已导出场景配置「${record.name}」`);
+}
+function formatSceneTime(ts: number): string {
+  const d = new Date(ts);
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 onUnmounted(() => {
   discovery?.abort();
@@ -702,40 +2311,65 @@ onUnmounted(() => {
 });
 </script>
 <template>
-  <main ref="viewport" class="viewer" @dragover.prevent @drop.prevent="drop">
-    <canvas ref="canvas" tabindex="0" aria-label="高斯浏览场景" />
+  <main ref="viewport" class="viewer" :class="{'gim-view':gimMode}" @dragover.prevent @drop.prevent="drop">
+    <canvas @pointerdown="press=[$event.clientX,$event.clientY]" @pointermove="hoverAlignSnap" @pointerleave="align.hover=undefined" @pointerup="pickPart" ref="canvas" tabindex="0" aria-label="高斯浏览场景" />
     <div class="bars">
       <div class="bar primary">
-        <nav aria-label="当前位置"><RouterLink to="/">高斯视界</RouterLink><span aria-hidden="true">›</span><b>高斯浏览</b></nav>
+        <nav aria-label="当前位置"><RouterLink to="/">高斯视界</RouterLink><span aria-hidden="true">›</span><b>{{gimMode?'GIM 模型浏览':'高斯浏览'}}</b></nav>
         <details ref="menu" class="load" @keydown.esc="menu && (menu.open = false)"
           @focusout="event => { if (menu && !menu.contains(event.relatedTarget as Node)) menu.open = false; }">
           <summary><ViewerIcon name="folder" />加载模型<ViewerIcon name="down" /></summary>
           <div class="choices">
-            <button @click="choose(false)">加载模型文件</button>
-            <button @click="choose(true)">加载数据集目录</button>
+            <button v-if="gimMode" @click="chooseGim">加载 GIM 模型</button>
+            <button @click="choose(false)">加载模型文件（PLY／SPZ／SOG／LAS／COPC）</button>
+            <button @click="choose(true)">加载目录（流式 SOG／LCC／LCC2）</button>
             <button @click="chooseVector('kml')">加载 KMZ／KML</button>
             <button @click="chooseVector('shp')">加载 SHP</button>
+          </div>
+        </details>
+        <details ref="sceneMenu" class="load scene-menu" @keydown.esc="sceneMenu && (sceneMenu.open = false)"
+          @focusout="event => { if (sceneMenu && !sceneMenu.contains(event.relatedTarget as Node)) sceneMenu.open = false; }">
+          <summary><ViewerIcon name="layers" />场景<ViewerIcon name="down" /></summary>
+          <div class="choices scene-choices">
+            <button :disabled="!layers.some(l => !l.loading) && !vectors.length" @click="openSaveSceneDialog">保存当前场景</button>
+            <button @click="triggerImportSceneConfig">导入场景配置 (.json)</button>
+            <div class="scene-sep">最近场景</div>
+            <div v-if="!recentScenes.length" class="scene-empty">暂无已保存的最近场景</div>
+            <div v-for="scene in recentScenes" :key="scene.id" class="scene-item" :class="{ current: scene.id === activeSceneId }">
+              <button type="button" class="scene-open" @click="openSavedScene(scene)" :title="[...scene.layers.map(l => l.fileName), ...(scene.vectors ?? []).map(v => v.name)].join(' + ')">
+                <span class="scene-name">{{ scene.name }}</span>
+                <small>{{ scene.layers.length }} 个模型{{ scene.vectors?.length ? ` · ${scene.vectors.length} 个矢量` : '' }}{{ scene.annotations?.length ? ` · ${scene.annotations.length} 条标注` : '' }} · {{ formatSceneTime(scene.savedAt) }}</small>
+              </button>
+              <button type="button" class="scene-act" title="导出配置文件 (.json)" @click.stop="exportRecentScene(scene)">导出</button>
+              <button type="button" class="scene-act danger" title="从最近场景移除" @click.stop="removeRecentScene(scene.id)">×</button>
+            </div>
           </div>
         </details>
       </div>
       <div class="bar tools" role="group" aria-label="视图与面板">
         <button title="回中" @click="viewer?.fit()"><ViewerIcon name="center" />回中</button>
-        <label class="projection"><ViewerIcon name="cube" /><select aria-label="视图" @change="viewer?.projection(($event.target as HTMLSelectElement).value === 'ortho')"><option>透视</option><option value="ortho">轴测</option></select></label>
+        <label class="projection"><ViewerIcon name="cube" /><select aria-label="视图" v-model="projectionMode"><option value="perspective">透视</option><option value="ortho">轴测</option></select></label>
         <i class="divider" aria-hidden="true" />
-        <button :aria-expanded="panel === 'annotations'" @click="togglePanel('annotations')">坐标标注</button>
+        <button :aria-expanded="panel === 'annotations'" @click="togglePanel('annotations')">标注</button>
         <button :aria-expanded="panel === 'clip'" @click="togglePanel('clip')"><ViewerIcon name="clip" />剖切</button>
         <button :aria-expanded="panel === 'map'" @click="togglePanel('map')"><ViewerIcon name="map" />地图</button>
         <button :aria-expanded="layersOpen" @click="layersOpen = !layersOpen"><ViewerIcon name="layers" />图层</button>
         <button :aria-expanded="panel === 'settings'" @click="togglePanel('settings')"><ViewerIcon name="settings" />设置</button>
       </div>
     </div>
+    <aside v-if="selected?.gim" class="gim-tree viewer-panel">
+      <header><h2>构件树</h2></header>
+      <GimTree :hidden="selected.gim.hidden" :root="selected.gim.data.root" :ifc-group="selected.gim.data.ifcGroup" :chosen="selected.gim.chosen"
+        :loading-id="selected.gim.loadingId" :revision="selected.gim.revision"
+        @visible="setPartVisible" @select="choosePart" @focus="focusPart"/>
+    </aside>
     <aside v-if="layersOpen || panel" class="dock">
       <section v-if="layersOpen" class="viewer-panel layer-panel" aria-label="图层">
         <header><h2>图层</h2><button aria-label="关闭图层" @click="layersOpen = false"><ViewerIcon name="close" /></button></header>
         <div class="layer-list">
           <div v-if="configured" class="map-group">
             <div class="layer-row"><button class="layer-name" :aria-expanded="expanded" @click="expanded = !expanded"><span class="layer-title">地图</span></button>
-              <button aria-label="显示地图" :title="parentVisible ? '隐藏' : '显示'" :aria-pressed="parentVisible" @click="parentVisible = !parentVisible"><ViewerIcon :name="parentVisible ? 'eye' : 'hidden'" /></button></div>
+              <button aria-label="显示地图" :title="parentVisible ? '隐藏' : '显示'" :aria-pressed="parentVisible" @click="toggleMap"><ViewerIcon :name="parentVisible ? 'eye' : 'hidden'" /></button></div>
             <div v-if="expanded" class="map-children" role="group" aria-label="地图子图层">
               <div v-for="layer in mapLayers" :key="layer.key" class="layer-row">
                 <span class="map-child-name">{{ layer.name }}</span>
@@ -756,7 +2390,7 @@ onUnmounted(() => {
               @click="selectLayer(layer.id); if (layer.environment) layer.environment.expanded = !layer.environment.expanded">
               <span class="layer-title">{{ layer.name }}</span>
             </button>
-            <button title="复制图层" :aria-label="'复制图层 '+layer.name" :disabled="layer.loading || layer.environment?.busy || !viewer?.loaded(layer.id)" @click="duplicateLayer(layer)"><ViewerIcon name="copy" /></button>
+            <button title="复制图层" :aria-label="'复制图层 '+layer.name" :disabled="!!layer.gim || layer.loading || layer.environment?.busy || !viewer?.loaded(layer.id)" @click="duplicateLayer(layer)"><ViewerIcon name="copy" /></button>
             <button type="button" :disabled="layer.loading" :aria-label="'卸载 ' + layer.name" title="卸载" @click="unloadLayer(layer.id)"><ViewerIcon name="unload" /></button>
             <button type="button" :disabled="layer.loading || !viewer?.loaded(layer.id)" :aria-label="'定位到 ' + layer.name"
               title="定位" @click="selectLayer(layer.id); viewer?.focusLayer(layer.id)"><ViewerIcon name="locate" /></button>
@@ -772,17 +2406,107 @@ onUnmounted(() => {
           </template>
         </div>
       </section>
-      <section v-if="panel" class="viewer-panel" :aria-label="{annotations:'坐标标注',properties:'模型属性',clip:'剖切',settings:'显示设置',map:'地图',vector:'矢量属性'}[panel]">
-        <header><h2>{{ {annotations:'坐标标注',properties:'模型属性',clip:'剖切',settings:'显示设置',map:'地图',vector:'矢量属性'}[panel] }}</h2>
+      <section v-if="panel" class="viewer-panel" :aria-label="{annotations:'标注',properties:'模型属性',clip:'剖切',settings:'显示设置',map:'地图',vector:'矢量属性'}[panel]">
+        <header><h2>{{ {annotations:'标注',properties:'模型属性',clip:'剖切',settings:'显示设置',map:'地图',vector:'矢量属性'}[panel] }}</h2>
           <button aria-label="关闭面板" @click="panel = undefined"><ViewerIcon name="close" /></button></header>
         <div class="panel-body">
           <div v-if="panel === 'annotations'" id="annotation-fields"></div>
           <template v-if="panel==='vector' && currentVector">
             <b>{{ currentVector.name }}</b>
             <label class="toggle">透视显示<input type="checkbox" v-model="currentVector.overlay" @change="viewer?.setVectorOverlay(currentVector.id,currentVector.overlay)"></label>
+            <label class="field">贴合模式<select aria-label="贴合模式" v-model="currentVector.projectionMode" :disabled="currentVector.projecting" @change="updateVectorOptions(currentVector, currentVector.projectionMode !== 'off')">
+              <option value="points-and-smooth-lines">点线平滑贴合表面（滤波去噪）</option>
+              <option value="ground-under-canopy">贴合底层地面（仰视穿透树冠）</option>
+              <option value="points-and-straight-lines">点与端点贴合（线段直连）</option>
+              <option value="points-only">仅投影点与标注（不投影线）</option>
+              <option value="off">不贴合模型（按原高／底图地形）</option>
+            </select></label>
+            <p v-if="vectorHeightHint" class="vector-height-hint" :class="vectorHeightHint.level" role="status">{{ vectorHeightHint.text }}</p>
+            <button v-if="currentVector.projectionMode !== 'off'" type="button" class="apply-origin" :disabled="currentVector.projecting" @click="updateVectorOptions(currentVector, true)">{{ currentVector.projecting ? '正在采样高斯表面…' : '重新贴合高斯表面' }}</button>
+            <div class="field vector-elev-field">
+              <span>高程配准</span>
+              <span class="vector-elev-actions">
+                <button type="button" class="vector-elev-btn" :disabled="currentVector.projecting" @click="chooseElevationFile">{{ currentVector.elevationFileName ? '更换 .DAT' : '选择 .DAT 高程' }}</button>
+                <button v-if="currentVector.elevationFileName" type="button" class="vector-elev-btn secondary" :disabled="currentVector.projecting" @click="clearElevationFile(currentVector)">清除</button>
+              </span>
+            </div>
+            <p v-if="currentVector.elevationFileName" class="vector-height-hint info" role="status">{{ currentVector.elevationFileName }}（{{ currentVector.elevationSummary }}）</p>
+            <label class="field vector-offset-field">
+              <span>高程偏移 ΔH</span>
+              <span class="vector-offset-ctrl">
+                <input type="number" aria-label="高程偏移" step="0.5" v-model.number="currentVector.heightOffset" :disabled="currentVector.projecting" @change="updateVectorOptions(currentVector)">
+                <span class="vector-offset-unit">m</span>
+              </span>
+            </label>
+            <label class="toggle">旁侧文字标注<input type="checkbox" v-model="currentVector.sideLabel" @change="updateVectorOptions(currentVector)"></label>
+            <div v-if="currentVector.sideLabel" class="field vector-range-field">
+              <span>旁侧偏移</span>
+              <span class="vector-range-ctrl">
+                <input type="range" aria-label="旁侧偏移距离" min="12" max="180" step="4" v-model.number="currentVector.sideLabelOffset" @input="updateVectorOptions(currentVector)">
+                <span class="vector-range-val">{{ currentVector.sideLabelOffset }} px</span>
+              </span>
+            </div>
+            <label class="toggle">显示线名称<input type="checkbox" v-model="currentVector.showLineLabels" @change="updateVectorOptions(currentVector)"></label>
+            <label class="field">点位坐标标注<select aria-label="点位坐标标注" v-model="currentVector.coordLabelMode" @change="updateVectorOptions(currentVector)">
+              <option value="tower-default">塔基／非白框点（默认）</option>
+              <option value="all">全部点位</option>
+              <option value="off">关闭</option>
+            </select></label>
+            <label v-if="currentVector.coordLabelMode !== 'off'" class="field">坐标格式<select aria-label="坐标格式" v-model="currentVector.coordFormat" @change="updateVectorOptions(currentVector)">
+              <option value="auto">跟随模型坐标系</option>
+              <option value="projected">投影坐标（E / N / H）</option>
+              <option value="wgs84">WGS 84 经纬度</option>
+              <option value="local">场景局部 XYZ</option>
+            </select></label>
             <div v-for="(v,k) in {'格式':currentVector.format,'源坐标系':currentVector.crs,'高度模式':currentVector.heights,'要素数':currentVector.features.length}" :key="k" class="field"><span>{{ k }}</span><span>{{ v }}</span></div>
-            <label class="field">要素<select aria-label="要素" v-model.number="vectorFeature"><option v-for="(f,i) in currentVector.features" :key="i" :value="i">{{ f.name || '要素 '+(i+1) }}</option></select></label>
-            <div v-for="(v,k) in currentVector.features[vectorFeature]?.attributes" :key="k" class="field"><span>{{ k }}</span><span>{{ v }}</span></div>
+            <div v-if="currentVector.towers.length" class="vector-tower-group">
+              <div class="layer-row vector-tower-header">
+                <button type="button" class="layer-name" :aria-expanded="currentVector.towersExpanded" @click="currentVector.towersExpanded = !currentVector.towersExpanded">
+                  <span class="layer-title">{{ currentVector.isTowerList ? '塔位列表' : '要素列表' }}（{{ currentVector.towers.length }}）</span>
+                </button>
+              </div>
+              <div v-if="currentVector.towersExpanded" class="vector-tower-body">
+                <div class="vector-tower-search">
+                  <input type="text" :aria-label="currentVector.isTowerList ? '搜索塔号' : '搜索要素'" v-model.trim="currentVector.towerSearch" :placeholder="currentVector.isTowerList ? '搜索塔号（如 Z17）回车定位' : '搜索名称回车定位'" @keydown.enter.prevent="locateMatchedTower(currentVector)">
+                  <button type="button" title="定位首个匹配项" aria-label="定位首个匹配项" @click="locateMatchedTower(currentVector)"><ViewerIcon name="locate" /></button>
+                </div>
+                <div class="vector-tower-list" role="group" :aria-label="currentVector.isTowerList ? '塔位列表' : '要素列表'">
+                  <p v-if="!filteredVectorTowers.length" class="vector-tower-empty">无匹配项</p>
+                  <div v-for="t in filteredVectorTowers" :key="t.id" class="vector-tower-item">
+                    <div class="layer-row">
+                      <button type="button" class="layer-name" :aria-expanded="currentVector.expandedTowerId === t.id" @click="currentVector.expandedTowerId = currentVector.expandedTowerId === t.id ? undefined : t.id">
+                        <span class="layer-title">{{ t.name }}</span>
+                      </button>
+                      <button type="button" :aria-label="'定位到 ' + t.name" title="定位" @click="focusTower(currentVector, t.id)"><ViewerIcon name="locate" /></button>
+                      <button type="button" :aria-label="'显示 ' + t.name" :aria-pressed="isTowerVisible(currentVector, t.id)" :title="isTowerVisible(currentVector, t.id) ? '隐藏' : '显示'" @click="updateTowerOverride(currentVector, t.id, { visible: !isTowerVisible(currentVector, t.id) })"><ViewerIcon :name="isTowerVisible(currentVector, t.id) ? 'eye' : 'hidden'" /></button>
+                    </div>
+                    <div v-if="currentVector.expandedTowerId === t.id" class="tower-detail">
+                      <label class="field">
+                        <span>显示样式</span>
+                        <select :aria-label="t.name + ' 显示样式'" :value="getTowerLabelStyle(currentVector, t.id)" @change="updateTowerOverride(currentVector, t.id, { labelStyle: ($event.target as HTMLSelectElement).value as TowerLabelStyle })">
+                          <option value="inherit">跟随全局</option>
+                          <option value="side">旁侧引线</option>
+                          <option value="above">正上方居中</option>
+                          <option value="hidden">隐藏标注</option>
+                        </select>
+                      </label>
+                      <div v-if="getTowerLabelStyle(currentVector, t.id) === 'side' || (getTowerLabelStyle(currentVector, t.id) === 'inherit' && currentVector.sideLabel)" class="field vector-range-field">
+                        <span>文字偏移</span>
+                        <span class="vector-range-ctrl">
+                          <input type="range" :aria-label="t.name + ' 文字偏移'" min="12" max="180" step="4" :value="getTowerLabelOffset(currentVector, t.id)" @input="updateTowerOverride(currentVector, t.id, { labelOffset: Number(($event.target as HTMLInputElement).value) })">
+                          <span class="vector-range-val">{{ getTowerLabelOffset(currentVector, t.id) }} px</span>
+                        </span>
+                      </div>
+                      <label v-if="t.frameVertexCount > 0" class="toggle">
+                        四周方框顶点标注（{{ t.frameVertexCount }}）
+                        <input type="checkbox" :checked="getTowerShowFrameVertices(currentVector, t.id)" @change="updateTowerOverride(currentVector, t.id, { showFrameVertices: ($event.target as HTMLInputElement).checked })">
+                      </label>
+                      <button v-if="Object.keys(getTowerOverride(currentVector, t.id)).length" type="button" class="vector-elev-btn secondary tower-reset-btn" @click="resetTowerOverride(currentVector, t.id)">恢复默认样式</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
           </template>
           <form v-if="panel === 'map'" class="map-form" @submit.prevent="saveProfile">
             <label class="field">地图源<select aria-label="地图源" :value="draft.provider" @change="changeSource(($event.target as HTMLSelectElement).value as Provider)">
@@ -823,11 +2547,24 @@ onUnmounted(() => {
             <small role="status">{{ mapStatus }}</small>
           </form>
           <template v-if="panel === 'properties' && selected">
-            <div class="field"><span>模型名称</span><input v-model="selected.name" aria-label="图层名称" /></div>
-            <div class="field"><span>数据格式</span><span>{{ selected.format || '—' }}</span></div>
-            <div class="field"><span>{{ selected.format === 'LAS' || selected.format === 'COPC' ? '点云点数' : '高斯点数' }}</span><span>{{ selected.splatCount?.toLocaleString('zh-CN') ?? '—' }}</span></div>
+            <template v-if="!inspectingGimPart">
+              <div class="field"><span>模型名称</span><input v-model="selected.name" aria-label="图层名称" /></div>
+              <div class="field"><span>数据格式</span><span>{{ selected.format || '—' }}</span></div>
+            </template>
+            <template v-if="selected.gim">
+              <small v-if="selected.gim.chosen?.kind==='ifc' || selected.gim.chosen?.kind==='ifc-element'">IFC 采用文件自身放置坐标，请核对工程位置。</small>
+              <template v-if="selected.gim.chosen">
+                <h3>{{selected.gim.chosen.label}}</h3>
+                <small v-if="!propertyGroups.length">当前节点无扩展属性</small>
+                <details v-for="group in propertyGroups" :key="selected.gim.chosen.id + ':' + group.name" :open="group.defaultOpen" class="coordinate-section">
+                  <summary>{{group.name}}（{{group.rows.length}}）</summary>
+                  <div v-for="(row,j) in group.rows" :key="j" class="field"><span>{{row[0]}}</span><span>{{row[1]||'—'}}</span></div>
+                </details>
+              </template>
+            </template>
+            <div v-else class="field"><span>{{ selected.format === 'LAS' || selected.format === 'COPC' ? '点云点数' : '高斯点数' }}</span><span>{{ selected.splatCount?.toLocaleString('zh-CN') ?? '—' }}</span></div>
             <div v-if="selected.format === 'LAS' && selected.displayedPoints !== undefined && selected.displayedPoints !== selected.splatCount" class="field"><span>预览点数</span><span>{{ selected.displayedPoints.toLocaleString('zh-CN') }}</span></div>
-            <small v-if="selected.status && !selected.operation" role="status">{{ selected.status }}</small>
+            <small v-if="selected.status && !selected.operation && (!selected.gim || selected.loading)" role="status">{{ selected.status }}</small>
             <label v-if="selected.las || selected.format === 'COPC'" class="field">像素大小<select v-model.number="selected.pointPixels" @change="viewer?.setPointSize(selected.id,selected.pointPixels)">
               <option :value="0">自动</option><option v-for="n in 4" :key="n" :value="n">{{ n }} 像素</option>
             </select></label>
@@ -836,6 +2573,7 @@ onUnmounted(() => {
               <button v-if="selected.displayedPoints !== selected.splatCount" class="apply-origin" :disabled="selected.loading" :aria-busy="selected.operation==='full'" @click="loadFull(selected)">{{ selected.operation==='full' ? selected.status : '加载全量点云' }}</button>
               <button type="button" class="apply-origin" :disabled="selected.loading" :aria-busy="selected.operation==='convert'" @click="convertLayer(selected)">{{ selected.operation==='convert' ? selected.status : '转换为 COPC' }}</button>
             </template>
+            <template v-if="!inspectingGimPart">
             <details :key="'coordinates-' + selected.id" class="coordinate-section" open>
               <summary>坐标</summary>
               <div v-if="shownOrigin && !selected.originDraft" class="map-form">
@@ -849,6 +2587,7 @@ onUnmounted(() => {
                 </div>
                 <div class="field"><span>模型水平基准</span><span>EPSG:{{selected.origin?.epsg}}</span></div>
                 <div class="field"><span>模型高程基准</span><span>{{selected.heightDatum}}</span></div>
+                <div v-if="selected.gim?.azimuth !== undefined" class="field"><span>工程方位角</span><span>{{selected.gim.azimuth}}°（Z 旋转 {{Number(normalizeAngle(selected.gim.azimuth).toFixed(3))}}°）</span></div>
                 <button type="button" class="apply-origin" @click="editCoordinates">确认或修改模型坐标</button>
               </div>
               <small v-else-if="!selected.origin">{{ selected.geo }}</small>
@@ -866,22 +2605,72 @@ onUnmounted(() => {
                 {{ isGeographic(Number(selected.originDraft.epsg)) ? ['经度（度）', '纬度（度）', '原点高程（米）'][i] : ['东坐标 E（米）','北坐标 N（米）','原点高程（米）'][i] }}
                 <input v-model="selected.originDraft.offset[i]" required inputmode="decimal" />
               </label>
-              <label class="field">PLY 读取<input type="file" accept=".ply" @change="readPlyFields($event, selected)" /></label>
+              <label v-if="selected.gim" class="field">方位角（度）<input v-model="selected.originDraft.azimuth" inputmode="decimal" placeholder="可选，如 324.7" /></label>
+              <button v-if="selected.gim && parseBlha(selected.gim.data.blha)" type="button" class="apply-origin" @click="fillOriginFromBlha(selected)">按工程 BLHA 一键填入</button>
+              <label v-if="!selected.gim" class="field">PLY 读取<input type="file" accept=".ply" @change="readPlyFields($event, selected)" /></label>
               <button type="submit" class="apply-origin">应用坐标</button>
               <button v-if="selected.origin" type="button" class="cancel-origin" @click="selected.originDraft = undefined">取消修改</button>
               <small v-if="selected.originDraft.message" role="status">{{ selected.originDraft.message }}</small>
             </form>
             </details>
-            <TransformEditor heading="变换" collapsible-matrix @expanded="transformOpen = $event" :key="selected.id" :model="selected.name" :model-value="selected.transform" :reset-value="selected.baseline"
-              @update:model-value="value => { if (selected) { selected.transform = value; viewer?.transform(selected.id, value); } }" />
+            <button v-if="selected.gim && selected.origin" class="apply-origin" @click="saveGimPose(selected)">保存坐标与变换</button>
+            <TransformEditor heading="变换" collapsible-matrix @expanded="expanded => { transformOpen = expanded; if (!expanded) stopAlignTool(); }" :key="selected.id" :model="selected.name" :model-value="selected.transform" :reset-value="selected.baseline"
+              @update:model-value="value => { if (selected) { selected.transform = value; viewer?.transform(selected.id, value); } }">
+              <template #footer>
+              <div class="align-box">
+                <button type="button" class="apply-origin" :class="{ 'align-active': align.active }" @click="toggleAlignTool">
+                  {{ align.active ? '退出点对点对齐' : '点对点对齐（选点移动）' }}
+                </button>
+                <div v-if="align.active" class="align-card">
+                  <small role="status">
+                    {{ align.step ? `点对 ${align.step.pair+1}：请点击${align.step.role==='source'?'模型源点（悬停捕捉特征点）':'高斯／参考目标点'}` : '1 组点解平移，2 组点同时解算 Z 轴旋转＋平移' }}
+                  </small>
+                  <div class="align-toggles">
+                    <label><input type="checkbox" v-model="align.snapGim">GIM 捕捉</label>
+                    <label><input type="checkbox" v-model="align.fineNav" @change="syncAlignNav">精细操控</label>
+                    <button type="button" class="align-clip-btn" :class="{ on: align.autoClip }" :disabled="!alignSolution" @click="toggleAlignClip">
+                      {{ align.autoClip ? '关闭局部剖切' : '局部剖切' }}
+                    </button>
+                  </div>
+                  <div v-for="(pair, idx) in align.pairs" :key="idx" class="align-pair-group">
+                    <div class="align-pair-title">点对 {{ idx + 1 }}{{ idx === 1 ? '（可选，解旋转）' : '' }}</div>
+                    <div class="align-row">
+                      <span class="align-dot" :class="idx===0?'source':'source2'"></span>
+                      <strong>源{{ idx+1 }}</strong>
+                      <span class="align-coord" :title="pair.sourceSnap ? '捕捉：' + pair.sourceSnap : ''">{{ pair.source ? (pair.sourceSnap ? `[${pair.sourceSnap}] ` : '') + pair.source.map(v=>v.toFixed(3)).join(', ') : '未选取' }}</span>
+                      <button type="button" @click="startAlignPick(idx as 0|1,'source')">{{ isAlignPicking(idx as 0|1,'source')?'选点中…':pair.source?'重选':'选点' }}</button>
+                      <button type="button" :disabled="!pair.source" :class="{ on: isAlignSelected(idx as 0|1,'source') }" @click="selectAlignPoint(idx as 0|1,'source')">手柄</button>
+                    </div>
+                    <div class="align-row">
+                      <span class="align-dot" :class="idx===0?'target':'target2'"></span>
+                      <strong>目{{ idx+1 }}</strong>
+                      <span class="align-coord">{{ pair.target ? pair.target.map(v=>v.toFixed(3)).join(', ') : '未选取' }}</span>
+                      <button type="button" @click="startAlignPick(idx as 0|1,'target')">{{ isAlignPicking(idx as 0|1,'target')?'选点中…':pair.target?'重选':'选点' }}</button>
+                      <button type="button" :disabled="!pair.target" :class="{ on: isAlignSelected(idx as 0|1,'target') }" @click="selectAlignPoint(idx as 0|1,'target')">手柄</button>
+                    </div>
+                  </div>
+                  <div v-if="alignSolution" class="align-delta">
+                    <span v-if="alignSolution.mode==='rigid'">旋转＋平移（误差 {{ alignSolution.residual.toFixed(3) }} m）</span>
+                    <span v-else>平移量</span>
+                    <code>{{ alignSolution.mode==='rigid' ? `ΔZ旋转 ${alignSolution.dDeg.toFixed(3)}° · ` : '' }}ΔX {{ alignSolution.delta[0].toFixed(3) }} · ΔY {{ alignSolution.delta[1].toFixed(3) }} · ΔZ {{ alignSolution.delta[2].toFixed(3) }} m</code>
+                  </div>
+                  <div class="align-actions">
+                    <button type="button" class="apply-origin" :disabled="!alignSolution" @click="applyAlignShift">{{ alignSolution?.mode==='rigid' ? '应用旋转＋平移对齐' : '应用平移对齐' }}</button>
+                    <button type="button" class="cancel-origin" :disabled="!align.pairs.some(p=>p.source||p.target)" @click="clearAlignPoints">清空</button>
+                  </div>
+                </div>
+              </div>
+              </template>
+            </TransformEditor>
+            </template>
           </template>
-          <component v-if="target && (panel==='properties' || panel==='clip')" :is="panel==='clip' ? 'div' : 'details'" :key="panel+'-'+target.id" :class="panel==='properties' ? 'coordinate-section' : ''"
+          <component v-if="target && (panel==='clip' || (panel==='properties' && !inspectingGimPart))" :is="panel==='clip' ? 'div' : 'details'" :key="panel+'-'+target.id" :class="panel==='properties' ? 'coordinate-section' : ''"
             @toggle.self="layerClipOpen = ($event.target as HTMLDetailsElement).open">
             <summary v-if="panel==='properties'">剖切</summary>
             <b v-else>整个场景</b>
             <div class="clip-controls">
               <div class="section-actions">
-                <label class="field">剖切方式<select v-model="newAxis"><option value="box">旋转剖切盒</option><option v-for="a in ['x','y','z']" :value="a">{{ a.toUpperCase() }} 轴</option></select></label>
+                <label class="field">剖切方式<select v-model="newAxis"><option value="box">剖切盒</option><option v-for="a in ['x','y','z']" :value="a">{{ a.toUpperCase() }} 轴</option></select></label>
                 <button class="apply-origin" :disabled="target.loading || (target.id !== 0 && !viewer?.loaded(target.id))" @click="addSection">添加剖切</button>
               </div>
               <div v-if="target.sections.length" class="section-list" role="group" aria-label="剖切列表">
@@ -893,7 +2682,15 @@ onUnmounted(() => {
                     <button :aria-label="'删除剖切'+(index+1)" @click="removeSection(rule.id)">删除</button>
                   </div>
                   <div v-if="active?.id===rule.id" class="section-parameters">
-                    <div class="field section-property"><span>剖切类型</span><span>{{ rule.axis==='box' ? '剖切盒' : rule.axis.toUpperCase()+' 轴剖切面' }}</span></div>
+                    <div class="field section-property">
+                      <span>剖切类型</span>
+                      <span class="section-type-row">
+                        <span>{{ rule.axis==='box' ? '剖切盒' : rule.axis.toUpperCase()+' 轴剖切面' }}</span>
+                        <button v-if="rule.axis==='box'" type="button" class="clip-pick-btn" :class="{ on: clipPick.active && clipPick.ruleId === rule.id }" @click="toggleClipBoxPick(rule)">
+                          {{ clipPick.active && clipPick.ruleId === rule.id ? (clipPick.first ? '选第 2 点…' : '选第 1 点…') : '两点定盒' }}
+                        </button>
+                      </span>
+                    </div>
                     <template v-if="rule.axis==='box'">
                       <div v-for="field in boxFields" :key="field.key" class="box-fields">
                         <span>{{ field.label }}</span>
@@ -916,27 +2713,241 @@ onUnmounted(() => {
             </div>
           </component>
           <template v-if="panel === 'settings'">
+            <label class="field">色调映射
+              <select v-model="gaussianToneMapping">
+                <option :value="false">原始色彩</option>
+                <option :value="true">ACES</option>
+              </select>
+            </label>
+            <label class="field">渲染分辨率
+              <select v-model="nativeResolution" :title="renderDimensions ? `当前绘制像素：${renderDimensions}` : undefined">
+                <option :value="true">原生（高清）</option>
+                <option :value="false">标准（性能）</option>
+              </select>
+            </label>
+            <label class="field">渲染质量
+              <select v-model="renderQuality">
+                <option v-for="(preset, key) in renderQualities" :key="key" :value="key">
+                  {{ preset.label }} · {{ preset.budget / 10000 }} 万
+                </option>
+              </select>
+            </label>
+            <p v-if="renderQualityHint" class="quality-hint" role="note">{{ renderQualityHint }}</p>
             <label class="toggle">XOY 平面网格<input v-model="showGrid" type="checkbox" /></label>
             <label class="toggle">XYZ 坐标轴<input v-model="showAxes" type="checkbox" /></label>
           </template>
         </div>
       </section>
     </aside>
-    <CoordinateAnnotations v-if="canvas" :canvas="canvas" :engine="() => viewer" :active="panel === 'annotations'" :models="layers.filter(l=>!l.loading && viewer?.loaded(l.id))" :preferred="selectedId" @select="panel = 'annotations'" />
+    <CoordinateAnnotations ref="annotationsRef" v-if="canvas" :canvas="canvas" :engine="() => viewer" :active="panel === 'annotations'" :models="layers.filter(l=>!l.loading && viewer?.loaded(l.id))" :preferred="selectedId" @select="panel = 'annotations'" />
     <div class="view-gizmo viewer-gizmo" aria-label="快速视角"><ViewportCube /></div>
     <dialog :open="pointChoices.length>0" class="point-choices">
       <strong>选择点云</strong>
       <button v-for="c in pointChoices" :key="c.path" @click="pointChoices=[]; open([c.file],false,[c.file.name],c.sidecar,true)">{{ c.path }}</button>
       <button @click="pointChoices=[]">取消</button>
     </dialog>
-    <input ref="kmlPicker" hidden type="file" multiple accept=".kmz,.kml" @change="selectVectors">
+    <dialog :open="saveDialog.open" class="scene-dialog">
+      <strong>保存场景配置</strong>
+      <small>将记录当前已加载的模型、KML／SHP 矢量图层及贴合与标注参数、图层显隐、显示设置（色调映射／渲染分辨率／渲染质量／网格／坐标轴／透视轴测）、地图开关、坐标原点、配准矩阵、所有剖切框及标注数据，下次可直接恢复。</small>
+      <input v-model="saveDialog.name" type="text" placeholder="输入场景名称" @keydown.enter="confirmSaveScene(false)" />
+      <div class="scene-dialog-actions">
+        <button type="button" class="primary" :disabled="saveDialog.busy" @click="confirmSaveScene(false)">保存到最近场景</button>
+        <button type="button" :disabled="saveDialog.busy" @click="confirmSaveScene(true)">保存并导出 .json</button>
+        <button type="button" @click="saveDialog.open = false">取消</button>
+      </div>
+    </dialog>
+    <dialog :open="relinkDialog.open" class="scene-dialog relink-dialog">
+      <strong>授权或定位场景模型文件</strong>
+      <small>已有文件句柄的模型可直接点「授权读取」一键恢复，无需重新找文件；未关联或已移动的模型点「选择文件」定位一次后会自动记住：</small>
+      <div class="relink-list">
+        <div v-for="(item, idx) in relinkDialog.items" :key="idx" class="relink-row">
+          <div class="relink-meta">
+            <span>{{ item.record.name }}</span>
+            <small>{{ item.record.kind === 'gim' ? 'GIM 模型' : item.record.kind === 'directory' ? '数据集目录' : '模型文件' }} · {{ item.record.fileName }}</small>
+          </div>
+          <span v-if="item.ready" class="relink-ok">已就绪</span>
+          <span v-else-if="item.record.handle" class="relink-actions">
+            <button type="button" class="primary" @click="authorizeMissingLayer(idx)">授权读取</button>
+            <button type="button" @click="linkMissingLayer(idx)">重选</button>
+          </span>
+          <button v-else type="button" @click="linkMissingLayer(idx)">{{ item.record.kind === 'directory' ? '选择目录' : '选择文件' }}</button>
+        </div>
+      </div>
+      <div class="scene-dialog-actions">
+        <button type="button" class="primary" :disabled="relinkDialog.busy || !relinkDialog.items.some(i => i.ready)" @click="confirmRelinkAndLoad">
+          开始加载场景（{{ relinkDialog.items.filter(i => i.ready).length }} / {{ relinkDialog.items.length }}）
+        </button>
+        <button type="button" @click="relinkDialog.open = false">取消</button>
+      </div>
+    </dialog>
+    <input ref="sceneConfigPicker" hidden type="file" accept=".json,.scene.json,.gim-scene.json" @change="handleImportSceneConfig" />
+    <input ref="gimPicker" hidden type="file" accept=".gim" @change="select($event,false)">
+    <input ref="kmlPicker" hidden type="file" multiple accept=".kmz,.kml,.dat" @change="selectVectors">
     <input ref="shpPicker" hidden type="file" multiple accept=".shp,.shx,.dbf,.prj,.cpg,.zip" @change="selectVectors">
+    <input ref="elevationPicker" hidden type="file" accept=".dat,.txt,.csv" @change="selectElevationFile">
     <input ref="filePicker" hidden type="file" accept=".ply,.spz,.sog,.zip,.las,.copc.laz" @change="select($event, false)" />
     <input ref="directoryPicker" hidden type="file" webkitdirectory multiple @change="select($event, true)" />
+    <div v-if="align.active" class="align-pins" aria-label="点对点对齐标记">
+      <div v-if="align.hover" class="snap-reticle" :class="align.hover.kind==='顶点'?'vertex':align.hover.kind==='边中点'?'mid':align.hover.kind==='边线'?'edge':'face'"
+        :style="{ left: align.hover.screen.x + 'px', top: align.hover.screen.y + 'px' }">
+        <span class="snap-glyph" aria-hidden="true"></span>
+        <span class="snap-tag">{{ align.hover.kind }}</span>
+      </div>
+      <template v-for="(scr, idx) in align.screens" :key="idx">
+        <div v-if="scr?.source" class="align-anchor" :class="[idx===0?'source':'source2', { selected: isAlignSelected(idx as 0|1,'source') }]"
+          :style="{ left: scr.source.x + 'px', top: scr.source.y + 'px' }">
+          <span class="anchor-point" aria-hidden="true"></span>
+          <span class="anchor-leader" aria-hidden="true"></span>
+          <button type="button" class="align-pin" :class="idx===0?'source':'source2'" @click.stop="selectAlignPoint(idx as 0|1,'source')" title="点击激活源点三维平移手柄">
+            源{{ idx+1 }}{{ align.pairs[idx].sourceSnap ? '·' + align.pairs[idx].sourceSnap : '' }}
+          </button>
+        </div>
+        <div v-if="scr?.target" class="align-anchor" :class="[idx===0?'target':'target2', { selected: isAlignSelected(idx as 0|1,'target') }]"
+          :style="{ left: scr.target.x + 'px', top: scr.target.y + 'px' }">
+          <span class="anchor-point" aria-hidden="true"></span>
+          <span class="anchor-leader" aria-hidden="true"></span>
+          <button type="button" class="align-pin" :class="idx===0?'target':'target2'" @click.stop="selectAlignPoint(idx as 0|1,'target')" title="点击激活目标点三维平移手柄">
+            目{{ idx+1 }}
+          </button>
+        </div>
+      </template>
+    </div>
+    <div v-if="activeLoading" class="gim-loading" role="status" aria-live="polite">
+      <div class="gim-spinner" aria-hidden="true"></div>
+      <div class="gim-loading-body">
+        <div class="gim-loading-head">
+          <strong>{{ activeLoading.title }}</strong>
+          <span v-if="activeLoading.percent !== undefined">{{ activeLoading.percent }}%</span>
+        </div>
+        <small>{{ activeLoading.detail }}</small>
+        <div class="gim-progress-track">
+          <div v-if="activeLoading.percent !== undefined" key="determinate" class="gim-progress-fill" :style="{ width: activeLoading.percent + '%' }"></div>
+          <div v-else key="indeterminate" class="gim-progress-fill indeterminate"></div>
+        </div>
+      </div>
+    </div>
     <div v-if="notice" class="world-limit" role="status">{{ notice }}</div>
+    <ViewportWatermark :module="gimMode ? 'gim' : 'viewer'" :bottom-offset="10" :right-offset="12" />
     <footer><span role="status">{{ message || (layers.find(l => l.status === '正在读取本地模型') ? '正在读取本地模型' : '') || stats || '可拖入本地模型文件或文件夹' }}</span>
       <span v-if="mapLoaded && parentVisible">{{ attribution }}</span>
-      <span class="guide">WASD 移动 · 左键环绕 · 右键平移 · 滚轮缩放</span></footer>
+      <span class="guide">WASD 移动 · +/- 调速 · 左键原地转向 · 右键平移 · 滚轮缩放</span></footer>
   </main>
 </template>
 <style scoped src="./viewer.css"></style>
+
+<style scoped>
+.gim-view .dock{left:auto;right:10px}.gim-tree{position:absolute;left:10px;top:var(--dock-top);width:min(290px,28vw);max-height:calc(100vh - var(--dock-top) - 56px);z-index:2}.gim-view small{overflow-wrap:anywhere}
+.gim-view .coordinate-section .field{grid-template-columns:minmax(76px,42%) minmax(0,1fr);align-items:start}.gim-view .coordinate-section .field>:first-child{overflow-wrap:anywhere}
+.gim-loading{position:absolute;left:50%;top:calc(var(--dock-top) + 4px);transform:translateX(-50%);z-index:6;display:flex;align-items:center;gap:12px;min-width:min(300px,76vw);max-width:420px;padding:10px 16px;border-radius:10px;background:rgba(15,23,36,0.88);border:1px solid rgba(148,163,184,0.28);box-shadow:0 8px 24px rgba(0,0,0,0.4);backdrop-filter:blur(10px);color:#e2ecf7;pointer-events:none}
+.gim-spinner{width:22px;height:22px;flex:0 0 22px;border-radius:50%;border:2.5px solid rgba(56,189,248,0.22);border-top-color:#38bdf8;animation:gim-spin .85s linear infinite}
+.gim-loading-body{flex:1;min-width:0;display:grid;gap:6px}
+.gim-loading-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;font-size:14px}
+.gim-loading-head span{color:#38bdf8;font-variant-numeric:tabular-nums;font-weight:600}
+.gim-loading-body small{color:#94a3b8;font-size:12px}
+.gim-progress-track{position:relative;height:5px;border-radius:999px;background:rgba(148,163,184,0.2);overflow:hidden}
+.gim-progress-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,#0284c7,#38bdf8);transition:width .16s ease-out}
+.gim-progress-fill.indeterminate{position:absolute;width:42%;animation:gim-slide 1.2s ease-in-out infinite}
+@keyframes gim-spin{to{transform:rotate(360deg)}}
+@keyframes gim-slide{0%{left:-42%}100%{left:100%}}
+.align-box{display:grid;gap:6px;margin-top:8px}
+.align-active{background:#0369a1 !important;border-color:#38bdf8 !important;color:#fff !important}
+.align-card{display:grid;gap:6px;padding:8px;border-radius:8px;background:rgba(15,23,36,0.65);border:1px solid rgba(148,163,184,0.22)}
+.align-toggles{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:11px;color:#cbd5e1}
+.align-toggles label{display:inline-flex;align-items:center;gap:4px;cursor:pointer}
+.align-clip-btn{margin-left:auto;padding:2px 7px;border-radius:4px;border:1px solid rgba(148,163,184,0.32);background:transparent;color:#e2ecf7;font-size:11px;cursor:pointer}
+.align-clip-btn.on{background:#184d65;border-color:#38bdf8;color:#fff}
+.align-clip-btn:disabled{opacity:.4;cursor:not-allowed}
+.align-pair-group{display:grid;gap:4px;padding-top:4px;border-top:1px solid rgba(148,163,184,0.14)}
+.align-pair-title{font-size:11px;color:#94a3b8;font-weight:600}
+.align-row{display:flex;align-items:center;gap:5px;font-size:12px}
+.align-dot{width:8px;height:8px;border-radius:50%;flex:0 0 8px}
+.align-dot.source,.align-anchor.source .anchor-point{background:#38bdf8}
+.align-dot.target,.align-anchor.target .anchor-point{background:#fb923c}
+.align-dot.source2,.align-anchor.source2 .anchor-point{background:#34d399}
+.align-dot.target2,.align-anchor.target2 .anchor-point{background:#e879f9}
+.align-coord{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#94a3b8;font-variant-numeric:tabular-nums}
+.align-row button{padding:2px 6px;border-radius:4px;border:1px solid rgba(148,163,184,0.28);background:transparent;color:#e2ecf7;font-size:11px;cursor:pointer}
+.align-row button.on{background:#184d65;border-color:#38bdf8;color:#fff}
+.align-row button:disabled{opacity:.4;cursor:not-allowed}
+.align-delta{display:grid;gap:2px;font-size:11px;color:#94a3b8}
+.align-delta code{color:#fde047;font-size:11px;overflow-wrap:anywhere}
+.align-actions{display:grid;grid-template-columns:1fr auto;gap:6px}
+.align-pins{position:absolute;inset:0;pointer-events:none;z-index:4;overflow:hidden}
+.align-anchor{position:absolute;pointer-events:none}
+.anchor-point{position:absolute;left:-3px;top:-3px;width:6px;height:6px;border-radius:50%;border:1.5px solid #fff;box-shadow:0 0 4px rgba(0,0,0,0.8)}
+.anchor-leader{position:absolute;left:2px;top:2px;width:18px;height:1px;background:rgba(255,255,255,0.6);transform-origin:left center;transform:rotate(38deg)}
+.align-pin{position:absolute;left:16px;top:12px;pointer-events:auto;padding:2px 7px;border-radius:999px;border:1px solid rgba(255,255,255,0.45);background:rgba(15,23,36,0.86);color:#f8fafc;font-size:11px;font-weight:600;white-space:nowrap;cursor:pointer;box-shadow:0 2px 10px rgba(0,0,0,0.45)}
+.align-pin.source{border-color:#38bdf8}
+.align-pin.target{border-color:#fb923c}
+.align-pin.source2{border-color:#34d399}
+.align-pin.target2{border-color:#e879f9}
+.align-anchor.selected .align-pin{border-color:#fde047;box-shadow:0 0 0 2px rgba(253,224,71,0.45)}
+.align-anchor.selected .anchor-point{box-shadow:0 0 0 2px #fde047}
+.snap-reticle{position:absolute;pointer-events:none;z-index:5}
+.snap-glyph{position:absolute;left:-7px;top:-7px;width:14px;height:14px;box-sizing:border-box;border:2px solid #fde047;box-shadow:0 0 8px rgba(253,224,71,0.75)}
+.snap-reticle.vertex .snap-glyph{border-color:#fde047;background:rgba(253,224,71,0.2)}
+.snap-reticle.mid .snap-glyph{border-color:#34d399;transform:rotate(45deg);background:rgba(52,211,153,0.2)}
+.snap-reticle.edge .snap-glyph{border-color:#38bdf8;border-radius:3px}
+.snap-reticle.face .snap-glyph{left:-5px;top:-5px;width:10px;height:10px;border-radius:50%;border-color:#93c5fd;border-width:1.5px;box-shadow:0 0 6px rgba(147,197,253,0.6)}
+.snap-tag{position:absolute;left:12px;top:-18px;padding:1px 6px;border-radius:4px;background:rgba(15,23,36,0.9);border:1px solid rgba(253,224,71,0.6);color:#fef08a;font-size:10px;font-weight:600;white-space:nowrap}
+.scene-choices{width:min(360px,86vw);max-width:min(360px,86vw);box-sizing:border-box}
+.scene-choices button:disabled{opacity:.45;cursor:not-allowed}
+.scene-sep{margin:6px 6px 4px;padding-top:6px;border-top:1px solid rgba(148,163,184,0.2);font-size:11px;color:#94a3b8;font-weight:600}
+.scene-empty{padding:6px 10px 8px;font-size:12px;color:#64748b}
+.scene-item{display:flex;align-items:center;gap:4px;width:100%;max-width:100%;box-sizing:border-box;padding:2px 4px;border-radius:6px;overflow:hidden}
+.scene-item.current{background:rgba(56,189,248,0.12)}
+.scene-open{flex:1 1 0;min-width:0;width:0 !important;display:grid !important;grid-template-columns:minmax(0,1fr);gap:2px;text-align:left;padding:5px 6px !important;border-radius:5px;overflow:hidden;white-space:normal !important}
+.scene-open .scene-name{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:#e2ecf7}
+.scene-open small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11px;color:#94a3b8}
+.scene-act{flex:0 0 auto;width:auto !important;white-space:nowrap;padding:3px 6px !important;font-size:11px !important;color:#94a3b8 !important;border-radius:4px}
+.scene-act:hover{color:#e2ecf7 !important;background:rgba(148,163,184,0.18) !important}
+.scene-act.danger:hover{color:#fca5a5 !important;background:rgba(239,68,68,0.2) !important}
+.scene-dialog{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);margin:0;z-index:20;width:min(440px,90vw);padding:16px;border-radius:12px;border:1px solid rgba(148,163,184,0.3);background:rgba(15,23,36,0.96);color:#e2ecf7;box-shadow:0 16px 48px rgba(0,0,0,0.6);backdrop-filter:blur(12px)}
+.scene-dialog[open]{display:grid;gap:10px}
+.scene-dialog strong{font-size:14px}
+.scene-dialog small{font-size:12px;color:#94a3b8;line-height:1.45}
+.scene-dialog input[type="text"]{width:100%;box-sizing:border-box;padding:7px 10px;border-radius:6px;border:1px solid rgba(148,163,184,0.3);background:rgba(15,23,36,0.8);color:#f8fafc;font-size:13px}
+.scene-dialog-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:4px}
+.scene-dialog-actions button,.relink-row button{padding:6px 12px;border-radius:6px;border:1px solid rgba(148,163,184,0.3);background:rgba(30,41,59,0.85);color:#e2ecf7;font-size:12px;cursor:pointer}
+.scene-dialog-actions button.primary{background:#0284c7;border-color:#38bdf8;color:#fff}
+.scene-dialog-actions button:disabled{opacity:.45;cursor:not-allowed}
+.relink-list{display:grid;gap:6px;max-height:240px;overflow:auto}
+.relink-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border-radius:8px;background:rgba(30,41,59,0.55);border:1px solid rgba(148,163,184,0.2)}
+.relink-meta{min-width:0;display:grid;gap:2px}
+.relink-meta span{font-size:12px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.relink-meta small{font-size:11px;color:#94a3b8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.relink-ok{font-size:12px;color:#34d399;font-weight:600;white-space:nowrap}
+.relink-actions{display:flex;align-items:center;gap:6px;flex:0 0 auto}
+.relink-actions button.primary{background:#0284c7;border-color:#38bdf8;color:#fff}
+.section-type-row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.clip-pick-btn{padding:2px 8px;border-radius:4px;border:1px solid rgba(148,163,184,0.35);background:rgba(30,41,59,0.7);color:#e2ecf7;font-size:11px;cursor:pointer;white-space:nowrap}
+.clip-pick-btn.on{background:#0284c7;border-color:#38bdf8;color:#fff}
+.vector-range-field>span:first-child{white-space:nowrap}
+.vector-range-ctrl{display:flex;align-items:center;gap:8px;min-width:0}
+.vector-range-ctrl input[type="range"]{flex:1 1 auto;min-width:0;margin:0}
+.vector-range-val{flex:0 0 46px;text-align:right;white-space:nowrap;font-variant-numeric:tabular-nums;font-size:12px;color:#cbd5e1}
+.vector-height-hint{margin:0;padding:6px 8px;border-radius:4px;font-size:12px;line-height:1.45;border:1px solid transparent}
+.vector-height-hint.warn{color:#fde68a;background:rgba(245,158,11,0.12);border-color:rgba(245,158,11,0.32)}
+.vector-height-hint.info{color:#bae6fd;background:rgba(56,189,248,0.1);border-color:rgba(56,189,248,0.28)}
+.vector-elev-field>span:first-child,.vector-offset-field>span:first-child{white-space:nowrap}
+.vector-elev-actions{display:flex;align-items:center;gap:6px;min-width:0}
+.vector-elev-btn{padding:4px 8px;border-radius:4px;border:1px solid rgba(56,189,248,0.45);background:rgba(2,132,199,0.22);color:#e0f2fe;font-size:12px;cursor:pointer;white-space:nowrap}
+.vector-elev-btn.secondary{border-color:rgba(148,163,184,0.35);background:rgba(30,41,59,0.7);color:#cbd5e1}
+.vector-elev-btn:disabled{opacity:.45;cursor:not-allowed}
+.vector-offset-ctrl{display:flex;align-items:center;gap:6px;min-width:0}
+.vector-offset-ctrl input[type="number"]{flex:1 1 auto;min-width:0}
+.vector-offset-unit{flex:0 0 auto;font-size:12px;color:#94a3b8}
+.vector-tower-group{border-top:1px solid var(--line);padding-top:8px;display:grid;gap:6px}
+.vector-tower-header{padding:0}
+.vector-tower-body{display:grid;gap:6px}
+.vector-tower-search{display:flex;align-items:center;gap:6px}
+.vector-tower-search input{flex:1 1 auto;min-width:0;font-size:12px}
+.vector-tower-search button{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;padding:4px 6px;border-radius:4px;border:1px solid rgba(56,189,248,0.45);background:rgba(2,132,199,0.22);color:#e0f2fe;cursor:pointer}
+.vector-tower-list{max-height:260px;overflow:auto;display:grid;gap:2px;padding-right:2px;scrollbar-width:thin;scrollbar-color:#425369 transparent}
+.vector-tower-empty{margin:4px 0;font-size:12px;color:#94a3b8;text-align:center}
+.vector-tower-item{border-radius:4px;background:rgba(15,23,36,0.45)}
+.vector-tower-item .layer-row{padding:2px 4px}
+.tower-detail{display:grid;gap:8px;padding:6px 8px 8px 18px;border-top:1px solid rgba(148,163,184,0.16);font-size:12px}
+.tower-reset-btn{justify-self:start;font-size:11px;padding:3px 8px}
+.quality-hint{margin:0;padding:6px 8px;border-radius:4px;font-size:12px;line-height:1.45;color:#fecaca;background:rgba(239,68,68,0.12);border:1px solid rgba(248,113,113,0.35)}
+</style>

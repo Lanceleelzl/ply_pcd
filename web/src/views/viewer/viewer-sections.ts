@@ -59,12 +59,22 @@ export function clipProgram(groups: ViewerSection[][]) {
   return { matrices, glsl: source(false), wgsl: source(true) };
 }
 
-const signatures = new WeakMap<pc.GSplatComponent | pc.ShaderMaterial,string>();
+const signatures = new WeakMap<pc.GSplatComponent | pc.ShaderMaterial | pc.StandardMaterial,string>();
 const pointShaders = new WeakMap<pc.ShaderMaterial,NonNullable<pc.ShaderMaterial['shaderDesc']>>();
-export function applySections(target: pc.GSplatComponent | pc.ShaderMaterial, groups: ViewerSection[][]) {
+export function applySections(target: pc.GSplatComponent | pc.ShaderMaterial | pc.StandardMaterial, groups: ViewerSection[][]) {
   const program = clipProgram(groups);
   if (signatures.get(target) !== program.glsl) {
-    if (target instanceof pc.ShaderMaterial) {
+    if (target instanceof pc.StandardMaterial) {
+      const chunks = target.getShaderChunks(pc.SHADERLANGUAGE_GLSL);
+      if (program.matrices.length) {
+        chunks.set('litUserDeclarationPS', program.glsl);
+        chunks.set('litUserMainStartPS', 'if (!viewerInside(vPositionW)) discard;');
+      } else {
+        chunks.delete('litUserDeclarationPS');
+        chunks.delete('litUserMainStartPS');
+      }
+      target.update();
+    } else if (target instanceof pc.ShaderMaterial) {
       const base = pointShaders.get(target) ?? target.shaderDesc!;
       pointShaders.set(target,base);
       target.shaderDesc = {...base,

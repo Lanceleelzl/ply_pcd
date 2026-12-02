@@ -100,7 +100,7 @@ h2 { margin: 0; font-size: 14px; font-weight: 600; }
 .panel-body { display: grid; gap: 10px; padding: 12px; }
 .section-actions { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
 .panel-body:has(.coordinate-section) { padding-inline: 6px; }
-.field, #annotation-fields :deep(.field) { display: grid; grid-template-columns: 66px minmax(0, 1fr); align-items: center; gap: 8px; color: var(--muted); }
+.field, #annotation-fields :deep(.field) { display: grid; grid-template-columns: 76px minmax(0, 1fr); align-items: center; gap: 8px; color: var(--muted); }
 .field > :last-child, #annotation-fields :deep(.field > :last-child) { color: #e2ecf7; overflow-wrap: anywhere; }
 .meter-field { position: relative; display: grid; align-items: center; }
 .meter-field input { font: inherit; }

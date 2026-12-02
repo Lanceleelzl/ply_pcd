@@ -16,6 +16,8 @@ from service.config import (
     CLEANUP_INTERVAL_SECONDS,
     API_KEY_HASHES,
     AUTH_ENABLED,
+    ENABLED_MODULES,
+    INSTANCE_ID,
     MAX_CONCURRENT_JOBS,
     NODE_PATH,
     OBJECT_STORAGE_SETTINGS,
@@ -26,10 +28,12 @@ from service.config import (
     SPLAT_TRANSFORM_PATH,
     WORKER_PATH,
     WORKER_TIMEOUT_SECONDS,
+    load_ui_config,
 )
 from service.schemas import (
     TransformParameters,
 )
+from service.routes.gim import router as gim_router
 from service.routes.history import create_history_router
 from service.routes.jobs import create_job_router
 from service.routes.copc import create_copc_router
@@ -77,7 +81,10 @@ from service.validation import (
 )
 
 app = FastAPI(title="Gaussian PLY / Reference Cloud Registration Service", version=SERVICE_VERSION)
-app.include_router(create_copc_router())
+if "gim" in ENABLED_MODULES:
+    app.include_router(gim_router)
+if "viewer" in ENABLED_MODULES:
+    app.include_router(create_copc_router())
 app.add_middleware(ApiKeyAuthMiddleware, authenticator=ApiKeyAuthenticator(AUTH_ENABLED, API_KEY_HASHES))
 STATIC_ROOT = Path(__file__).parent / "static"
 app.mount("/assets", StaticFiles(directory=STATIC_ROOT / "assets", check_dir=False), name="web-assets")
@@ -143,14 +150,25 @@ def _history_path(workspace_id: str, session_id: str) -> Path:
     return _storage_history_path(RUNTIME_ROOT, workspace_id, session_id)
 
 
-app.include_router(create_web_router(STATIC_ROOT, _manual_session_directory, _read_status))
-app.include_router(create_gaussian_resource_router(_manual_session_directory, _read_status))
-app.include_router(create_streaming_resource_router(_streaming_tasks))
-app.include_router(create_streaming_router(_streaming_tasks))
-app.include_router(create_merge_resource_router(_merge_tasks))
-app.include_router(create_merge_router(_merge_tasks))
-app.include_router(create_editor_resource_router(_editor_tasks))
-app.include_router(create_editor_router(_editor_tasks))
+app.include_router(create_web_router(
+    STATIC_ROOT,
+    _manual_session_directory,
+    _read_status,
+    enabled_modules=ENABLED_MODULES,
+    instance_id=INSTANCE_ID,
+    read_ui_config=load_ui_config,
+))
+if "registration" in ENABLED_MODULES:
+    app.include_router(create_gaussian_resource_router(_manual_session_directory, _read_status))
+if "streaming" in ENABLED_MODULES:
+    app.include_router(create_streaming_resource_router(_streaming_tasks))
+    app.include_router(create_streaming_router(_streaming_tasks))
+if "merge" in ENABLED_MODULES:
+    app.include_router(create_merge_resource_router(_merge_tasks))
+    app.include_router(create_merge_router(_merge_tasks))
+if "editor" in ENABLED_MODULES:
+    app.include_router(create_editor_resource_router(_editor_tasks))
+    app.include_router(create_editor_router(_editor_tasks))
 
 
 def _write_v2_history(session_directory: Path, session_status: dict[str, Any]) -> dict[str, Any] | None:
@@ -167,32 +185,33 @@ def _history_view(record: dict[str, Any]) -> dict[str, Any]:
     return history_view(record, _manual_session_directory=_manual_session_directory, _read_status=_read_status, _v2_source_available=_v2_source_available)
 
 
-app.include_router(create_history_router(
-    _history_directory,
-    _history_path,
-    _history_view,
-    _workspace_id,
-    _manual_session_directory,
-    lambda: RUNTIME_ROOT / "manual-sessions",
-    _read_status,
-    session_task_record,
-))
-app.include_router(create_session_router(
-    _manual_session_directory,
-    _job_directory,
-    _read_status,
-    _write_status,
-    _v2_source_available,
-    _workspace_id,
-    _validate_transform,
-    _write_v2_history,
-    _release_v2_source_data,
-    SOURCE_RETENTION_HOURS,
-    WORKER_PATH,
-    _restore_sources,
-    _start_model_preview,
-    lambda session_id, model: _background_tasks.start(_run_gaussian_cache(session_id, model)),
-))
+if "registration" in ENABLED_MODULES:
+    app.include_router(create_history_router(
+        _history_directory,
+        _history_path,
+        _history_view,
+        _workspace_id,
+        _manual_session_directory,
+        lambda: RUNTIME_ROOT / "manual-sessions",
+        _read_status,
+        session_task_record,
+    ))
+    app.include_router(create_session_router(
+        _manual_session_directory,
+        _job_directory,
+        _read_status,
+        _write_status,
+        _v2_source_available,
+        _workspace_id,
+        _validate_transform,
+        _write_v2_history,
+        _release_v2_source_data,
+        SOURCE_RETENTION_HOURS,
+        WORKER_PATH,
+        _restore_sources,
+        _start_model_preview,
+        lambda session_id, model: _background_tasks.start(_run_gaussian_cache(session_id, model)),
+    ))
 
 
 def _sync_manual_session_job(job_status: dict[str, Any]) -> None:
@@ -221,32 +240,33 @@ def _sync_any_job(job_status: dict[str, Any]) -> None:
         _sync_manual_session_job(job_status)
 
 
-app.include_router(create_job_router(
-    _job_directory, _read_status, _write_status, _sync_manual_session_job, _running_processes,
-    lambda job_id, filename, destination: restore_job_result(_object_storage, job_id, filename, destination),
-))
+if "registration" in ENABLED_MODULES:
+    app.include_router(create_job_router(
+        _job_directory, _read_status, _write_status, _sync_manual_session_job, _running_processes,
+        lambda job_id, filename, destination: restore_job_result(_object_storage, job_id, filename, destination),
+    ))
 
 
-app.include_router(create_registration_router(
-    _manual_session_directory, _job_directory, _read_status, _write_status,
-    _v2_source_available, _manual_submission_lock, WORKER_PATH, _restore_sources, write_task_descriptor,
-    lambda job_id, command: _background_tasks.start(_run_worker(job_id, command)),
-))
+    app.include_router(create_registration_router(
+        _manual_session_directory, _job_directory, _read_status, _write_status,
+        _v2_source_available, _manual_submission_lock, WORKER_PATH, _restore_sources, write_task_descriptor,
+        lambda job_id, command: _background_tasks.start(_run_worker(job_id, command)),
+    ))
 
-app.include_router(create_coarse_registration_router(
-    _manual_session_directory, _job_directory, _read_status, _write_status,
-    _v2_source_available, _restore_sources, _manual_submission_lock, WORKER_PATH,
-    write_task_descriptor,
-    lambda job_id, command: _background_tasks.start(_run_worker(job_id, command)),
-    _sync_coarse_job, _running_processes,
-))
+    app.include_router(create_coarse_registration_router(
+        _manual_session_directory, _job_directory, _read_status, _write_status,
+        _v2_source_available, _restore_sources, _manual_submission_lock, WORKER_PATH,
+        write_task_descriptor,
+        lambda job_id, command: _background_tasks.start(_run_worker(job_id, command)),
+        _sync_coarse_job, _running_processes,
+    ))
 
 
-app.include_router(create_upload_router(
-    _manual_session_directory, _write_status, WORKER_PATH, SOURCE_RETENTION_HOURS,
-    lambda directory, status: archive_session_sources(_object_storage, directory, status),
-    _start_model_preview,
-))
+    app.include_router(create_upload_router(
+        _manual_session_directory, _write_status, WORKER_PATH, SOURCE_RETENTION_HOURS,
+        lambda directory, status: archive_session_sources(_object_storage, directory, status),
+        _start_model_preview,
+    ))
 
 
 async def _run_worker(job_id: str, command: list[str]) -> None:
@@ -330,12 +350,14 @@ async def _run_gaussian_cache(session_id: str, model: str) -> None:
 
 
 def _cleanup_completed_jobs() -> None:
-    cleanup_completed_jobs(
-        RUNTIME_ROOT, RESULT_RETENTION_HOURS, _job_directory, _read_status,
-        _v2_source_available, _release_v2_source_data,
-        preserve_job_status=_object_storage.enabled,
-    )
-    _streaming_tasks.cleanup_expired()
+    if "registration" in ENABLED_MODULES:
+        cleanup_completed_jobs(
+            RUNTIME_ROOT, RESULT_RETENTION_HOURS, _job_directory, _read_status,
+            _v2_source_available, _release_v2_source_data,
+            preserve_job_status=_object_storage.enabled,
+        )
+    if "streaming" in ENABLED_MODULES:
+        _streaming_tasks.cleanup_expired()
 
 
 async def _cleanup_loop() -> None:
@@ -344,44 +366,48 @@ async def _cleanup_loop() -> None:
 
 @app.on_event("startup")
 async def start_cleanup() -> None:
-    _streaming_tasks.recover()
-    _merge_tasks.recover()
-    _editor_tasks.recover()
-    recover_registration_queue(
-        RUNTIME_ROOT,
-        read_status=_read_status,
-        write_status=_write_status,
-        sync_session_job=_sync_any_job,
-        start_registration=lambda job_id, command: _background_tasks.start(_run_worker(job_id, command)),
-    )
-    sessions_root = RUNTIME_ROOT / "manual-sessions"
-    if sessions_root.is_dir():
-        for directory in sessions_root.iterdir():
-            try:
-                status = _read_status(directory)
-            except (OSError, ValueError):
-                continue
-            cache_changed = reconcile_gaussian_caches(directory, status)
-            if cache_changed:
-                _write_status(directory, status)
-            if status.get("api_version") == "v2" and status.get("status") == "ready":
-                for model in ("a", "b"):
-                    dataset = status.get("inputs", {}).get(f"model_{model}_dataset", {})
-                    if (dataset.get("gaussian_cache_requested")
-                            and dataset.get("gaussian_cache_status") in {"queued", "converting"}):
-                        dataset.update(gaussian_cache_status="queued", gaussian_cache_progress=0)
-                        _write_status(directory, status)
-                        _background_tasks.start(_run_gaussian_cache(status["session_id"], model))
-            if status.get("api_version") != "v2" or status.get("status") not in {"queued", "preparing"}:
-                continue
-            preview_directory = directory / "preview"
-            preview_directory.mkdir(parents=True, exist_ok=True)
-            command = [
-                WORKER_PATH, "prepare-model-preview",
-                "--model-a", str(model_compute_path(directory, status, "a")),
-                "--model-b", str(model_compute_path(directory, status, "b")),
-                "--output-dir", str(preview_directory),
-                "--model-a-limit", "300000", "--model-b-limit", "300000",
-            ]
-            _start_model_preview(status["session_id"], command)
+    if "streaming" in ENABLED_MODULES:
+        _streaming_tasks.recover()
+    if "merge" in ENABLED_MODULES:
+        _merge_tasks.recover()
+    if "editor" in ENABLED_MODULES:
+        _editor_tasks.recover()
+    if "registration" in ENABLED_MODULES:
+        recover_registration_queue(
+            RUNTIME_ROOT,
+            read_status=_read_status,
+            write_status=_write_status,
+            sync_session_job=_sync_any_job,
+            start_registration=lambda job_id, command: _background_tasks.start(_run_worker(job_id, command)),
+        )
+        sessions_root = RUNTIME_ROOT / "manual-sessions"
+        if sessions_root.is_dir():
+            for directory in sessions_root.iterdir():
+                try:
+                    status = _read_status(directory)
+                except (OSError, ValueError):
+                    continue
+                cache_changed = reconcile_gaussian_caches(directory, status)
+                if cache_changed:
+                    _write_status(directory, status)
+                if status.get("api_version") == "v2" and status.get("status") == "ready":
+                    for model in ("a", "b"):
+                        dataset = status.get("inputs", {}).get(f"model_{model}_dataset", {})
+                        if (dataset.get("gaussian_cache_requested")
+                                and dataset.get("gaussian_cache_status") in {"queued", "converting"}):
+                            dataset.update(gaussian_cache_status="queued", gaussian_cache_progress=0)
+                            _write_status(directory, status)
+                            _background_tasks.start(_run_gaussian_cache(status["session_id"], model))
+                if status.get("api_version") != "v2" or status.get("status") not in {"queued", "preparing"}:
+                    continue
+                preview_directory = directory / "preview"
+                preview_directory.mkdir(parents=True, exist_ok=True)
+                command = [
+                    WORKER_PATH, "prepare-model-preview",
+                    "--model-a", str(model_compute_path(directory, status, "a")),
+                    "--model-b", str(model_compute_path(directory, status, "b")),
+                    "--output-dir", str(preview_directory),
+                    "--model-a-limit", "300000", "--model-b-limit", "300000",
+                ]
+                _start_model_preview(status["session_id"], command)
     _background_tasks.start(_cleanup_loop())

@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import * as pc from 'playcanvas';
-import { onMounted, onUnmounted, ref, watch } from 'vue';
+import { onMounted, onUnmounted, ref, shallowRef, watch } from 'vue';
 import { RegistrationApplication } from '../../engine/core/Application';
+import { AdaptiveNavigation } from '../../engine/core/AdaptiveNavigation';
 import { InputController } from '../../engine/core/InputController';
 import { TransformGizmoInput } from '../../engine/core/TransformGizmoInput';
 import { ViewportCameraController } from '../../engine/core/ViewportCameraController';
@@ -9,6 +10,9 @@ import { createPointCloudEntity, type PointCloudMaterial, type PreviewCloud } fr
 import { SingleGaussianDisplay } from '../../engine/modules/SingleGaussianDisplay';
 import { apiFetch, getApiKey } from '../../api/api-auth';
 import type { Region } from '../../api/merge-api';
+import MergeReferences, { type MergeReferenceOrigin } from './MergeReferences.vue';
+import ViewportWatermark from '../../components/ViewportWatermark.vue';
+import { MERGE_MODEL_COLORS, mergeModelColorRgb } from './model-colors';
 
 const props = defineProps<{
   samples: number[][][]; regions: Region[]; drawing: [number, number][];
@@ -19,6 +23,8 @@ const props = defineProps<{
   modelAxes: number[][]; modelScales: number[]; visibleModels: boolean[];
   selectedVertex: number | null;
   operationHint: string;
+  taskId?: string;
+  referenceOrigin?: MergeReferenceOrigin;
 }>();
 const emit = defineEmits<{
   point: [point: [number, number]];
@@ -33,12 +39,15 @@ const emit = defineEmits<{
   vertexInsert: [index: number, point: [number, number]];
   vertexDelete: [index: number];
   gaussianLoading: [model: number, loading: boolean];
+  notify: [message: string];
 }>();
 const viewport = ref<HTMLElement | null>(null);
 const canvas = ref<HTMLCanvasElement | null>(null);
 const error = ref('');
+const referenceApp = shallowRef<pc.Application>();
 let application: RegistrationApplication | null = null;
 let camera: ViewportCameraController | null = null;
+let adaptiveNav: AdaptiveNavigation | null = null;
 let input: InputController | null = null;
 let gizmo: pc.TranslateGizmo | null = null;
 let rotateGizmo: pc.RotateGizmo | null = null;
@@ -106,8 +115,7 @@ function clearEditHover(event: PointerEvent) {
   if ((event.relatedTarget as HTMLElement | null)?.closest?.('.vertex-delete')) return;
   editHover.value = null;
 }
-const colors = [new pc.Color(0.4, 0.85, 0.7), new pc.Color(0.96, 0.67, 0.42),
-  new pc.Color(0.55, 0.74, 1), new pc.Color(0.84, 0.62, 0.97)];
+const colors = MERGE_MODEL_COLORS.map((_, index) => new pc.Color(...mergeModelColorRgb(index)));
 
 function computeBounds() {
   const min = new pc.Vec3(Infinity, Infinity, Infinity);
@@ -147,7 +155,20 @@ function replaceModels() {
   selectModel();
   if (!fitted && props.samples.some(points => points.length)) { camera?.fit(); top(); fitted = true; }
 }
+function ensureGaussianSlots() {
+  const current = application;
+  if (!current) return;
+  while (gaussianDisplays.length < props.gaussianUrls.length) {
+    const index = gaussianDisplays.length;
+    const parent = new pc.Entity(`Merge Gaussian ${index + 1}`);
+    current.app.root.addChild(parent);
+    gaussianParents.push(parent);
+    gaussianDisplays.push(new SingleGaussianDisplay(current.app, parent, [0, 0, 0],
+      visible => { if (roots[index]) roots[index].enabled = visible && props.visibleModels[index] !== false; }, 'merge'));
+  }
+}
 function updateGaussianTransforms() {
+  ensureGaussianSlots();
   gaussianParents.forEach((parent, index) => {
     parent.enabled = props.visibleModels[index] !== false;
     parent.setPosition(...(props.modelTranslations[index] ?? [0, 0, 0]));
@@ -159,12 +180,14 @@ function updateGaussianTransforms() {
   });
 }
 function updateMergeClips() {
+  ensureGaussianSlots();
   gaussianDisplays.forEach((display, index) =>
     display.setMergeClip(props.regions, index, props.trimmed[index] === true));
 }
 async function updateDisplay() {
   const generation = ++displayGeneration;
   if (!application) return;
+  ensureGaussianSlots();
   for (let index = 0; index < props.gaussianUrls.length; index++) {
     if (generation !== displayGeneration) return;
     if (props.displays[index] !== 'gaussian' || props.visibleModels[index] === false) {
@@ -441,6 +464,7 @@ onMounted(() => {
   if (!canvas.value || !viewport.value) return;
   try {
     application = new RegistrationApplication({ canvas: canvas.value, viewport: viewport.value });
+    referenceApp.value = application.app;
     props.gaussianUrls.forEach((_, index) => {
       const parent = new pc.Entity(`Merge Gaussian ${index + 1}`);
       application!.app.root.addChild(parent);
@@ -489,8 +513,17 @@ onMounted(() => {
       lastRotation.copy(rotation);
     });
     rotateGizmo.on(pc.TransformGizmo.EVENT_TRANSFORMEND, () => { dragging = false; emit('moveEnd'); });
+    adaptiveNav = new AdaptiveNavigation({
+      app: application.app,
+      canvas: canvas.value,
+      cameraEntity: application.camera,
+      camera,
+      sceneSize: () => diagonal,
+    });
     input = new InputController(canvas.value, camera, {
       orbitEnabled: () => !topLocked.value,
+      dolly: (delta) => adaptiveNav?.dolly(delta),
+      onOrbit: () => adaptiveNav?.notifyRotate(),
       pointerDown: event => {
         if (event.button === 0 && props.editingRegion !== null) {
           editHover.value = null;
@@ -560,10 +593,11 @@ onUnmounted(() => {
   canvas.value?.removeEventListener('pointermove', updateEditHover);
   canvas.value?.removeEventListener('pointerleave', clearEditHover);
   application?.app.off('update', drawRegions);
-  input?.destroy(); gizmoInput?.destroy(); gizmo?.destroy(); rotateGizmo?.destroy();
+  input?.destroy(); adaptiveNav?.destroy(); adaptiveNav = null; gizmoInput?.destroy(); gizmo?.destroy(); rotateGizmo?.destroy();
   handle?.destroy();
   roots.forEach(root => root.destroy()); materials.forEach(material => material.destroy());
   gaussianDisplays.forEach(display => display.destroy()); gaussianParents.forEach(parent => parent.destroy());
+  referenceApp.value = undefined;
   application?.destroy();
 });
 </script>
@@ -590,6 +624,7 @@ onUnmounted(() => {
     <div class="merge-viewport-toolbar">
       <button type="button" :class="{ active: topLocked }" @click="fit">俯视正交</button>
       <button type="button" :class="{ active: !topLocked }" @click="perspective">三维透视</button>
+      <MergeReferences :app="referenceApp" :origin="referenceOrigin" :task-id="taskId" @notify="emit('notify', $event)" />
       <slot name="tools" />
     </div>
     <div class="merge-viewport-preview-toolbar"><slot name="preview-tools" /></div>
@@ -622,6 +657,7 @@ onUnmounted(() => {
     <slot name="panel" />
     <div v-if="operationHint" class="merge-operation-hint" role="status">{{ operationHint }}</div>
     <p v-if="error" class="merge-viewport-error">{{ error }}</p>
+    <ViewportWatermark module="merge" :bottom-offset="operationHint ? 48 : 10" :right-offset="14" />
   </div>
 </template>
 

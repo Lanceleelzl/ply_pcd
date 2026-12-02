@@ -289,30 +289,93 @@ async function serve(development) {
     env: environment,
     stdio: "inherit",
   });
-  const children = [api];
+  const services = [{ name: "API", child: api }];
   if (development) {
     console.log(`[local] Starting web development server at http://localhost:${webPort}`);
-    children.push(spawn(process.execPath, [join(root, "node_modules", "vite", "bin", "vite.js"), "--config", "web/vite.config.ts", "--strictPort"], {
+    const web = spawn(process.execPath, [join(root, "node_modules", "vite", "bin", "vite.js"), "--config", "web/vite.config.ts", "--strictPort"], {
       cwd: root,
       env: environment,
       stdio: "inherit",
       shell: false,
-    }));
+    });
+    services.push({ name: "Web development server", child: web });
   }
   const shutdown = new AbortController();
-  const stopChildren = (signal) => {
-    shutdown.abort();
-    children.forEach((child) => {
-      if (!child.killed) child.kill(signal);
-    });
+  let stopping = false;
+  let requestedStop = false;
+  let forceStopTimer = null;
+
+  const isRunning = ({ child }) => child.exitCode === null && child.signalCode === null;
+  const killService = ({ child }, signal, force = false) => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    if (platform() === "win32") {
+      if (!force && signal === "SIGINT") return;
+      if (child.pid) {
+        spawnSync("taskkill", ["/pid", String(child.pid), "/t", "/f"], { stdio: "ignore", windowsHide: true });
+      } else {
+        try { child.kill(); } catch {}
+      }
+      return;
+    }
+    try {
+      if (force) child.kill("SIGKILL");
+      else if (!child.killed) child.kill(signal);
+    } catch {}
   };
-  for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => stopChildren(signal));
+
+  const stopAll = (signal, reason) => {
+    shutdown.abort();
+    const running = services.filter(isRunning);
+    if (stopping) {
+      if (running.length > 0) {
+        console.log(`[local] Force stopping remaining services (${running.map((item) => item.name).join(", ")})...`);
+        running.forEach((item) => killService(item, signal, true));
+      }
+      return;
+    }
+    stopping = true;
+    if (running.length > 0) {
+      console.log(`\n[local] ${reason}, stopping ${running.map((item) => item.name).join(" and ")}...`);
+      running.forEach((item) => killService(item, signal, false));
+      const escalateMs = platform() === "win32" && signal === "SIGINT" ? 1500 : 5000;
+      forceStopTimer = setTimeout(() => {
+        const stragglers = services.filter(isRunning);
+        if (stragglers.length > 0) {
+          console.log(`[local] Force stopping remaining services (${stragglers.map((item) => item.name).join(", ")})...`);
+          stragglers.forEach((item) => killService(item, "SIGKILL", true));
+        }
+      }, escalateMs);
+      forceStopTimer.unref();
+    }
+  };
+
+  const handleSignal = (signal) => {
+    requestedStop = true;
+    stopAll(signal, `Received ${signal}`);
+  };
+  for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, handleSignal);
   if (development) void openDevelopmentPage(`http://127.0.0.1:${webPort}/`, shutdown.signal);
-  const code = await new Promise((resolveExit) => {
-    children.forEach((child) => child.on("exit", resolveExit));
-  });
-  stopChildren("SIGTERM");
-  process.exitCode = code ?? 1;
+
+  let firstUnexpectedCode = null;
+  const exitPromises = services.map((service) => new Promise((resolveExit) => {
+    if (!isRunning(service)) {
+      resolveExit();
+      return;
+    }
+    service.child.once("exit", (code, signal) => {
+      if (!stopping) {
+        firstUnexpectedCode = code ?? 1;
+        stopAll("SIGTERM", `${service.name} exited unexpectedly (${signal ? `signal ${signal}` : `code ${code ?? 1}`})`);
+      }
+      resolveExit();
+    });
+  }));
+
+  await Promise.all(exitPromises);
+  if (forceStopTimer) clearTimeout(forceStopTimer);
+  for (const signal of ["SIGINT", "SIGTERM"]) process.off(signal, handleSignal);
+  console.log("[local] All services stopped.");
+  process.exitCode = requestedStop ? 0 : (firstUnexpectedCode ?? 0);
 }
 
 async function test() {

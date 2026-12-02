@@ -1,5 +1,10 @@
 {
   "port": 8865,
   "web_port": 5273,
-  "source_retention_hours": 24
+  "source_retention_hours": 24,
+  "watermark": {
+    "enabled": true,
+    "text": "ZKMP·GEOSV",
+    "show_version": true
+  }
 }

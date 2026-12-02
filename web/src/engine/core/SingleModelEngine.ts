@@ -2,6 +2,7 @@ import * as pc from 'playcanvas';
 import type { TransformParameters, XYZ } from '../../coordinate-math';
 import type { PreviewCloud } from '../../point-cloud';
 import { RegistrationApplication } from './Application';
+import { AdaptiveNavigation } from './AdaptiveNavigation';
 import { InputController } from './InputController';
 import { SceneNavigationController } from './SceneNavigationController';
 import { ViewportCameraController } from './ViewportCameraController';
@@ -20,6 +21,7 @@ export class SingleModelEngine {
   readonly application: RegistrationApplication;
   readonly scene: SingleModelScene;
   readonly camera: ViewportCameraController;
+  readonly adaptiveNav: AdaptiveNavigation;
   readonly input: InputController;
   readonly flyNavigation: SceneNavigationController | null = null;
   readonly gaussian: SingleGaussianDisplay;
@@ -121,8 +123,18 @@ export class SingleModelEngine {
         },
         () => this.clipHelpersVisible, () => {}, { set() {} },
       );
+      this.adaptiveNav = new AdaptiveNavigation({
+        app: this.application.app,
+        canvas,
+        cameraEntity: this.application.camera,
+        camera: this.camera,
+        sceneSize: () => this.scene.baseDiagonal,
+      });
       this.input = new InputController(canvas, this.camera, {
         navigationMode: () => navigationMode,
+        orbitEnabled: () => this.application.camera.camera?.projection !== pc.PROJECTION_ORTHOGRAPHIC,
+        dolly: (delta) => this.adaptiveNav.dolly(delta),
+        onOrbit: () => this.adaptiveNav.notifyRotate(),
         pointerMove: event => {
           if (this.queryPicking && this.tools.isActive('coordinate-query')) {
             canvas.style.cursor = 'crosshair';
@@ -173,14 +185,21 @@ export class SingleModelEngine {
       });
       if (navigationMode === 'fly') {
         this.flyNavigation = new SceneNavigationController({ canvas,
-          camera: { move: (forward, right, up) => this.camera.moveByLocal(forward, right, up),
-            look: (dx, dy) => this.camera.orbitByPixels(dx, dy),
+          camera: { move: (forward, right, up) => {
+              this.adaptiveNav.probeSurfaceDistance(forward >= 0);
+              this.camera.moveByLocal(forward, right, up);
+            },
+            look: (dx, dy) => {
+              this.adaptiveNav.notifyRotate();
+              this.camera.orbitByPixels(dx, dy);
+            },
             pan: (dx, dy) => this.camera.panByPixels(dx, dy),
-            dolly: delta => this.camera.zoom(delta) },
-          speed: () => Math.max(this.scene.baseDiagonal * 0.25, 0.1),
+            dolly: delta => this.adaptiveNav.dolly(delta) },
+          speed: () => this.adaptiveNav.flySpeed(),
           blocked: () => this.tools.isActive('coordinate-query') && this.queryPicking
             || this.clippingHandles.dragging || this.gizmoTransforming || this.queryDragging,
-          keyboardOnly: true });
+          keyboardOnly: true,
+          manualStep: true });
       }
       this.application.app.on('update', this.updateHelpers, this);
     } catch (error) {
@@ -332,7 +351,8 @@ export class SingleModelEngine {
       boxCenter: [center.x, center.y, center.z], boxSize: [size.x, size.y, size.z],
     });
   }
-  private updateHelpers(): void {
+  private updateHelpers(dt = 0): void {
+    this.flyNavigation?.step(dt);
     if (this.sceneAxesVisible) {
       const origin = this.scene.displayOrigin;
       const start = new pc.Vec3(-origin[0], -origin[1], -origin[2]);
@@ -386,7 +406,7 @@ export class SingleModelEngine {
     this.application.app.off('update', this.updateHelpers, this);
     this.clipGizmoInput.destroy(); this.clipTranslate.destroy(); this.clipRotate.destroy();
     this.queryGizmo.destroy(); this.queryAnchor.destroy();
-    this.flyNavigation?.destroy(); this.input.destroy(); this.clippingHandles.destroy(); this.tools.destroy(); this.clipBox.destroy();
+    this.flyNavigation?.destroy(); this.adaptiveNav.destroy(); this.input.destroy(); this.clippingHandles.destroy(); this.tools.destroy(); this.clipBox.destroy();
     this.gaussian.destroy(); this.scene.destroy(); this.application.destroy();
   }
 }

@@ -16,6 +16,8 @@ export interface SceneNavigationOptions {
   beginPan?: (x: number, y: number, pointer: () => { x: number; y: number }) => Promise<(x: number, y: number) => void>;
   frame?: (callback: FrameRequestCallback) => number;
   cancelFrame?: (handle: number) => void;
+  /** When true, caller drives step(dt) inside its own render loop (e.g. PlayCanvas app.on('update')) to avoid dual-rAF phase jitter. */
+  manualStep?: boolean;
 }
 
 export function navigationVector(keys: ReadonlySet<string>, speed: number, elapsedSeconds: number): [number, number, number] {
@@ -37,6 +39,8 @@ export class SceneNavigationController {
   private lastFrame = 0;
   private dragging: 'look' | 'pan' | null = null;
   private pointer = { x: 0, y: 0 };
+  private pendingLookX = 0;
+  private pendingLookY = 0;
   private panTo?: (x: number, y: number) => void;
   private gesture = 0;
 
@@ -77,8 +81,10 @@ export class SceneNavigationController {
       const dx = event.clientX - this.pointer.x;
       const dy = event.clientY - this.pointer.y;
       this.pointer = { x: event.clientX, y: event.clientY };
-      if (this.dragging === 'look') options.camera.look(dx, dy);
-      else if (this.panTo) this.panTo(event.clientX, event.clientY);
+      if (this.dragging === 'look') {
+        this.pendingLookX += dx;
+        this.pendingLookY += dy;
+      } else if (this.panTo) this.panTo(event.clientX, event.clientY);
       else options.camera.pan(dx, dy);
     }, { signal });
     if (!options.keyboardOnly) window.addEventListener('pointerup', () => { this.dragging = null; }, { signal });
@@ -86,17 +92,27 @@ export class SceneNavigationController {
       if (this.blocked()) return;
       event.preventDefault();
       if (options.beginPan) { this.gesture++; this.panTo = undefined; this.dragging = null; }
-      options.camera.dolly(event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1));
+      const raw = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? canvas.clientHeight : 1);
+      const clamped = Math.max(-140, Math.min(140, raw));
+      const mod = event.shiftKey ? 2.5 : event.altKey ? 0.25 : 1;
+      options.camera.dolly(clamped * mod);
     }, { passive: false, signal });
     canvas.addEventListener('contextmenu', event => event.preventDefault(), { signal });
-    this.frameHandle = this.frame(this.tick);
+    if (!options.manualStep) this.frameHandle = this.frame(this.tick);
   }
 
-  clear(): void { this.gesture++; this.panTo = undefined; this.keys.clear(); this.dragging = null; }
+  clear(): void {
+    this.gesture++;
+    this.panTo = undefined;
+    this.keys.clear();
+    this.dragging = null;
+    this.pendingLookX = 0;
+    this.pendingLookY = 0;
+  }
 
   destroy(): void {
     this.events.abort();
-    this.cancelFrame(this.frameHandle);
+    if (this.frameHandle) this.cancelFrame(this.frameHandle);
     this.clear();
   }
 
@@ -104,15 +120,32 @@ export class SceneNavigationController {
     return this.options.blocked?.() ?? false;
   }
 
+  step(elapsedSeconds: number): void {
+    if (this.blocked()) {
+      this.clear();
+      return;
+    }
+    const dt = Math.min(Math.max(elapsedSeconds, 0), 0.1);
+    if (this.pendingLookX || this.pendingLookY) {
+      // Crisp sub-100ms exponential smoothing eliminates discrete mouse-polling quantization jitter during stationary rotation
+      const alpha = dt > 0 ? 1 - Math.exp(-dt * 28) : 1;
+      const lx = Math.abs(this.pendingLookX) < 0.05 ? this.pendingLookX : this.pendingLookX * alpha;
+      const ly = Math.abs(this.pendingLookY) < 0.05 ? this.pendingLookY : this.pendingLookY * alpha;
+      this.pendingLookX -= lx;
+      this.pendingLookY -= ly;
+      if (lx || ly) this.options.camera.look(lx, ly);
+    }
+    if (this.options.canvas === document.activeElement) {
+      const multiplier = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') ? 5 : 1;
+      const [forward, right, up] = navigationVector(this.keys, this.options.speed() * multiplier, dt);
+      if (forward || right || up) this.options.camera.move(forward, right, up);
+    }
+  }
+
   private readonly tick = (time: number): void => {
     const elapsed = this.lastFrame ? (time - this.lastFrame) / 1000 : 0;
     this.lastFrame = time;
-    if (this.blocked()) this.clear();
-    else if (this.options.canvas === document.activeElement) {
-      const multiplier = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') ? 5 : 1;
-      const [forward, right, up] = navigationVector(this.keys, this.options.speed() * multiplier, elapsed);
-      if (forward || right || up) this.options.camera.move(forward, right, up);
-    }
+    this.step(elapsed);
     this.frameHandle = this.frame(this.tick);
   };
 }

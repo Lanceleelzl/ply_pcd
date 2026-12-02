@@ -44,10 +44,16 @@ def convert(source, destination):
     if destination.exists():
         raise FileExistsError(f"输出文件已存在：{destination}")
     root = Path(__file__).resolve().parents[1]
-    config = json.loads((root / "config/local.json").read_text(encoding="utf-8"))
-    pdal = Path(config.get("copc_pdal_path") or root / ".tools/copc/Library/bin/pdal.exe")
+    env_pdal = os.getenv("REGISTRATION_COPC_PDAL_PATH", "").strip()
+    config_pdal = ""
+    if not env_pdal:
+        config_path = Path(os.getenv("REGISTRATION_CONFIG_PATH", str(root / "config/local.json")))
+        if config_path.is_file():
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+            config_pdal = str(config.get("copc_pdal_path") or "").strip()
+    pdal = Path(env_pdal or config_pdal or (root / ".tools/copc/Library/bin/pdal.exe"))
     if not pdal.is_file():
-        raise RuntimeError("本地 COPC 运行时未就绪，请执行 pnpm run setup:local。")
+        raise RuntimeError("本地 COPC 运行时未就绪，请检查 PDAL 运行时或执行 pnpm run setup:local。")
     env = os.environ.copy()
     env["PATH"] = str(pdal.parent) + os.pathsep + env.get("PATH", "")
     share = Path(pdal).resolve().parents[1] / "share" / "proj"

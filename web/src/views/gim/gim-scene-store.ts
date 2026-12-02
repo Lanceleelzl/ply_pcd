@@ -1,0 +1,419 @@
+import type { TransformParameters } from '../../coordinate-math';
+import type { PickedHandle } from '../../shared/directory-selection';
+import type { GeoOrigin } from '../viewer/viewer-origin';
+import type { ViewerSection } from '../viewer/viewer-sections';
+import type { VectorData } from '../viewer/vector-data';
+import type {
+  CoordDisplayFormat,
+  CoordLabelMode,
+  GaussianProjectionMode,
+} from '../viewer/vector-projection';
+
+export interface SavedLayerRecord {
+  kind: 'gim' | 'file' | 'directory';
+  name: string;
+  fileName: string;
+  format?: string;
+  visible: boolean;
+  environmentVisible?: boolean;
+  transform: TransformParameters;
+  baseline?: TransformParameters;
+  origin?: GeoOrigin;
+  projected?: boolean;
+  heightDatum?: string;
+  gimAzimuth?: number;
+  gimHiddenIds?: number[];
+  gimLoadedIfcs?: string[];
+  pointPixels?: number;
+  sections: ViewerSection[];
+  /** Persisted in IndexedDB only; omitted when exporting portable JSON files. */
+  handle?: PickedHandle;
+}
+
+export interface SavedSceneSettings {
+  gaussianToneMapping?: boolean;
+  nativeResolution?: boolean;
+  renderQuality?: 'performance' | 'standard' | 'ultra';
+  showGrid?: boolean;
+  showAxes?: boolean;
+  projection?: 'perspective' | 'ortho';
+}
+
+export interface SavedSceneMapState {
+  visible: boolean;
+  imagery: boolean;
+  labels: boolean;
+  dem: boolean;
+  lng?: number;
+  lat?: number;
+  altitude?: number;
+}
+
+export interface SavedAnnotationRecord {
+  id: string;
+  layerIndex: number;
+  layerName?: string;
+  point: [number, number, number];
+  title: string;
+  content: string;
+  showTitle: boolean;
+  showCoords: boolean;
+  showContent: boolean;
+  color?: string;
+}
+
+export interface SavedVectorRecord {
+  name: string;
+  format: string;
+  crs: string;
+  visible: boolean;
+  overlay: boolean;
+  projectToGaussian: boolean;
+  projectionMode: GaussianProjectionMode;
+  coordLabelMode: CoordLabelMode;
+  coordFormat: CoordDisplayFormat;
+  sideLabel: boolean;
+  sideLabelOffset: number;
+  showLineLabels: boolean;
+  data: VectorData;
+}
+
+export interface SavedSceneRecord {
+  schemaVersion: 1;
+  id: string;
+  name: string;
+  savedAt: number;
+  base?: GeoOrigin;
+  settings?: SavedSceneSettings;
+  map?: SavedSceneMapState;
+  sceneSections: ViewerSection[];
+  layers: SavedLayerRecord[];
+  vectors?: SavedVectorRecord[];
+  annotations?: SavedAnnotationRecord[];
+}
+
+export function sanitizeVectorDataForSave(data: VectorData): VectorData {
+  return {
+    name: data.name,
+    crs: data.crs,
+    format: data.format,
+    features: data.features.map((f) => ({
+      name: f.name,
+      attributes: { ...f.attributes },
+      shapes: f.shapes.map((s) => ({
+        kind: s.kind,
+        rings: s.rings.map((r) => r.map((p) => [p[0], p[1], p[2]] as [number, number, number])),
+        mode: s.mode,
+        color: s.color,
+        fill: s.fill,
+        iconScale: s.iconScale,
+        label: s.label ? { ...s.label } : undefined,
+      })),
+    })),
+  };
+}
+
+const DB_NAME = 'gim-viewer-scenes-v1';
+const STORE_NAME = 'scenes';
+const MAX_RECENT_SCENES = 12;
+
+function openDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(STORE_NAME)) {
+        db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error ?? new Error('无法打开本地场景数据库'));
+  });
+}
+
+export async function listSavedScenes(): Promise<SavedSceneRecord[]> {
+  try {
+    const db = await openDb();
+    return await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_NAME, 'readonly');
+      const req = tx.objectStore(STORE_NAME).getAll();
+      req.onsuccess = () => {
+        const items = (req.result as SavedSceneRecord[]).slice().sort((a, b) => b.savedAt - a.savedAt);
+        resolve(items);
+      };
+      req.onerror = () => reject(req.error ?? new Error('读取最近场景失败'));
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function saveSceneRecord(record: SavedSceneRecord): Promise<SavedSceneRecord[]> {
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    tx.objectStore(STORE_NAME).put(record);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('保存场景失败'));
+  });
+  const all = await listSavedScenes();
+  if (all.length > MAX_RECENT_SCENES) {
+    const stale = all.slice(MAX_RECENT_SCENES);
+    const pruneTx = db.transaction(STORE_NAME, 'readwrite');
+    for (const item of stale) pruneTx.objectStore(STORE_NAME).delete(item.id);
+    await new Promise<void>((resolve) => {
+      pruneTx.oncomplete = () => resolve();
+      pruneTx.onerror = () => resolve();
+    });
+    return all.slice(0, MAX_RECENT_SCENES);
+  }
+  return all;
+}
+
+export async function deleteSceneRecord(id: string): Promise<SavedSceneRecord[]> {
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    tx.objectStore(STORE_NAME).delete(id);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('删除场景失败'));
+  });
+  return listSavedScenes();
+}
+
+export function serializeSceneConfig(record: SavedSceneRecord): string {
+  const portable: SavedSceneRecord = {
+    schemaVersion: 1,
+    id: record.id,
+    name: record.name,
+    savedAt: record.savedAt,
+    base: record.base,
+    settings: record.settings,
+    map: record.map,
+    sceneSections: record.sceneSections,
+    layers: record.layers.map(({ handle: _handle, ...rest }) => rest),
+    vectors: record.vectors?.length
+      ? record.vectors.map((v) => ({ ...v, data: sanitizeVectorDataForSave(v.data) }))
+      : undefined,
+    annotations: record.annotations?.length ? record.annotations.map((a) => ({ ...a, point: [...a.point] as [number, number, number] })) : undefined,
+  };
+  return JSON.stringify(portable, null, 2);
+}
+
+export function downloadSceneConfig(record: SavedSceneRecord, extension = '.scene.json') {
+  const json = serializeSceneConfig(record);
+  const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const safeName = (record.name || 'scene').replace(/[\\/:*?"<>|]+/g, '_').trim() || 'scene';
+  a.href = url;
+  a.download = safeName.endsWith(extension) || safeName.endsWith('.json') ? safeName : `${safeName}${extension}`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function isVec3(v: unknown): v is [number, number, number] {
+  return Array.isArray(v) && v.length === 3 && v.every((n) => typeof n === 'number' && Number.isFinite(n));
+}
+
+function isTransform(v: unknown): v is TransformParameters {
+  if (!v || typeof v !== 'object') return false;
+  const t = v as Record<string, unknown>;
+  return isVec3(t.translation) && isVec3(t.rotation_degrees) && isVec3(t.scale) && !t.scale.includes(0);
+}
+
+function isOrigin(v: unknown): v is GeoOrigin {
+  if (!v || typeof v !== 'object') return false;
+  const o = v as Record<string, unknown>;
+  return typeof o.epsg === 'number' && Number.isInteger(o.epsg) && o.epsg > 0 && isVec3(o.offset);
+}
+
+export function parseSceneConfig(raw: string): SavedSceneRecord {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error('场景配置文件不是有效的 JSON 格式');
+  }
+  if (!parsed || typeof parsed !== 'object') throw new Error('场景配置文件格式无效');
+  const obj = parsed as Record<string, unknown>;
+  const rawLayers = Array.isArray(obj.layers) ? obj.layers : [];
+  const rawVectors = Array.isArray(obj.vectors) ? obj.vectors : [];
+  if (!rawLayers.length && !rawVectors.length) throw new Error('场景配置中不包含任何模型或矢量图层');
+  const layers: SavedLayerRecord[] = rawLayers.map((item, idx) => {
+    if (!item || typeof item !== 'object') throw new Error(`第 ${idx + 1} 个图层配置无效`);
+    const l = item as Record<string, unknown>;
+    const kind = l.kind === 'gim' || l.kind === 'directory' ? l.kind : 'file';
+    const fileName = typeof l.fileName === 'string' && l.fileName.trim() ? l.fileName.trim() : typeof l.name === 'string' ? l.name.trim() : '';
+    if (!fileName) throw new Error(`第 ${idx + 1} 个图层缺少文件名`);
+    if (!isTransform(l.transform)) throw new Error(`图层「${fileName}」的变换矩阵无效`);
+    return {
+      kind,
+      name: typeof l.name === 'string' && l.name.trim() ? l.name.trim() : fileName,
+      fileName,
+      format: typeof l.format === 'string' ? l.format : undefined,
+      visible: l.visible !== false,
+      environmentVisible: typeof l.environmentVisible === 'boolean' ? l.environmentVisible : undefined,
+      transform: {
+        translation: [...l.transform.translation] as [number, number, number],
+        rotation_degrees: [...l.transform.rotation_degrees] as [number, number, number],
+        scale: [...l.transform.scale] as [number, number, number],
+      },
+      baseline: isTransform(l.baseline)
+        ? {
+            translation: [...l.baseline.translation] as [number, number, number],
+            rotation_degrees: [...l.baseline.rotation_degrees] as [number, number, number],
+            scale: [...l.baseline.scale] as [number, number, number],
+          }
+        : undefined,
+      origin: isOrigin(l.origin) ? { epsg: l.origin.epsg, offset: [...l.origin.offset] as [number, number, number] } : undefined,
+      projected: typeof l.projected === 'boolean' ? l.projected : undefined,
+      heightDatum: typeof l.heightDatum === 'string' ? l.heightDatum : '待确认',
+      gimAzimuth: typeof l.gimAzimuth === 'number' && Number.isFinite(l.gimAzimuth) ? l.gimAzimuth : undefined,
+      gimHiddenIds: Array.isArray(l.gimHiddenIds) ? l.gimHiddenIds.filter((n): n is number => typeof n === 'number' && Number.isInteger(n)) : undefined,
+      gimLoadedIfcs: Array.isArray(l.gimLoadedIfcs) ? l.gimLoadedIfcs.filter((s): s is string => typeof s === 'string' && s.length > 0) : undefined,
+      pointPixels: typeof l.pointPixels === 'number' && Number.isFinite(l.pointPixels) ? l.pointPixels : undefined,
+      sections: Array.isArray(l.sections) ? (l.sections as ViewerSection[]) : [],
+    };
+  });
+  const rawSettings = obj.settings && typeof obj.settings === 'object' ? (obj.settings as Record<string, unknown>) : undefined;
+  const settings: SavedSceneSettings | undefined = rawSettings
+    ? {
+        gaussianToneMapping: typeof rawSettings.gaussianToneMapping === 'boolean' ? rawSettings.gaussianToneMapping : undefined,
+        nativeResolution: typeof rawSettings.nativeResolution === 'boolean' ? rawSettings.nativeResolution : undefined,
+        renderQuality:
+          rawSettings.renderQuality === 'performance' ||
+          rawSettings.renderQuality === 'standard' ||
+          rawSettings.renderQuality === 'ultra'
+            ? rawSettings.renderQuality
+            : undefined,
+        showGrid: typeof rawSettings.showGrid === 'boolean' ? rawSettings.showGrid : undefined,
+        showAxes: typeof rawSettings.showAxes === 'boolean' ? rawSettings.showAxes : undefined,
+        projection: rawSettings.projection === 'ortho' ? 'ortho' : rawSettings.projection === 'perspective' ? 'perspective' : undefined,
+      }
+    : undefined;
+  const rawMap = obj.map && typeof obj.map === 'object' ? (obj.map as Record<string, unknown>) : undefined;
+  const map: SavedSceneMapState | undefined = rawMap
+    ? {
+        visible: Boolean(rawMap.visible),
+        imagery: Boolean(rawMap.imagery),
+        labels: Boolean(rawMap.labels),
+        dem: Boolean(rawMap.dem),
+        lng: typeof rawMap.lng === 'number' && Number.isFinite(rawMap.lng) ? rawMap.lng : undefined,
+        lat: typeof rawMap.lat === 'number' && Number.isFinite(rawMap.lat) ? rawMap.lat : undefined,
+        altitude: typeof rawMap.altitude === 'number' && Number.isFinite(rawMap.altitude) ? rawMap.altitude : undefined,
+      }
+    : undefined;
+  const annotations: SavedAnnotationRecord[] | undefined = Array.isArray(obj.annotations)
+    ? obj.annotations.flatMap((item, idx): SavedAnnotationRecord[] => {
+        if (!item || typeof item !== 'object') return [];
+        const a = item as Record<string, unknown>;
+        if (!isVec3(a.point)) return [];
+        const rawIndex = typeof a.layerIndex === 'number' && Number.isInteger(a.layerIndex) ? a.layerIndex : 0;
+        const layerIndex = rawIndex >= 0 && rawIndex < layers.length ? rawIndex : 0;
+        return [
+          {
+            id: typeof a.id === 'string' && a.id.trim() ? a.id.trim() : `ann-${idx + 1}`,
+            layerIndex,
+            layerName: typeof a.layerName === 'string' && a.layerName.trim() ? a.layerName.trim() : undefined,
+            point: [...a.point] as [number, number, number],
+            title: typeof a.title === 'string' ? a.title : '',
+            content: typeof a.content === 'string' ? a.content : '',
+            showTitle: typeof a.showTitle === 'boolean' ? a.showTitle : true,
+            showCoords: typeof a.showCoords === 'boolean' ? a.showCoords : false,
+            showContent: typeof a.showContent === 'boolean' ? a.showContent : false,
+            color: typeof a.color === 'string' && a.color.trim() ? a.color.trim() : undefined,
+          },
+        ];
+      })
+    : undefined;
+  const vectors: SavedVectorRecord[] | undefined = rawVectors.length
+    ? rawVectors.flatMap((item): SavedVectorRecord[] => {
+        if (!item || typeof item !== 'object') return [];
+        const v = item as Record<string, unknown>;
+        const rawData = v.data as VectorData | undefined;
+        if (!rawData || typeof rawData !== 'object' || !Array.isArray(rawData.features) || !rawData.features.length) return [];
+        const projectionMode: GaussianProjectionMode =
+          v.projectionMode === 'off' ||
+          v.projectionMode === 'points-only' ||
+          v.projectionMode === 'points-and-straight-lines' ||
+          v.projectionMode === 'points-and-smooth-lines' ||
+          v.projectionMode === 'ground-under-canopy'
+            ? v.projectionMode
+            : v.projectToGaussian === false
+              ? 'off'
+              : 'points-and-smooth-lines';
+        const coordLabelMode: CoordLabelMode =
+          v.coordLabelMode === 'off' || v.coordLabelMode === 'all' || v.coordLabelMode === 'tower-default'
+            ? v.coordLabelMode
+            : 'tower-default';
+        const coordFormat: CoordDisplayFormat =
+          v.coordFormat === 'auto' || v.coordFormat === 'projected' || v.coordFormat === 'wgs84' || v.coordFormat === 'local'
+            ? v.coordFormat
+            : 'auto';
+        const offset = typeof v.sideLabelOffset === 'number' && Number.isFinite(v.sideLabelOffset) ? v.sideLabelOffset : 64;
+        return [
+          {
+            name: typeof v.name === 'string' && v.name.trim() ? v.name.trim() : rawData.name || '矢量图层',
+            format: typeof v.format === 'string' && v.format ? v.format : rawData.format || 'KML',
+            crs: typeof v.crs === 'string' && v.crs ? v.crs : rawData.crs || 'WGS 84',
+            visible: v.visible !== false,
+            overlay: Boolean(v.overlay),
+            projectToGaussian: projectionMode !== 'off',
+            projectionMode,
+            coordLabelMode,
+            coordFormat,
+            sideLabel: v.sideLabel !== false,
+            sideLabelOffset: offset,
+            showLineLabels: v.showLineLabels !== false,
+            data: sanitizeVectorDataForSave(rawData),
+          },
+        ];
+      })
+    : undefined;
+  return {
+    schemaVersion: 1,
+    id: typeof obj.id === 'string' && obj.id ? obj.id : `scene-${Date.now()}`,
+    name:
+      typeof obj.name === 'string' && obj.name.trim()
+        ? obj.name.trim()
+        : [...layers.map((l) => l.name), ...(vectors ?? []).map((v) => v.name)].join(' + '),
+    savedAt: typeof obj.savedAt === 'number' && Number.isFinite(obj.savedAt) ? obj.savedAt : Date.now(),
+    base: isOrigin(obj.base) ? { epsg: obj.base.epsg, offset: [...obj.base.offset] as [number, number, number] } : undefined,
+    settings,
+    map,
+    sceneSections: Array.isArray(obj.sceneSections) ? (obj.sceneSections as ViewerSection[]) : [],
+    layers,
+    vectors: vectors?.length ? vectors : undefined,
+    annotations: annotations?.length ? annotations : undefined,
+  };
+}
+
+/**
+ * Try to attach previously-saved FileSystemHandles from IndexedDB onto an imported JSON scene
+ * (matching first by exact scene id, then by kind + fileName across all saved scenes).
+ */
+export async function attachStoredHandles(record: SavedSceneRecord): Promise<SavedSceneRecord> {
+  const stored = await listSavedScenes();
+  if (!stored.length) return record;
+  const exact = stored.find((s) => s.id === record.id);
+  const byKey = new Map<string, PickedHandle>();
+  for (const s of stored) {
+    for (const l of s.layers) {
+      if (!l.handle) continue;
+      const key = `${l.kind}:${l.fileName.toLowerCase()}`;
+      if (!byKey.has(key)) byKey.set(key, l.handle);
+    }
+  }
+  return {
+    ...record,
+    layers: record.layers.map((layer, idx) => {
+      if (layer.handle) return layer;
+      const exactHandle = exact?.layers[idx]?.fileName === layer.fileName ? exact.layers[idx]?.handle : undefined;
+      const matched = exactHandle ?? byKey.get(`${layer.kind}:${layer.fileName.toLowerCase()}`);
+      return matched ? { ...layer, handle: matched } : layer;
+    }),
+  };
+}

@@ -13,9 +13,11 @@ export function mountViewControls(root: HTMLElement, commands: ViewControlsComma
   const signal = events.signal;
   const viewCube = root.querySelector<HTMLElement>('.view-cube')!;
   const updateCubeLabels = createCubeLabels(viewCube);
-  const corners = Array.from(root.querySelectorAll<HTMLElement>('.cube-corner'));
-  corners.forEach(corner => {
-    const [x, y, z] = corner.dataset.direction!.split(',').map(Number);
+  const corners = Array.from(root.querySelectorAll<HTMLElement>('.cube-corner')).map(el => {
+    const [x, y, z] = el.dataset.direction!.split(',').map(Number);
+    return { el, x, y, z };
+  });
+  corners.forEach(({ el: corner, x, y, z }) => {
     const sx = x;
     const sy = -y;
     const sz = z;
@@ -55,14 +57,18 @@ export function mountViewControls(root: HTMLElement, commands: ViewControlsComma
   const update = ({ right, cubeUp, direction }: CameraOrientation) => {
     viewCube.style.transform = `matrix3d(${right.x},${-cubeUp.x},${direction.x},0,${-right.y},${cubeUp.y},${-direction.y},0,${right.z},${-cubeUp.z},${direction.z},0,0,0,0,1)`;
     updateCubeLabels();
-    const depths = corners.map(corner => {
-      const [x, y, z] = corner.dataset.direction!.split(',').map(Number);
-      return direction.x * x + direction.y * y + direction.z * z;
-    });
-    const hiddenDepth = Math.min(...depths);
-    corners.forEach((corner, index) => {
-      corner.hidden = depths[index] <= hiddenDepth + 1e-4;
-    });
+    let hiddenDepth = Infinity;
+    const depths = new Array<number>(corners.length);
+    for (let i = 0; i < corners.length; i++) {
+      const c = corners[i];
+      const d = direction.x * c.x + direction.y * c.y + direction.z * c.z;
+      depths[i] = d;
+      if (d < hiddenDepth) hiddenDepth = d;
+    }
+    for (let i = 0; i < corners.length; i++) {
+      const hide = depths[i] <= hiddenDepth + 1e-4;
+      if (corners[i].el.hidden !== hide) corners[i].el.hidden = hide;
+    }
   };
 
   root.querySelectorAll<HTMLButtonElement>('.view-cube button[data-direction]').forEach(button => {

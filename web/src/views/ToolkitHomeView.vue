@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { isModuleEnabled } from '../app/modules';
 import { useWorkspaceStore } from '../stores/workspace-store';
 
 const workspace = useWorkspaceStore();
@@ -13,27 +14,32 @@ const workspace = useWorkspaceStore();
         <p>解决一切高斯问题。</p>
       </div>
       <div class="toolkit-grid">
-        <RouterLink class="toolkit-card" to="/viewer">
+        <RouterLink v-if="isModuleEnabled('viewer')" class="toolkit-card" to="/viewer">
           <h2>高斯浏览</h2>
           <p>打开高斯模型，随视角移动自动加载不同精度的流式分块。</p>
           <strong>进入工具 <span aria-hidden="true">→</span></strong>
         </RouterLink>
-        <RouterLink class="toolkit-card" to="/registration">
+        <RouterLink v-if="isModuleEnabled('gim')" class="toolkit-card" to="/gim">
+          <h2>GIM 模型浏览</h2>
+          <p>查看设备装配、构件几何与工程属性，和高斯图层共同定位。</p>
+          <strong>进入工具 <span aria-hidden="true">→</span></strong>
+        </RouterLink>
+        <RouterLink v-if="isModuleEnabled('registration')" class="toolkit-card" to="/registration">
           <h2>视界转换</h2>
           <p>支持两个具有点云性质的数据世界，通过粗配准→ICP 精配准建立矩阵转换关系，获取双向矩阵或同一位置的对应坐标。</p>
           <strong>进入工具 <span aria-hidden="true">→</span></strong>
         </RouterLink>
-        <RouterLink class="toolkit-card" to="/streaming">
+        <RouterLink v-if="isModuleEnabled('streaming')" class="toolkit-card" to="/streaming">
           <h2>高斯流式数据处理</h2>
           <p>支持导入高斯模型或已有的LOD文件组，生成高斯流式数据，可以预览对应的点云/高斯模型，打包下载处理后的流式数据。</p>
           <strong>进入工具 <span aria-hidden="true">→</span></strong>
         </RouterLink>
-        <RouterLink class="toolkit-card" to="/merge">
+        <RouterLink v-if="isModuleEnabled('merge')" class="toolkit-card" to="/merge">
           <h2>高斯合并</h2>
           <p>对齐多个高斯模型，在俯视图绘制重叠取舍与删减范围，逐层合并 PLY，并按需生成流式数据。</p>
           <strong>进入工具 <span aria-hidden="true">→</span></strong>
         </RouterLink>
-        <RouterLink class="toolkit-card" to="/editor">
+        <RouterLink v-if="isModuleEnabled('editor')" class="toolkit-card" to="/editor">
           <h2>高斯编辑</h2>
           <p>浏览单个高斯模型或 LOD 文件组，抽稀工作层，设置空间裁剪边界并将规则应用到选定层级。</p>
           <strong>进入工具 <span aria-hidden="true">→</span></strong>

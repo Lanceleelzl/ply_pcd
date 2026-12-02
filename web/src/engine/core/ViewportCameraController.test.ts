@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import * as pc from 'playcanvas';
+import { stepLogDistance } from './AdaptiveNavigation.ts';
 import { ViewportCameraController, type CameraOrientation } from './ViewportCameraController.ts';
 
 test('camera direction, orbit and projection work without view controls or DOM queries', () => {
@@ -49,5 +50,99 @@ test('camera direction, orbit and projection work without view controls or DOM q
     assert.ok(Math.abs(camera.right.z) < 1e-5);
     assert.ok(camera.up.z > 0);
   }
+  controller.setViewDirection(new pc.Vec3(0, -1, 0));
+  const eye = camera.getPosition().clone();
+  const forward = camera.forward.clone();
+  const distance = controller.navigationDistance;
+  controller.lookByPixels(120, 60);
+  assert.ok(camera.getPosition().distance(eye) < 1e-5);
+  assert.ok(camera.forward.dot(forward) < 0.99);
+  controller.zoom(-300);
+  assert.ok(controller.navigationDistance < distance);
   camera.destroy();
+});
+
+test('panByPixels moves along screen axes in both top-down orthographic and near-pole views', () => {
+  const canvas = { id: 'pan-test', width: 640, height: 480, clientWidth: 640, clientHeight: 480 } as HTMLCanvasElement;
+  const app = new pc.AppBase(canvas);
+  const options = new pc.AppOptions();
+  options.graphicsDevice = new pc.NullGraphicsDevice(canvas);
+  options.componentSystems = [pc.CameraComponentSystem];
+  app.init(options);
+  const camera = new pc.Entity('Camera');
+  app.root.addChild(camera);
+  camera.addComponent('camera');
+  const controller = new ViewportCameraController({
+    camera, canvas, baseDiagonal: 10,
+    getBounds: () => ({ min: new pc.Vec3(-10, -10, -1), max: new pc.Vec3(10, 10, 1) }),
+    orientationChanged: () => {},
+  });
+  // Exact top-down orthographic view
+  controller.setViewDirection(new pc.Vec3(0, 0, 1), new pc.Vec3(0, 1, 0));
+  controller.setProjection(true);
+  const beforeOrtho = controller.observationCenter;
+  controller.panByPixels(40, -60);
+  const afterOrtho = controller.observationCenter;
+  assert.ok(afterOrtho.x < beforeOrtho.x - 0.1);
+  assert.ok(afterOrtho.y < beforeOrtho.y - 0.1);
+  assert.ok(Math.abs(afterOrtho.z - beforeOrtho.z) < 1e-6);
+
+  // Near-pole 89.9 deg view where world Z-up is nearly parallel to viewing direction
+  controller.orbit(0, 90);
+  const beforePole = controller.observationCenter;
+  controller.panByPixels(40, 60);
+  const afterPole = controller.observationCenter;
+  const horizontalDelta = Math.hypot(afterPole.x - beforePole.x, afterPole.y - beforePole.y);
+  assert.ok(horizontalDelta > 0.5);
+  assert.ok(Math.abs(afterPole.y - beforePole.y) > 0.1);
+  assert.ok(Math.abs(afterPole.z - beforePole.z) < 0.05);
+  camera.destroy();
+});
+
+test('zoom uses gentle fine steps at close range without jumping past nearby targets', () => {
+  const canvas = { id: 'zoom-test', width: 640, height: 480, clientWidth: 640, clientHeight: 480 } as HTMLCanvasElement;
+  const app = new pc.AppBase(canvas);
+  const options = new pc.AppOptions();
+  options.graphicsDevice = new pc.NullGraphicsDevice(canvas);
+  options.componentSystems = [pc.CameraComponentSystem];
+  app.init(options);
+  const camera = new pc.Entity('Camera');
+  app.root.addChild(camera);
+  camera.addComponent('camera');
+  const controller = new ViewportCameraController({
+    camera, canvas, baseDiagonal: 5000,
+    getBounds: () => ({ min: new pc.Vec3(-1, -1, -1), max: new pc.Vec3(1, 1, 1) }),
+    orientationChanged: () => {},
+  });
+  controller.setViewDirection(new pc.Vec3(0, -1, 0));
+  // Zoom in until near minDistance (0.2m)
+  for (let i = 0; i < 40; i++) controller.zoom(-100, Infinity, 0.2);
+  const before = camera.getPosition().clone();
+  controller.zoom(-100, Infinity, 0.2);
+  const step = camera.getPosition().distance(before);
+  assert.ok(step > 0.005 && step < 0.08, `expected fine close-range step (0.5cm..8cm), got ${step.toFixed(4)}m`);
+
+  // Zooming out from close range should escape smoothly rather than creeping at centimeter steps
+  const distBeforeOut = controller.navigationDistance;
+  controller.zoom(100, Infinity, 0.2);
+  assert.ok(controller.navigationDistance - distBeforeOut > 0.15, 'expected smooth zoom-out escape lift');
+
+  // Re-anchoring distance to real surface depth must keep camera eye & forward unchanged
+  const eyeBefore = camera.getPosition().clone();
+  const forwardBefore = camera.forward.clone();
+  controller.reanchorDistance(32.5);
+  assert.ok(Math.abs(controller.navigationDistance - 32.5) < 1e-6);
+  assert.ok(camera.getPosition().distance(eyeBefore) < 1e-5);
+  assert.ok(camera.forward.distance(forwardBefore) < 1e-5);
+  camera.destroy();
+});
+
+test('stepLogDistance eases smoothly without sudden jumps when transitioning between tight and open spaces', () => {
+  // Exiting forest (2m -> 300m): a single 16ms frame should barely increase, not teleport
+  const afterOneFrame = stepLogDistance(2, 300, 0.016);
+  assert.ok(afterOneFrame > 2 && afterOneFrame < 2.3, `expected gentle ramp, got ${afterOneFrame}`);
+
+  // Turning toward a wall (30m -> 1.5m): single 16ms frame decelerates smoothly without abrupt cliff
+  const decelOneFrame = stepLogDistance(30, 1.5, 0.016);
+  assert.ok(decelOneFrame < 30 && decelOneFrame > 26, `expected smooth decel, got ${decelOneFrame}`);
 });
