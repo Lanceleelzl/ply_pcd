@@ -2941,8 +2941,8 @@ onUnmounted(() => {
 .vector-tower-header{padding:0}
 .vector-tower-body{display:grid;gap:6px}
 .vector-tower-search{display:flex;align-items:center;gap:6px}
-.vector-tower-search input{flex:1 1 auto;min-width:0;font-size:12px}
-.vector-tower-search button{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;padding:4px 6px;border-radius:4px;border:1px solid rgba(56,189,248,0.45);background:rgba(2,132,199,0.22);color:#e0f2fe;cursor:pointer}
+.panel-body .vector-tower-search input{flex:1 1 auto;min-width:0;height:28px;font-size:12px;padding:0 8px;box-sizing:border-box}
+.panel-body .vector-tower-search button{flex:0 0 28px;width:28px;height:28px;min-height:28px;padding:0;margin:0;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;border-radius:4px;border:1px solid rgba(56,189,248,0.45);background:rgba(2,132,199,0.22);color:#e0f2fe;cursor:pointer}
 .vector-tower-list{max-height:260px;overflow:auto;display:grid;gap:2px;padding-right:2px;scrollbar-width:thin;scrollbar-color:#425369 transparent}
 .vector-tower-empty{margin:4px 0;font-size:12px;color:#94a3b8;text-align:center}
 .vector-tower-item{border-radius:4px;background:rgba(15,23,36,0.45)}

@@ -155,6 +155,7 @@ export class VectorLayer {
     whiteFrame: boolean;
     towerId?: string;
     isFrameChild?: boolean;
+    duplicateUnnamed?: boolean;
   })[];
 
   constructor(private app: pc.Application, data: VectorData, base: GeoOrigin, options?: Partial<VectorDisplayOptions>) {
@@ -256,15 +257,33 @@ export class VectorLayer {
       return bestId;
     };
 
+    // Collect named Point positions so unnamed twin Placemarks exported by CAD/Ovi (~0.2-0.8m away) are suppressed cleanly
+    const namedPointPositions: [number, number][] = [];
+    for (const s of prelimShapes) {
+      if (s.kind !== 'Point' || !s.vertices[0]?.[0]) continue;
+      const name = (s.label?.text || s.featureName || '').trim();
+      if (name) namedPointPositions.push([s.vertices[0][0][0], s.vertices[0][0][1]]);
+    }
+    const unnamedDupRadiusSq = 0.8 * 0.8;
+    const isNearNamedPoint = (x: number, y: number): boolean => {
+      for (const [nx, ny] of namedPointPositions) {
+        if ((x - nx) ** 2 + (y - ny) ** 2 <= unnamedDupRadiusSq) return true;
+      }
+      return false;
+    };
+
     this.shapes = prelimShapes.map((s) => {
       if (s.kind !== 'Point' || !s.vertices[0]?.[0]) return s;
       const name = (s.label?.text || s.featureName || '').trim();
+      const [x, y] = s.vertices[0][0];
+      if (!name && isNearNamedPoint(x, y)) {
+        return { ...s, duplicateUnnamed: true };
+      }
       const id = name.toUpperCase();
       if (seenTowers.has(id)) {
         return { ...s, towerId: id, isFrameChild: false };
       }
       if (!isTowerKml) return s;
-      const [x, y] = s.vertices[0][0];
       const ownerId = findOwnerTower(x, y, name);
       if (ownerId) {
         const owner = seenTowers.get(ownerId);
@@ -596,6 +615,7 @@ export class VectorLayer {
       };
 
       if (shape.kind === 'Point') {
+        if (shape.duplicateUnnamed) continue;
         const override = shape.towerId ? this.options.towerOverrides?.[shape.towerId] : undefined;
         if (shape.towerId && !shape.isFrameChild && resolvedRings[0]?.[0]) {
           const p = resolvedRings[0][0].v;
@@ -610,17 +630,15 @@ export class VectorLayer {
             if (role === 'tower') towerPoints++;
             else if (role === 'white-frame') whiteFramePoints++;
 
-            if (shape.isFrameChild && override?.showFrameVertices === false) {
-              pointIdx++;
-              continue;
-            }
             if (!shape.isFrameChild && override?.labelStyle === 'hidden') {
               pointIdx++;
               continue;
             }
 
-            const showCoords = shape.isFrameChild && override?.showFrameVertices !== undefined
-              ? override.showFrameVertices
+            const showCoords = shape.isFrameChild
+              ? (override?.showFrameVertices !== undefined
+                  ? override.showFrameVertices
+                  : this.options.coordLabelMode === 'all')
               : shouldShowPointCoords(role, this.options.coordLabelMode);
             const subtitle = showCoords
               ? formatVectorPointCoords(
