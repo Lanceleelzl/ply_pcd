@@ -5,6 +5,7 @@ import { loadPreview } from '../../point-cloud';
 import { SingleModelEngine } from '../../engine/core/SingleModelEngine';
 import CoordinateQueryPanel from './CoordinateQueryPanel.vue';
 import ViewportWatermark from '../../components/ViewportWatermark.vue';
+import ViewportPerfControls from '../../components/ViewportPerfControls.vue';
 
 const props = defineProps<{ taskId: string; url: string; origin: XYZ; transform: TransformParameters;
   originalUrl?: string; originalFilename?: string; cacheUrl?: string;
@@ -159,6 +160,7 @@ onUnmounted(() => { toolbarObserver.disconnect(); controller?.abort(); engine?.d
       <strong>{{ loadingDisplay ? '加载中' : displayLabel }}</strong>
     </div>
     <slot name="navigation" />
+    <ViewportPerfControls align="left" />
     <div class="scene-task-actions"><slot name="task-actions" /></div>
     </div>
     <section v-if="clipOpen" class="floating-panel clip-controls">

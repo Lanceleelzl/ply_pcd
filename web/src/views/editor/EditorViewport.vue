@@ -5,8 +5,10 @@ import type { XYZ } from '../../coordinate-math';
 import type { EditorGeography, EditorDisplayClip, EditorRule, EditorTransform } from '../../api/gaussian-editor-api';
 import { loadPreview } from '../../point-cloud';
 import { SingleModelEngine } from '../../engine/core/SingleModelEngine';
+import { getGlobalSplatBudget } from '../../engine/core/Application';
 import EditorReferences from './EditorReferences.vue';
 import ViewportWatermark from '../../components/ViewportWatermark.vue';
+import ViewportPerfControls from '../../components/ViewportPerfControls.vue';
 import { activePreviewRules, containsEditorRule, keepsEditorPoint } from './editor-rule-preview';
 import { clipToLocal, clipToScene } from './editor-clip-coordinates';
 import { clipSegmentToNearPlane, projectedSegmentPoint, projectVisiblePoint } from './editor-boundary-projection';
@@ -46,7 +48,8 @@ const topView = ref(false);
 const fps = ref(0);
 const submittedSplats = ref(0);
 const allocatedVramMiB = ref(0);
-const adaptiveBudgetMillions = ref(24);
+const globalBudgetM = () => Math.max(1, Math.round(getGlobalSplatBudget().budgetMillion / 100));
+const adaptiveBudgetMillions = ref(globalBudgetM());
 let gaussianShownAt = 0;
 let slowFpsSamples = 0;
 const previewCount = ref<number | null>(null);
@@ -674,7 +677,7 @@ async function displayGaussian(): Promise<void> {
   if (!engine || !props.gaussianUrl || loading.value || props.largeOriginalBytes || props.largeOriginalCount) return;
   const gaussianUrl = props.gaussianUrl;
   const filename = props.filename;
-  adaptiveBudgetMillions.value = 24;
+  adaptiveBudgetMillions.value = globalBudgetM();
   slowFpsSamples = 0;
   gaussianShownAt = 0;
   const generation = ++displayGeneration;
@@ -720,7 +723,7 @@ function invalidateGaussianLoad(): void {
 }
 function displayPoints(): void {
   invalidateGaussianLoad(); engine?.showPoints(); loaded.value = false;
-  adaptiveBudgetMillions.value = 24; slowFpsSamples = 0; gaussianShownAt = 0;
+  adaptiveBudgetMillions.value = globalBudgetM(); slowFpsSamples = 0; gaussianShownAt = 0;
 }
 function fit(): void { engine?.fit(); }
 function toggleTop(): void {
@@ -909,6 +912,7 @@ onUnmounted(() => { if (ruleApplyTimer) clearTimeout(ruleApplyTimer); invalidate
       </button>
       <EditorReferences :engine="referenceEngine" :geography="geography" @notify="emit('notify', $event)" />
       <slot name="tools" />
+      <ViewportPerfControls align="left" />
     </div>
     <button class="editor-view-handle" type="button" title="俯视／三维视角" @click="toggleTop">
       <span>↑ Z</span><strong>{{ topView ? '2D' : '3D' }}</strong>

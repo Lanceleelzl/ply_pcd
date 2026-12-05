@@ -18,6 +18,7 @@ export function mountClippingLabels(viewport: HTMLElement): ClippingLabelsView &
       if (position) {
         if (kind === 'box') {
           label.dataset.endOn = String(position.normalAngle === undefined);
+          label.dataset.active = String(Boolean(position.active));
           label.style.setProperty('--normal-angle', (position.normalAngle ?? 0) + 'rad');
         }
         label.style.left = `${position.x}px`;

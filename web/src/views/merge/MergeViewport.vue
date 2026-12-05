@@ -12,6 +12,7 @@ import { apiFetch, getApiKey } from '../../api/api-auth';
 import type { Region } from '../../api/merge-api';
 import MergeReferences, { type MergeReferenceOrigin } from './MergeReferences.vue';
 import ViewportWatermark from '../../components/ViewportWatermark.vue';
+import ViewportPerfControls from '../../components/ViewportPerfControls.vue';
 import { MERGE_MODEL_COLORS, mergeModelColorRgb } from './model-colors';
 
 const props = defineProps<{
@@ -285,12 +286,14 @@ function drawRegions() {
         new pc.Vec3(point[0], point[1] + vertexMarkSize, 0), pc.Color.YELLOW, false);
     }
   });
-  draw(props.drawing, pc.Color.WHITE, false);
-  for (const point of props.drawing) {
-    application.app.drawLine(new pc.Vec3(point[0] - vertexMarkSize, point[1], 0),
-      new pc.Vec3(point[0] + vertexMarkSize, point[1], 0), pc.Color.WHITE, false);
-    application.app.drawLine(new pc.Vec3(point[0], point[1] - vertexMarkSize, 0),
-      new pc.Vec3(point[0], point[1] + vertexMarkSize, 0), pc.Color.WHITE, false);
+  if (props.drawingMode) {
+    draw(props.drawing, pc.Color.WHITE, false);
+    for (const point of props.drawing) {
+      application.app.drawLine(new pc.Vec3(point[0] - vertexMarkSize, point[1], 0),
+        new pc.Vec3(point[0] + vertexMarkSize, point[1], 0), pc.Color.WHITE, false);
+      application.app.drawLine(new pc.Vec3(point[0], point[1] - vertexMarkSize, 0),
+        new pc.Vec3(point[0], point[1] + vertexMarkSize, 0), pc.Color.WHITE, false);
+    }
   }
   if (selectedVertex.value !== null && props.editingRegion !== null) {
     const point = props.regions[props.editingRegion]?.polygon[selectedVertex.value];
@@ -314,8 +317,8 @@ function drawSelectedOrigin() {
     const screen = cameraComponent.worldToScreen(point);
     if (point.clone().sub(application!.camera.getPosition()).dot(application!.camera.forward) <= 0) return;
     const rect = canvas.value!.getBoundingClientRect();
-    const sx = screen.x * rect.width / canvas.value!.width;
-    const sy = screen.y * rect.height / canvas.value!.height;
+    const sx = screen.x;
+    const sy = screen.y;
     if (sx >= 0 && sx <= rect.width && sy >= 0 && sy <= rect.height)
       labels.push({ text, x: sx, y: sy, color });
   };
@@ -339,8 +342,8 @@ function drawSelectedOrigin() {
 function planePoint(event: PointerEvent): [number, number] | null {
   if (!canvas.value || !application) return null;
   const rect = canvas.value.getBoundingClientRect();
-  const x = (event.clientX - rect.left) * canvas.value.width / rect.width;
-  const y = (event.clientY - rect.top) * canvas.value.height / rect.height;
+  const x = event.clientX - rect.left;
+  const y = event.clientY - rect.top;
   const component = application.camera.camera!;
   const near = component.screenToWorld(x, y, component.nearClip);
   const far = component.screenToWorld(x, y, component.farClip);
@@ -350,9 +353,8 @@ function planePoint(event: PointerEvent): [number, number] | null {
 }
 function screenPoint(point: [number, number]): [number, number] | null {
   if (!application || !canvas.value) return null;
-  const rect = canvas.value.getBoundingClientRect();
   const screen = application.camera.camera!.worldToScreen(new pc.Vec3(point[0], point[1], 0));
-  return [screen.x * rect.width / canvas.value.width, screen.y * rect.height / canvas.value.height];
+  return [screen.x, screen.y];
 }
 function pointerPoint(event: PointerEvent): [number, number] | null {
   if (!canvas.value) return null;
@@ -442,13 +444,11 @@ function hitVertex(event: PointerEvent, radius = 12): number | null {
   const region = props.regions[props.editingRegion];
   if (!region) return null;
   const rect = canvas.value.getBoundingClientRect();
-  const scaleX = rect.width / canvas.value.width;
-  const scaleY = rect.height / canvas.value.height;
   for (let index = 0; index < region.polygon.length; index++) {
     const point = region.polygon[index];
     const screen = application.camera.camera!.worldToScreen(new pc.Vec3(point[0], point[1], 0));
-    if (Math.hypot(event.clientX - rect.left - screen.x * scaleX,
-      event.clientY - rect.top - screen.y * scaleY) <= radius) return index;
+    if (Math.hypot(event.clientX - rect.left - screen.x,
+      event.clientY - rect.top - screen.y) <= radius) return index;
   }
   return null;
 }
@@ -457,8 +457,8 @@ function closeToFirstPoint(event: PointerEvent): boolean {
   const first = props.drawing[0];
   const screen = application.camera.camera!.worldToScreen(new pc.Vec3(first[0], first[1], 0));
   const rect = canvas.value.getBoundingClientRect();
-  return Math.hypot(event.clientX - rect.left - screen.x * rect.width / canvas.value.width,
-    event.clientY - rect.top - screen.y * rect.height / canvas.value.height) <= 12;
+  return Math.hypot(event.clientX - rect.left - screen.x,
+    event.clientY - rect.top - screen.y) <= 12;
 }
 onMounted(() => {
   if (!canvas.value || !viewport.value) return;
@@ -522,6 +522,8 @@ onMounted(() => {
     });
     input = new InputController(canvas.value, camera, {
       orbitEnabled: () => !topLocked.value,
+      rightClick: event => { void adaptiveNav?.moveToClickPoint(event.clientX, event.clientY); },
+      onPan: () => adaptiveNav?.cancelClickMove(),
       dolly: (delta) => adaptiveNav?.dolly(delta),
       onOrbit: () => adaptiveNav?.notifyRotate(),
       pointerDown: event => {
@@ -626,6 +628,7 @@ onUnmounted(() => {
       <button type="button" :class="{ active: !topLocked }" @click="perspective">三维透视</button>
       <MergeReferences :app="referenceApp" :origin="referenceOrigin" :task-id="taskId" @notify="emit('notify', $event)" />
       <slot name="tools" />
+      <ViewportPerfControls align="left" />
     </div>
     <div class="merge-viewport-preview-toolbar"><slot name="preview-tools" /></div>
     <button class="merge-compass" type="button" aria-label="指北针：点击切换为俯视正北朝上"

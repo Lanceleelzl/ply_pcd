@@ -47,7 +47,12 @@ function choose(event: Event) {
 }
 async function chooseDirectory() {
   try {
-    const selection = await pickDirectory(() => fallbackDirectoryInput.value?.click());
+    const selection = await pickDirectory(
+      () => fallbackDirectoryInput.value?.click(),
+      (count, name) => {
+        message.value = count > 0 ? `正在扫描目录「${name}」（已读取 ${count} 个文件）…` : `正在扫描目录「${name}」…`;
+      },
+    );
     if (!selection) return;
     selected.value = selection.files;
     paths.value = selection.paths;

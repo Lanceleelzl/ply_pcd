@@ -17,6 +17,8 @@ export interface ViewportInputDelegate {
   wheel?(event: WheelEvent): void;
   dolly?(delta: number): void;
   onOrbit?(): void;
+  onPan?(): void;
+  rightClick?(event: PointerEvent): void;
   navigationBlocked?(event: PointerEvent): boolean;
   dragBlocked?(): boolean;
 }
@@ -130,6 +132,15 @@ export class ViewportCameraController {
     this.update();
   }
 
+  setFocus(target: pc.Vec3, distance?: number): void {
+    this.target.copy(target);
+    const camera = this.camera.camera!;
+    if (distance !== undefined && Number.isFinite(distance) && distance > 0 && camera.projection !== pc.PROJECTION_ORTHOGRAPHIC) {
+      this.distance = Math.max(camera.nearClip * 2, distance);
+    }
+    this.update();
+  }
+
   orbit(horizontalDegrees: number, verticalDegrees: number): void {
     this.rotateDirection(horizontalDegrees, verticalDegrees);
     this.update();
@@ -147,8 +158,12 @@ export class ViewportCameraController {
   }
 
   moveByLocal(forward: number, right: number, vertical: number): void {
-    const rightAxis = new pc.Vec3().cross(this.up, this.direction).normalize();
-    this.target.add(this.direction.clone().mulScalar(-forward))
+    const rightAxis = new pc.Vec3().cross(this.up, this.direction);
+    rightAxis.z = 0;
+    if (rightAxis.lengthSq() > 1e-12) rightAxis.normalize();
+    else rightAxis.set(1, 0, 0);
+    const forwardAxis = new pc.Vec3().cross(this.zUp, rightAxis).normalize();
+    this.target.add(forwardAxis.mulScalar(forward))
       .add(rightAxis.mulScalar(right)).add(this.zUp.clone().mulScalar(vertical));
     this.update();
   }

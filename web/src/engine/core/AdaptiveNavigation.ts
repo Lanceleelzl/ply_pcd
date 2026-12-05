@@ -1,5 +1,12 @@
 import * as pc from 'playcanvas';
 import type { ViewportCameraController } from './ViewportCameraController';
+import {
+  ClickMoveAnimation,
+  ClickMoveEffect,
+  computeClickEffectRadius,
+  computeClickMoveGoal,
+} from './ClickMoveNavigation.ts';
+import { ClickMoveEffectRenderer } from './ClickMoveEffectRenderer.ts';
 
 export interface AdaptiveNavigationOptions {
   app: pc.Application;
@@ -8,6 +15,7 @@ export interface AdaptiveNavigationOptions {
   camera: ViewportCameraController;
   sceneSize: () => number;
   hasPickableContent?: () => boolean;
+  pickPoint?: (clientX: number, clientY: number) => Promise<pc.Vec3 | null> | pc.Vec3 | null;
 }
 
 /**
@@ -52,17 +60,43 @@ export async function pickCenterDistance(
 export class AdaptiveNavigation {
   private pendingWheelDelta = 0;
   private depthPicker?: pc.Picker;
+  private clickPicker?: pc.Picker;
   private depthProbing = false;
   private lastDepthProbeAt = 0;
   private lastRotateAt = 0;
   private targetMeasuredDistance?: number;
   private smoothedDistance?: number;
   private closed = false;
+  private readonly clickMoveAnim = new ClickMoveAnimation();
+  private readonly clickMoveEffect = new ClickMoveEffect();
+  private readonly clickMoveRenderer?: ClickMoveEffectRenderer;
+  private clickMoveGeneration = 0;
   private readonly onUpdate: (dt: number) => void;
 
   constructor(private readonly options: AdaptiveNavigationOptions) {
+    const camComp = this.options.cameraEntity.camera;
+    if (camComp) {
+      let overlay = this.options.app.scene.layers.getLayerByName('Click move overlay');
+      if (!overlay) {
+        overlay = new pc.Layer({ name: 'Click move overlay' });
+        this.options.app.scene.layers.pushTransparent(overlay);
+      }
+      if (!camComp.layers.includes(overlay.id)) {
+        camComp.layers = [...camComp.layers, overlay.id];
+      }
+      this.clickMoveRenderer = new ClickMoveEffectRenderer(this.options.app, overlay);
+    }
+
     this.onUpdate = (dt: number) => {
       if (this.closed) return;
+      this.clickMoveEffect.update(dt);
+      this.clickMoveRenderer?.sync(this.clickMoveEffect.getSnapshots());
+      const moveStep = this.clickMoveAnim.step(dt);
+      if (moveStep) {
+        this.options.camera.setFocus(moveStep.target, moveStep.distance);
+        this.smoothedDistance = this.options.camera.navigationDistance;
+        this.targetMeasuredDistance = undefined;
+      }
       if (this.targetMeasuredDistance !== undefined) {
         const cur = this.smoothedDistance ?? this.options.camera.navigationDistance;
         const next = stepLogDistance(cur, this.targetMeasuredDistance, dt);
@@ -84,7 +118,88 @@ export class AdaptiveNavigation {
   }
 
   notifyRotate(): void {
+    this.cancelClickMove();
     this.lastRotateAt = performance.now();
+  }
+
+  cancelClickMove(): void {
+    this.clickMoveGeneration++;
+    this.clickMoveAnim.cancel();
+  }
+
+  async moveToClickPoint(clientX: number, clientY: number): Promise<boolean> {
+    if (this.closed) return false;
+    const camComp = this.options.cameraEntity.camera;
+    if (!camComp) return false;
+    const generation = ++this.clickMoveGeneration;
+    let hitPoint = await this.pickSurfaceWorldPoint(clientX, clientY);
+    if (!hitPoint && this.options.pickPoint) {
+      hitPoint = await this.options.pickPoint(clientX, clientY);
+    }
+    if (!hitPoint || this.closed || generation !== this.clickMoveGeneration) return false;
+
+    const eye = this.options.cameraEntity.getPosition().clone();
+    const radius = computeClickEffectRadius(eye, hitPoint);
+    this.clickMoveEffect.trigger(hitPoint, radius);
+    const goal = computeClickMoveGoal(
+      eye,
+      this.options.camera.observationCenter,
+      this.options.camera.navigationDistance,
+      hitPoint,
+      camComp.nearClip,
+      camComp.projection === pc.PROJECTION_ORTHOGRAPHIC,
+    );
+    this.pendingWheelDelta = 0;
+    this.targetMeasuredDistance = undefined;
+    this.clickMoveAnim.start(
+      this.options.camera.observationCenter,
+      goal.target,
+      this.options.camera.navigationDistance,
+      goal.distance,
+      goal.duration,
+    );
+    this.options.canvas.focus();
+    return true;
+  }
+
+  private async pickSurfaceWorldPoint(clientX: number, clientY: number): Promise<pc.Vec3 | null> {
+    const camComp = this.options.cameraEntity.camera;
+    const world = this.options.app.scene.layers.getLayerById(pc.LAYERID_WORLD);
+    if (!camComp || !world) return null;
+    if (this.options.hasPickableContent && !this.options.hasPickableContent()) return null;
+    const rect = this.options.canvas.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) return null;
+    const w = Math.max(1, Math.round(rect.width));
+    const h = Math.max(1, Math.round(rect.height));
+    const px = Math.floor(((clientX - rect.left) * w) / rect.width);
+    const py = Math.floor(((clientY - rect.top) * h) / rect.height);
+    if (px < 0 || py < 0 || px >= w || py >= h) return null;
+
+    try {
+      const picker = (this.clickPicker ??= new pc.Picker(this.options.app, w, h, true));
+      if (picker.width !== w || picker.height !== h) picker.resize(w, h);
+      picker.prepare(camComp, this.options.app.scene, [world]);
+
+      const readAt = async (x: number, y: number): Promise<pc.Vec3 | null> => {
+        const hit = await picker.getWorldPointAsync(x, y).catch(() => null);
+        if (!hit || ![hit.x, hit.y, hit.z].every(Number.isFinite)) return null;
+        return hit;
+      };
+      const direct = await readAt(px, py);
+      if (direct) return direct;
+      for (let radius = 1; radius <= 3; radius++) {
+        for (const [dx, dy] of [[radius, 0], [-radius, 0], [0, radius], [0, -radius], [radius, radius], [-radius, -radius], [radius, -radius], [-radius, radius]]) {
+          const x = px + dx;
+          const y = py + dy;
+          if (x < 0 || y < 0 || x >= w || y >= h) continue;
+          const nearby = await readAt(x, y);
+          if (nearby) return nearby;
+        }
+      }
+      return null;
+    } catch {
+      return null;
+    }
   }
 
   probeSurfaceDistance(allowShrink = true, minIntervalMs = 350, ignoreRotateCooldown = false): void {
@@ -121,6 +236,7 @@ export class AdaptiveNavigation {
   }
 
   dolly(delta: number): void {
+    this.cancelClickMove();
     if (delta < 0) {
       this.probeSurfaceDistance(true, 250, true);
     } else {
@@ -138,7 +254,11 @@ export class AdaptiveNavigation {
 
   destroy(): void {
     this.closed = true;
+    this.cancelClickMove();
+    this.clickMoveEffect.clear();
+    this.clickMoveRenderer?.destroy();
     this.options.app.off('update', this.onUpdate);
     this.depthPicker = undefined;
+    this.clickPicker = undefined;
   }
 }

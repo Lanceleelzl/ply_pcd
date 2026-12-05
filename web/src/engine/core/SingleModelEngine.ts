@@ -1,7 +1,7 @@
 import * as pc from 'playcanvas';
 import type { TransformParameters, XYZ } from '../../coordinate-math';
 import type { PreviewCloud } from '../../point-cloud';
-import { RegistrationApplication } from './Application';
+import { getGlobalNavSpeed, RegistrationApplication } from './Application';
 import { AdaptiveNavigation } from './AdaptiveNavigation';
 import { InputController } from './InputController';
 import { SceneNavigationController } from './SceneNavigationController';
@@ -132,6 +132,8 @@ export class SingleModelEngine {
       });
       this.input = new InputController(canvas, this.camera, {
         navigationMode: () => navigationMode,
+        rightClick: event => { void this.adaptiveNav.moveToClickPoint(event.clientX, event.clientY); },
+        onPan: () => this.adaptiveNav.cancelClickMove(),
         orbitEnabled: () => this.application.camera.camera?.projection !== pc.PROJECTION_ORTHOGRAPHIC,
         dolly: (delta) => this.adaptiveNav.dolly(delta),
         onOrbit: () => this.adaptiveNav.notifyRotate(),
@@ -195,7 +197,7 @@ export class SingleModelEngine {
             },
             pan: (dx, dy) => this.camera.panByPixels(dx, dy),
             dolly: delta => this.adaptiveNav.dolly(delta) },
-          speed: () => this.adaptiveNav.flySpeed(),
+          speed: () => this.adaptiveNav.flySpeed() * getGlobalNavSpeed(),
           blocked: () => this.tools.isActive('coordinate-query') && this.queryPicking
             || this.clippingHandles.dragging || this.gizmoTransforming || this.queryDragging,
           keyboardOnly: true,

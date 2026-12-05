@@ -146,3 +146,61 @@ test('stepLogDistance eases smoothly without sudden jumps when transitioning bet
   const decelOneFrame = stepLogDistance(30, 1.5, 0.016);
   assert.ok(decelOneFrame < 30 && decelOneFrame > 26, `expected smooth decel, got ${decelOneFrame}`);
 });
+
+test('moveByLocal keeps elevation constant during W/S/A/D horizontal travel across pitches and poles', () => {
+  const canvas = { id: 'move-test', width: 640, height: 480, clientWidth: 640, clientHeight: 480 } as HTMLCanvasElement;
+  const app = new pc.AppBase(canvas);
+  const options = new pc.AppOptions();
+  options.graphicsDevice = new pc.NullGraphicsDevice(canvas);
+  options.componentSystems = [pc.CameraComponentSystem];
+  app.init(options);
+  const camera = new pc.Entity('Camera');
+  app.root.addChild(camera);
+  camera.addComponent('camera');
+  const controller = new ViewportCameraController({
+    camera, canvas, baseDiagonal: 10,
+    getBounds: () => ({ min: new pc.Vec3(-5, -5, -5), max: new pc.Vec3(5, 5, 5) }),
+    orientationChanged: () => {},
+  });
+
+  // Pitched downward view looking toward +Y: W advances along +Y with exact distance and unchanged Z
+  controller.setViewDirection(new pc.Vec3(0, -1, 1));
+  const eyeBeforeDown = camera.getPosition().clone();
+  const targetBeforeDown = controller.observationCenter;
+  controller.moveByLocal(4, 0, 0);
+  const eyeAfterDown = camera.getPosition().clone();
+  const targetAfterDown = controller.observationCenter;
+  assert.ok(Math.abs(eyeAfterDown.z - eyeBeforeDown.z) < 1e-6);
+  assert.ok(Math.abs(targetAfterDown.z - targetBeforeDown.z) < 1e-6);
+  assert.ok(Math.abs((targetAfterDown.y - targetBeforeDown.y) - 4) < 1e-6);
+  assert.ok(Math.abs(targetAfterDown.x - targetBeforeDown.x) < 1e-6);
+
+  // Pitched upward view with arbitrary yaw: W/S/D keep Z unchanged and travel at full speed
+  controller.setViewDirection(new pc.Vec3(1, 1, -2));
+  const eyeBeforeUp = camera.getPosition().clone();
+  controller.moveByLocal(3, 4, 0);
+  const eyeAfterUp = camera.getPosition().clone();
+  assert.ok(Math.abs(eyeAfterUp.z - eyeBeforeUp.z) < 1e-6);
+  assert.ok(Math.abs(Math.hypot(eyeAfterUp.x - eyeBeforeUp.x, eyeAfterUp.y - eyeBeforeUp.y) - 5) < 1e-6);
+
+  // Top-down pole view: W moves horizontally along screen up (+Y) without changing Z
+  controller.setViewDirection(new pc.Vec3(0, 0, 1));
+  const eyeBeforeTop = camera.getPosition().clone();
+  controller.moveByLocal(2.5, 0, 0);
+  const eyeAfterTop = camera.getPosition().clone();
+  assert.ok(Math.abs(eyeAfterTop.z - eyeBeforeTop.z) < 1e-6);
+  assert.ok(Math.abs((eyeAfterTop.y - eyeBeforeTop.y) - 2.5) < 1e-6);
+
+  // E/Q vertical input still changes Z elevation as expected
+  controller.moveByLocal(0, 0, 1.5);
+  assert.ok(Math.abs((camera.getPosition().z - eyeAfterTop.z) - 1.5) < 1e-6);
+
+  // setFocus glides target and perspective distance while preserving view direction
+  controller.setViewDirection(new pc.Vec3(0, -1, 1));
+  const dirBefore = camera.forward.clone();
+  controller.setFocus(new pc.Vec3(12, 34, 5), 8);
+  assert.ok(controller.observationCenter.distance(new pc.Vec3(12, 34, 5)) < 1e-6);
+  assert.ok(Math.abs(controller.navigationDistance - 8) < 1e-6);
+  assert.ok(camera.forward.distance(dirBefore) < 1e-5);
+  camera.destroy();
+});

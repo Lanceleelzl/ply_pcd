@@ -83,6 +83,8 @@ export class RegistrationEngine {
     if (this.input) throw new Error('Viewport input is already bound');
     this.input = new InputController(this.options.canvas, this.cameraController, {
       ...delegate,
+      rightClick: delegate.rightClick ?? (event => { void this.adaptiveNav.moveToClickPoint(event.clientX, event.clientY); }),
+      onPan: () => { delegate.onPan?.(); this.adaptiveNav.cancelClickMove(); },
       dolly: delegate.dolly ?? ((delta) => this.adaptiveNav.dolly(delta)),
       onOrbit: () => {
         delegate.onOrbit?.();

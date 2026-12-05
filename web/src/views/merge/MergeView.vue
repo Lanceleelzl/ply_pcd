@@ -502,6 +502,13 @@ const modelTranslations = computed<[number, number, number][]>(() => {
     return (corrections.value[index]?.[fileIndex] ?? 0) * Math.sign(fileAxis) * modelFactor(index) + geo + base;
   }) as [number, number, number]);
 });
+function stopDrawing() {
+  if (!drawingMode.value && !drawing.value.length) return;
+  drawing.value = [];
+  drawingMode.value = false;
+  undoVertices.length = 0;
+  redoVertices.length = 0;
+}
 function addPoint(point: [number, number]) { snapshotVertices(); drawing.value.push(point); }
 function startDrawing() {
   sceneViewport.value?.top();
@@ -523,6 +530,7 @@ function editRegion(index: number) {
   undoVertices.length = 0; redoVertices.length = 0; selectedVertex.value = null;
   activeRegion.value = index;
   editingRegion.value = true;
+  drawing.value = [];
   drawingMode.value = false;
   regionPanel.value = true;
 }
@@ -588,7 +596,7 @@ async function selectModelCard(index: number) {
   if (correctionsDirty) await save();
   if (mergedPreview.value) await showPreview(false);
   selectedModel.value = index;
-  drawingMode.value = false;
+  stopDrawing();
   editingRegion.value = false;
 }
 function finishPolygon() {
@@ -905,7 +913,7 @@ async function showPreview(merged: boolean, source: 'ply' | 'streamed' = 'ply') 
     mergedSource.value = source;
     if (merged && source === 'streamed') mergedDisplay.value = 'gaussian';
     mergedPreview.value = merged;
-    drawingMode.value = false;
+    stopDrawing();
   } catch (error) { message.value = String(error); }
   finally { previewLoading.value = false; }
 }
@@ -1097,7 +1105,7 @@ onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); if (tim
           <template #tools>
             <button type="button" :disabled="mergedPreview" @click="startDrawing">绘制边界</button>
             <button v-if="drawingMode" type="button" :disabled="drawing.length < 3" @click="finishPolygon">完成边界</button>
-            <button v-if="drawingMode" type="button" @click="drawing = []; drawingMode = false">取消</button>
+            <button v-if="drawingMode" type="button" @click="stopDrawing">取消</button>
             <button type="button" :disabled="mergedPreview" @click="regionPanel = !regionPanel">边界管理（{{ regions.length }}）</button>
             <div class="scene-preview-section">
               <span class="scene-toolbar-divider" aria-hidden="true"></span>

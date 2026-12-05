@@ -70,13 +70,12 @@ export function mountIcpRegionControl(options: {
   const screen = (point: XY): XY => {
     const origin = currentFrame().getPosition();
     const projected = camera.camera!.worldToScreen(new pc.Vec3(point[0] + origin.x, point[1] + origin.y, origin.z));
-    const rect = canvas.getBoundingClientRect();
-    return [projected.x * rect.width / canvas.width, projected.y * rect.height / canvas.height];
+    return [projected.x, projected.y];
   };
   const plane = (event: PointerEvent): XY | null => {
     const rect = canvas.getBoundingClientRect();
-    const x = (event.clientX - rect.left) * canvas.width / rect.width;
-    const y = (event.clientY - rect.top) * canvas.height / rect.height;
+    const x = event.clientX - rect.left;
+    const y = event.clientY - rect.top;
     const component = camera.camera!;
     const near = component.screenToWorld(x, y, component.nearClip);
     const far = component.screenToWorld(x, y, component.farClip);

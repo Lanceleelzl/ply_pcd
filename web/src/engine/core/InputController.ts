@@ -11,6 +11,7 @@ export class InputController {
     let navigation: 'orbit' | 'pan' | null = null;
     let lastX = 0;
     let lastY = 0;
+    let rightClickStart: { x: number; y: number } | null = null;
     const { signal } = this.events;
 
     canvas.addEventListener('contextmenu', event => event.preventDefault(), { signal });
@@ -24,24 +25,46 @@ export class InputController {
         event.preventDefault();
         event.stopImmediatePropagation();
         navigation = null;
+        rightClickStart = null;
         return;
       }
-      if (delegate.navigationBlocked?.(event)) return;
-      if (event.button === 0) navigation = delegate.orbitEnabled?.() === false ? 'pan' : 'orbit';
-      else if (event.button === 1 || event.button === 2) {
-        if (event.button === 1) event.preventDefault();
-        navigation = 'pan';
+      if (delegate.navigationBlocked?.(event)) {
+        rightClickStart = null;
+        return;
       }
-      else return;
+      if (event.button === 0) navigation = delegate.orbitEnabled?.() === false ? 'pan' : 'orbit';
+      else if (event.button === 1) {
+        event.preventDefault();
+        navigation = 'pan';
+      } else if (event.button === 2) {
+        if (delegate.rightClick) {
+          rightClickStart = { x: event.clientX, y: event.clientY };
+          navigation = null;
+          return;
+        }
+        navigation = 'pan';
+      } else return;
       lastX = event.clientX;
       lastY = event.clientY;
     }, { capture: true, signal });
     window.addEventListener('pointerup', event => {
       delegate.pointerUp?.(event);
+      if (event.button === 2 && rightClickStart && delegate.rightClick) {
+        const start = rightClickStart;
+        rightClickStart = null;
+        if (!delegate.dragBlocked?.() && Math.hypot(event.clientX - start.x, event.clientY - start.y) <= 4) {
+          delegate.rightClick(event);
+        }
+      } else if (event.button === 2) {
+        rightClickStart = null;
+      }
       navigation = null;
       canvas.style.cursor = '';
     }, { signal });
     window.addEventListener('pointermove', event => {
+      if (rightClickStart && Math.hypot(event.clientX - rightClickStart.x, event.clientY - rightClickStart.y) > 4) {
+        rightClickStart = null;
+      }
       if (!navigation || delegate.dragBlocked?.()) return;
       const dx = event.clientX - lastX;
       const dy = event.clientY - lastY;
@@ -50,7 +73,10 @@ export class InputController {
       if (navigation === 'orbit') {
         camera.orbitByPixels(dx, dy);
         delegate.onOrbit?.();
-      } else camera.panByPixels(dx, dy);
+      } else {
+        camera.panByPixels(dx, dy);
+        delegate.onPan?.();
+      }
     }, { signal });
     canvas.addEventListener('wheel', event => {
       event.preventDefault();

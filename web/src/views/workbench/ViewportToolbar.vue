@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import type { RegistrationSession } from '../../api/contracts';
 import GaussianControls from './GaussianControls.vue';
+import ViewportPerfControls from '../../components/ViewportPerfControls.vue';
 import type { GaussianViewState } from './gaussian-view-state';
 import type { ToolbarCommand, ToolbarState } from './toolbar-state';
 defineProps<{ session: RegistrationSession; gaussian: GaussianViewState; state: ToolbarState }>();
@@ -37,6 +38,10 @@ const models = ['a', 'b'] as const;
       <button id="icp-region-edit" type="button">编辑范围</button>
       <button id="icp-region-clear" type="button">删除范围</button>
       <span id="icp-region-status" class="icp-region-status">未设置，使用全模型 ICP</span>
+    </div>
+    <div class="viewport-tool-group" role="group" aria-label="操控与性能">
+      <span class="tool-group-label">操控与性能</span>
+      <ViewportPerfControls align="right" />
     </div>
   </div>
 </template>

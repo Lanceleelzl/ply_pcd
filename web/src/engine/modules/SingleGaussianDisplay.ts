@@ -5,6 +5,7 @@ import { MergeGaussianClip } from '../../views/merge/MergeGaussianClip';
 import type { Region } from '../../api/merge-api';
 import type { EditorRule } from '../../api/gaussian-editor-api';
 import { EditorGaussianClip } from '../../views/editor/EditorGaussianClip';
+import { getGlobalSplatBudget } from '../core/Application';
 
 export class SingleGaussianDisplay {
   private asset: pc.Asset | null = null;
@@ -41,8 +42,12 @@ export class SingleGaussianDisplay {
         return;
       }
       this.asset = asset;
-      if (streamed)
-        this.app.scene.gsplat.splatBudget = this.clipMode === 'editor' && adaptiveLod ? 24_000_000 : 5_000_000;
+      if (streamed) {
+        const g = getGlobalSplatBudget();
+        this.app.scene.gsplat.splatBudgetMode = g.budgetMillion >= g.maxMillion ? pc.GSPLAT_BUDGET_TARGET : pc.GSPLAT_BUDGET_LIMIT;
+        this.app.scene.gsplat.splatBudget = g.budgetMillion * 10_000;
+        this.app.scene.gsplat.dirty = true;
+      }
       if (!direct) {
         this.app.assets.add(asset);
         let reportedPercent = -1;

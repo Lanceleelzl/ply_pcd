@@ -4,7 +4,12 @@ export type ClipAxis = 'x' | 'y' | 'z';
 export type ClipSide = 'min' | 'max';
 
 export interface ClippingLabelsView {
-  set(kind: 'axis' | 'box', axis: ClipAxis, side: ClipSide, position: { x: number; y: number; visible: boolean; normalAngle?: number } | null): void;
+  set(
+    kind: 'axis' | 'box',
+    axis: ClipAxis,
+    side: ClipSide,
+    position: { x: number; y: number; visible: boolean; normalAngle?: number; active?: boolean } | null,
+  ): void;
 }
 
 export interface AxisClipState {
@@ -150,19 +155,31 @@ export class ClippingHandles {
       }
       const opacity = handle.kind === 'box' ? (hovered ? 1 : 0.55) : (hovered ? 1 : 0.9);
       if (handle.material.opacity !== opacity) { handle.material.opacity = opacity; handle.material.update(); }
+      const faceActive = hovered || (!this.drag && !this.hoveredHandle && handle === this.hoveredFace);
       const screen = this.camera.camera!.worldToScreen(handle.worldPosition);
       let normalAngle: number | undefined;
+      let labelX = screen.x;
+      let labelY = screen.y;
       if (handle.kind === 'box') {
         const tip = handle.entity.getWorldTransform().transformPoint(new pc.Vec3(0, 0.86, 0));
         const end = this.camera.camera!.worldToScreen(tip);
         const dx = end.x - screen.x, dy = end.y - screen.y;
-        if (Math.hypot(dx, dy) > 0.01) normalAngle = Math.atan2(dy, dx);
+        const dist = Math.hypot(dx, dy);
+        if (dist > 0.01) {
+          normalAngle = Math.atan2(dy, dx);
+          const push = Math.max(dist + 20, 30);
+          labelX = screen.x + (dx / dist) * push;
+          labelY = screen.y + (dy / dist) * push;
+        } else {
+          labelY = screen.y - 24;
+        }
       }
       this.labels.set(handle.kind, handle.axis, handle.side, {
         normalAngle,
-        x: screen.x,
-        y: screen.y,
+        x: labelX,
+        y: labelY,
         visible: handle.kind !== 'box' || hovered,
+        active: faceActive,
       });
     }
     this.updateAxisPlanes(show && mode === 'axis');
