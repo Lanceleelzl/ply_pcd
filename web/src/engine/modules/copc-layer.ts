@@ -49,7 +49,7 @@ export class CopcLayer {
     if (!this.root.enabled || this.failed) return;
     const matrix=this.root.getWorldTransform(), sphere=new pc.BoundingSphere();
     const axes=matrix.getScale(), scale=Math.max(axes.x,axes.y,axes.z);
-    const height=this.app.graphicsDevice.height, eye=camera.entity.getPosition();
+    const height=this.app.graphicsDevice.canvas.clientHeight || this.app.graphicsDevice.height, eye=camera.entity.getPosition();
     const candidates=[];
     for (const node of this.data.nodes) {
       matrix.transformPoint(node.bounds.center,sphere.center);

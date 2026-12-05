@@ -1,12 +1,30 @@
 import { GimScene } from '../../views/gim/gim-scene';
 import type { GimData, Part } from '../../views/gim/gim-data';
 import * as pc from 'playcanvas';
-import { RegistrationApplication } from '../core/Application';
+import { getGlobalNavSpeed, getGlobalSplatBudget, GLOBAL_GAUSSIAN_DISPLAY, RegistrationApplication, setGlobalNavSpeed } from '../core/Application';
 import { pickCenterDistance, stepLogDistance } from '../core/AdaptiveNavigation';
+import {
+  ClickMoveAnimation,
+  ClickMoveEffect,
+  computeClickEffectRadius,
+  computeClickMoveGoal,
+} from '../core/ClickMoveNavigation';
+import { ClickMoveEffectRenderer } from '../core/ClickMoveEffectRenderer';
 import { SceneNavigationController } from '../core/SceneNavigationController';
 import { ViewportCameraController, type CameraOrientation } from '../core/ViewportCameraController';
 import type { TransformParameters, XYZ } from '../../coordinate-math';
-import { applySections, boundaryLines, type ViewerSection } from '../../views/viewer/viewer-sections';
+import { applySections, boundaryLines, type SemanticHighlightSpec, type ViewerSection } from '../../views/viewer/viewer-sections';
+import {
+  obbInverseMatrix,
+  obbWireframeLines,
+  pickSemanticEntityByRay,
+  pickSemanticSubVolumeByRay,
+  type SemanticEntity,
+  type SemanticHighlightMode,
+  type SemanticObb,
+  type SemanticSubVolume,
+  type SemanticSubVolumeTarget,
+} from '../../views/gim/semantic-layer';
 import { readLocalTile } from './lcc-index';
 import { ClippingHandles } from '../../clipping-handles';
 import { buildProjectMap, worldBackdrop, mapWindow, type MapOptions } from '../../views/viewer/project-map';
@@ -15,7 +33,14 @@ import { TransformGizmoInput } from '../core/TransformGizmoInput';
 import { mountClippingLabels } from '../../views/workbench/clipping-labels';
 
 import type { ModelFile } from '../../views/viewer/local-model';
-import { VectorLayer, type SurfaceHeightSampler, type VectorProjectionStats } from '../../views/viewer/vector-layer';
+import { isLocalDirUrl, resolveLocalDirAssetUrl } from '../../views/viewer/local-stream-source';
+import {
+  VectorLayer,
+  type FrameSlopeSampler,
+  type SurfaceHeightSampler,
+  type TowerSlopeTarget,
+  type VectorProjectionStats,
+} from '../../views/viewer/vector-layer';
 import type { VectorData } from '../../views/viewer/vector-data';
 import {
   decodeOrthoDepthZ,
@@ -33,6 +58,8 @@ class Layer {
   vector?: VectorLayer;
   vectorSurface?: SurfaceHeightSampler;
   vectorSurfaceDirection?: SurfaceSampleDirection;
+  vectorFrameSlope?: FrameSlopeSampler;
+  vectorFrameSlopeOffset?: number;
   gim?: GimScene;
   points?: PointCloudMaterial;
   pointEntity?: pc.Entity;
@@ -48,16 +75,78 @@ class Layer {
 }
 
 export const renderQualities = {
+  eco: { label: '轻量', budget: 1_500_000, startLod: 2 },
   performance: { label: '性能', budget: 3_000_000, startLod: 2 },
   standard: { label: '标准', budget: 5_000_000, startLod: 0 },
+  high: { label: '高清', budget: 8_000_000, startLod: 0 },
+  fine: { label: '精细', budget: 12_000_000, startLod: 0 },
+  super: { label: '超清', budget: 20_000_000, startLod: 0 },
   ultra: { label: '极致', budget: 30_000_000, startLod: 0 },
 } as const;
 export type RenderQuality = keyof typeof renderQualities;
 
-export class GaussianViewer {
-  private quality: RenderQuality = 'standard';
+export const gaussianToneMappings = {
+  neutral: { label: 'Neutral（自然）', mode: pc.TONEMAP_NEUTRAL },
+  agx: { label: 'AgX（柔和）', mode: pc.TONEMAP_AGX },
+  filmic: { label: 'Filmic（胶片）', mode: pc.TONEMAP_FILMIC },
+  aces: { label: 'ACES（高对比）', mode: pc.TONEMAP_ACES },
+  none: { label: '原始色彩', mode: null },
+} as const;
+export type GaussianToneMapping = keyof typeof gaussianToneMappings;
 
-  private nativeResolution = true;
+export const gaussianAntiAliases = {
+  on: { label: '开启（推荐）', value: true },
+  auto: { label: '自动（按模型）', value: undefined },
+  off: { label: '关闭', value: false },
+} as const;
+export type GaussianAntiAlias = keyof typeof gaussianAntiAliases;
+
+export const viewerBackgrounds = {
+  black: { label: '纯黑（高反差）', color: [0, 0, 0] as const },
+  navy: { label: '深海蓝', color: [0.035, 0.055, 0.085] as const },
+  charcoal: { label: '深灰（中性）', color: [0.11, 0.13, 0.16] as const },
+  light: { label: '浅灰（白底）', color: [0.85, 0.88, 0.91] as const },
+} as const;
+export type ViewerBackground = keyof typeof viewerBackgrounds;
+
+export const DEFAULT_GAUSSIAN_DISPLAY = GLOBAL_GAUSSIAN_DISPLAY;
+
+export interface MeasurementPickHit {
+  layerId: number;
+  point: XYZ;
+  localPoint: XYZ;
+  source: 'gsplat' | 'gim' | 'mesh';
+  snap?: string;
+  screen: { x: number; y: number };
+}
+
+export interface MeasurementOverlayLine {
+  start: XYZ;
+  end: XYZ;
+  style?: 'distance' | 'area' | 'elevation' | 'draft';
+}
+
+export interface MeasurementOverlayPolygon {
+  vertices: XYZ[];
+  triangles: number[];
+  draft?: boolean;
+}
+
+export interface MeasurementOverlayData {
+  xray: boolean;
+  lines: MeasurementOverlayLine[];
+  polygons: MeasurementOverlayPolygon[];
+}
+
+export class GaussianViewer {
+  private quality: RenderQuality = DEFAULT_GAUSSIAN_DISPLAY.renderQuality;
+  private customBudget?: number;
+
+  private nativeResolution: boolean = DEFAULT_GAUSSIAN_DISPLAY.nativeResolution;
+
+  private get cameraFrame(): pc.CameraFrame | undefined {
+    return this.scene.cameraFrame;
+  }
 
   setNativeResolution(enabled: boolean) {
     this.nativeResolution = enabled;
@@ -66,12 +155,100 @@ export class GaussianViewer {
     app.resizeCanvas(this.viewport.clientWidth, this.viewport.clientHeight);
   }
 
-  setGaussianToneMapping(enabled: boolean) {
-    this.scene.app.scene.gsplat.useTonemap = enabled;
+  setGaussianToneMapping(mode: GaussianToneMapping | boolean) {
+    const key: GaussianToneMapping = typeof mode === 'boolean' ? (mode ? 'aces' : 'none') : mode;
+    const preset = gaussianToneMappings[key] ?? gaussianToneMappings.neutral;
+    if (preset.mode === null) {
+      this.scene.app.scene.gsplat.useTonemap = false;
+      if (this.cameraFrame) {
+        this.cameraFrame.rendering.toneMapping = pc.TONEMAP_LINEAR;
+        this.cameraFrame.update();
+      }
+      return;
+    }
+    const cam = this.scene.camera.camera;
+    if (cam) cam.toneMapping = preset.mode;
+    this.scene.app.scene.gsplat.useTonemap = true;
+    if (this.cameraFrame) {
+      this.cameraFrame.rendering.toneMapping = preset.mode;
+      this.cameraFrame.update();
+    }
+  }
+
+  setExposure(exposure: number) {
+    if (!Number.isFinite(exposure)) return;
+    this.scene.app.scene.exposure = Math.max(0.2, Math.min(2, exposure));
+  }
+
+  setGaussianAntiAlias(mode: GaussianAntiAlias) {
+    const preset = gaussianAntiAliases[mode] ?? gaussianAntiAliases.on;
+    this.scene.app.scene.gsplat.antiAlias = preset.value;
+  }
+
+  setGaussianAntiAliasFilterSize(size: number) {
+    if (!Number.isFinite(size)) return;
+    this.scene.app.scene.gsplat.antiAliasFilterSize = Math.max(0.05, Math.min(0.5, size));
+  }
+
+  setAlphaClipForward(threshold: number) {
+    if (!Number.isFinite(threshold)) return;
+    this.scene.app.scene.gsplat.alphaClipForward = Math.max(1 / 255, Math.min(0.2, threshold));
+  }
+
+  setViewerBackground(preset: ViewerBackground) {
+    const cam = this.scene.camera.camera;
+    const bg = viewerBackgrounds[preset] ?? viewerBackgrounds.navy;
+    if (cam) cam.clearColor = new pc.Color(bg.color[0], bg.color[1], bg.color[2]);
+  }
+
+  setColorGrading(params: { contrast?: number; saturation?: number; highlights?: number; shadows?: number; sharpness?: number }) {
+    const frame = this.cameraFrame;
+    if (!frame) return;
+    if (params.contrast !== undefined && Number.isFinite(params.contrast)) {
+      frame.grading.contrast = Math.max(0.5, Math.min(1.5, params.contrast));
+    }
+    if (params.saturation !== undefined && Number.isFinite(params.saturation)) {
+      frame.grading.saturation = Math.max(0, Math.min(2, params.saturation));
+    }
+    if (params.highlights !== undefined && Number.isFinite(params.highlights)) {
+      frame.colorEnhance.highlights = Math.max(-2, Math.min(2, params.highlights));
+    }
+    if (params.shadows !== undefined && Number.isFinite(params.shadows)) {
+      frame.colorEnhance.shadows = Math.max(-2, Math.min(2, params.shadows));
+    }
+    if (params.sharpness !== undefined && Number.isFinite(params.sharpness)) {
+      frame.rendering.sharpness = Math.max(0, Math.min(1, params.sharpness));
+    }
+    frame.update();
+  }
+
+  setCameraFov(fov: number) {
+    if (!Number.isFinite(fov)) return;
+    const cam = this.scene.camera.camera;
+    if (cam) cam.fov = Math.max(25, Math.min(85, fov));
+  }
+
+  setShUpdateAngle(angle: number) {
+    if (!Number.isFinite(angle)) return;
+    this.scene.app.scene.gsplat.colorUpdateAngle = Math.max(0, Math.min(45, angle));
+  }
+
+  setMinPixelSize(pixels: number) {
+    if (!Number.isFinite(pixels)) return;
+    this.scene.app.scene.gsplat.minPixelSize = Math.max(0.5, Math.min(8, pixels));
+  }
+
+  setHighPrecisionBuffer(enabled: boolean) {
+    this.scene.app.scene.gsplat.dataFormat = enabled ? pc.GSPLATDATA_LARGE : pc.GSPLATDATA_COMPACT;
+  }
+
+  setRadialSorting(enabled: boolean) {
+    this.scene.app.scene.gsplat.radialSorting = enabled;
   }
 
   setRenderQuality(quality: RenderQuality) {
     this.quality = quality;
+    this.customBudget = undefined;
     const splats = this.scene.app.scene.gsplat;
     splats.splatBudgetMode = quality === 'ultra' ? pc.GSPLAT_BUDGET_TARGET : pc.GSPLAT_BUDGET_LIMIT;
     splats.splatBudget = renderQualities[quality].budget;
@@ -80,9 +257,70 @@ export class GaussianViewer {
       if (layer.environment?.gsplat) layer.environment.gsplat.lodRangeMin = renderQualities[quality].startLod;
     }
   }
+  private effectiveStartLod(): number {
+    if (this.customBudget !== undefined) {
+      return this.customBudget <= 3_000_000 ? 2 : 0;
+    }
+    return renderQualities[this.quality].startLod;
+  }
+  setSplatBudget(budget: number, isMaxTier = false) {
+    if (!Number.isFinite(budget) || budget <= 0) return;
+    const clamped = Math.round(Math.max(500_000, Math.min(80_000_000, budget)));
+    this.customBudget = clamped;
+    const startLod = this.effectiveStartLod();
+    const splats = this.scene.app.scene.gsplat;
+    splats.splatBudgetMode = isMaxTier ? pc.GSPLAT_BUDGET_TARGET : pc.GSPLAT_BUDGET_LIMIT;
+    splats.splatBudget = clamped;
+    splats.dirty = true;
+    for (const layer of this.layers.values()) {
+      if (layer.model?.gsplat) layer.model.gsplat.lodRangeMin = startLod;
+      if (layer.environment?.gsplat) layer.environment.gsplat.lodRangeMin = startLod;
+    }
+  }
+  getSplatBudget() {
+    return this.customBudget ?? renderQualities[this.quality].budget;
+  }
+  detectHardwareBudgetLimit(): { gpu: string; maxTextureSize: number; recommendedMaxMillion: number } {
+    const dev = this.scene.app.graphicsDevice as unknown as {
+      gl?: WebGL2RenderingContext | WebGLRenderingContext;
+      maxTextureSize?: number;
+      unmaskedRenderer?: string;
+    };
+    const gl = dev?.gl;
+    const maxTex = dev?.maxTextureSize ?? (gl ? Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) : 8192);
+    let gpu = dev?.unmaskedRenderer || '';
+    if (!gpu && gl) {
+      const ext = gl.getExtension('WEBGL_debug_renderer_info');
+      if (ext) gpu = String(gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) || '');
+    }
+    const upper = gpu.toUpperCase();
+    let recommended = 1500;
+    if (/RTX\s*(4090|4080|5090|5080|3090|A6000|A5000|6000)|RX\s*(7900|9070)/.test(upper)) {
+      recommended = 3000;
+    } else if (/RTX\s*(4070|4060|3080|3070|3060|5070|5060|A4000)|RX\s*(7800|7700|6800|6900)/.test(upper)) {
+      recommended = 2000;
+    } else if (/APPLE\s*M[2-9]|RTX\s*20|GTX\s*16|GTX\s*1080|RX\s*66/.test(upper)) {
+      recommended = 1200;
+    } else if (/INTEL|UHD|IRIS|VEGA|SWIFT|ANGLE.*BASIC/.test(upper) || maxTex <= 4096) {
+      recommended = 600;
+    }
+    return { gpu: gpu || '未知 GPU（浏览器已隐藏渲染器信息）', maxTextureSize: maxTex, recommendedMaxMillion: recommended };
+  }
 
   private scene: RegistrationApplication;
   private readonly vectorOverlay: pc.Layer;
+  private readonly measurementOverlay: pc.Layer;
+  private measurementLines: {
+    distance: pc.Vec3[];
+    area: pc.Vec3[];
+    elevation: pc.Vec3[];
+    draft: pc.Vec3[];
+  } = { distance: [], area: [], elevation: [], draft: [] };
+  private measurementXray = true;
+  private measurementMeshRoot?: pc.Entity;
+  private measurementMeshEntities: pc.Entity[] = [];
+  private measurementAreaMat?: pc.StandardMaterial;
+  private measurementDraftMat?: pc.StandardMaterial;
   private camera?: ViewportCameraController;
   private navigation?: SceneNavigationController;
   private panPicker?: pc.Picker;
@@ -161,6 +399,10 @@ export class GaussianViewer {
   private framedModel = false;
   showGrid = true;
   showAxes = true;
+  private vectorLabelMaxDist = 400;
+  private occlusionPicker?: pc.Picker;
+  private occlusionPickerSize = { w: 0, h: 0 };
+  private samplingDepthSurface = false;
   private gridLines: pc.Vec3[] = [];
   private axes: pc.Vec3[] = [];
   private gizmo?: pc.TranslateGizmo | pc.RotateGizmo | pc.ScaleGizmo;
@@ -177,7 +419,7 @@ export class GaussianViewer {
   private alignProject?: (screens: { source?: { x: number; y: number }; target?: { x: number; y: number } }[]) => void;
   private lastAlignKey = '';
   private navigationScale = 1;
-  private userSpeedFactor = 1;
+  private userSpeedFactor = getGlobalNavSpeed();
   private pendingWheelDelta = 0;
   private depthPicker?: pc.Picker;
   private depthProbing = false;
@@ -185,6 +427,14 @@ export class GaussianViewer {
   private lastLookAt = 0;
   private targetMeasuredDistance?: number;
   private smoothedDistance?: number;
+  private readonly clickMoveAnim = new ClickMoveAnimation();
+  private readonly clickMoveEffect = new ClickMoveEffect();
+  private readonly clickMoveRenderer: ClickMoveEffectRenderer;
+  private clickMoveGeneration = 0;
+  private cancelClickMove() {
+    this.clickMoveGeneration++;
+    this.clickMoveAnim.cancel();
+  }
   private get effectiveScale() {
     return this.navigationScale * this.userSpeedFactor;
   }
@@ -259,6 +509,14 @@ export class GaussianViewer {
   private inputs = new AbortController();
   private boxChanged?: (value: TransformParameters) => void;
   private sceneSections: ViewerSection[] = [];
+  private semanticEntities: SemanticEntity[] = [];
+  private semanticSubTargets: SemanticSubVolumeTarget[] = [];
+  private semanticLinesNormal: pc.Vec3[] = [];
+  private semanticLinesHover: pc.Vec3[] = [];
+  private semanticLinesSelected: pc.Vec3[] = [];
+  private semanticLinesPreview: pc.Vec3[] = [];
+  private semanticHighlight?: SemanticHighlightSpec;
+  private semanticHighlightKey = '';
   private sceneLines: pc.Vec3[] = [];
   private axisLayer?: number;
   private hoveredPlane?: ViewerSection;
@@ -367,12 +625,16 @@ export class GaussianViewer {
     app.scene.gsplat.alphaClip = 0.05;
     this.vectorOverlay = new pc.Layer({name:'Vector overlay'});
     app.scene.layers.pushTransparent(this.vectorOverlay);
+    this.measurementOverlay = new pc.Layer({name:'Measurement overlay'});
+    app.scene.layers.pushTransparent(this.measurementOverlay);
     const cameraComponent = this.scene.camera.camera!;
-    cameraComponent.layers = [...cameraComponent.layers, this.vectorOverlay.id];
+    cameraComponent.layers = [...cameraComponent.layers, this.vectorOverlay.id, this.measurementOverlay.id];
+    this.cameraFrame?.update();
     this.boxNode = new pc.Entity('Viewer clip box', app);
     app.root.addChild(this.boxNode);
     this.annotationNode = new pc.Entity('Viewer annotation point', app);
     app.root.addChild(this.annotationNode);
+    this.clickMoveRenderer = new ClickMoveEffectRenderer(app, this.measurementOverlay);
     this.labels = mountClippingLabels(viewport);
     const events = { signal: this.inputs.signal, capture: true };
     canvas.addEventListener('pointerdown', e => {
@@ -417,7 +679,8 @@ export class GaussianViewer {
         if (this.planeDrag?.pointer===e.pointerId) this.endPlaneDrag();
         else this.handles?.pointerUp(e);
       }, events);
-    app.loader.getHandler('gsplat')!.addParser({
+    const gsplatHandler = app.loader.getHandler('gsplat')!;
+    gsplatHandler.addParser({
       canParse: (context) => context.ext === 'lcctile',
       load: async (url, callback) => {
         try {
@@ -430,18 +693,47 @@ export class GaussianViewer {
         }
       },
     });
-    app.scene.gsplat.splatBudgetMode = pc.GSPLAT_BUDGET_LIMIT;
-    this.setRenderQuality(this.quality);
-    this.setGaussianToneMapping(false);
-    this.setNativeResolution(true);
+    gsplatHandler.addParser({
+      canParse: (context) => isLocalDirUrl(context.url),
+      load: (url, callback, asset) => {
+        const raw = typeof url === 'string' ? url : url.load;
+        void resolveLocalDirAssetUrl(raw)
+          .then((blobUrl) => {
+            if (this.closed) {
+              callback('视口已关闭');
+              return;
+            }
+            gsplatHandler.load({ load: blobUrl, original: blobUrl }, callback, asset);
+          })
+          .catch((error) => callback(String(error)));
+      },
+    });
+    this.setSplatBudget(getGlobalSplatBudget().budgetMillion * 10_000, getGlobalSplatBudget().budgetMillion >= getGlobalSplatBudget().maxMillion);
+    this.setNativeResolution(this.nativeResolution);
     const gridColor = new pc.Color(0.19, 0.25, 0.31);
     const boxColor = new pc.Color(0.2, 0.9, 1);
+    const semanticNormalColor = new pc.Color(0.28, 0.72, 0.95, 0.65);
+    const semanticSelectedColor = new pc.Color(0.05, 0.98, 1.0, 1.0);
+    const semanticPreviewColor = new pc.Color(0.25, 0.98, 0.58, 1.0);
+    const measureDistanceColor = new pc.Color(0.32, 0.78, 0.94, 1.0);
+    const measureAreaColor = new pc.Color(0.32, 0.78, 0.94, 1.0);
+    const measureElevationColor = new pc.Color(0.32, 0.78, 0.94, 1.0);
+    const measureDraftColor = new pc.Color(0.94, 0.96, 0.99, 1.0);
     const axisColors = [pc.Color.RED, pc.Color.RED, pc.Color.GREEN, pc.Color.GREEN, pc.Color.BLUE, pc.Color.BLUE];
     app.on('update', () => {
       if (this.showGrid) app.drawLines(this.gridLines, gridColor);
       if (this.showAxes) app.drawLines(this.axes, axisColors, false);
       for (const layer of this.layers.values()) if (layer.root.enabled && layer.lines.length) app.drawLines(layer.lines, boxColor, false);
       if (this.sceneLines.length) app.drawLines(this.sceneLines, boxColor, false);
+      if (this.semanticLinesNormal.length) app.drawLines(this.semanticLinesNormal, semanticNormalColor, false);
+      if (this.semanticLinesHover.length) app.drawLines(this.semanticLinesHover, pc.Color.YELLOW, false);
+      if (this.semanticLinesSelected.length) app.drawLines(this.semanticLinesSelected, semanticSelectedColor, false);
+      if (this.semanticLinesPreview.length) app.drawLines(this.semanticLinesPreview, semanticPreviewColor, false);
+      const measureDepthTest = !this.measurementXray;
+      if (this.measurementLines.distance.length) app.drawLines(this.measurementLines.distance, measureDistanceColor, measureDepthTest);
+      if (this.measurementLines.area.length) app.drawLines(this.measurementLines.area, measureAreaColor, measureDepthTest);
+      if (this.measurementLines.elevation.length) app.drawLines(this.measurementLines.elevation, measureElevationColor, measureDepthTest);
+      if (this.measurementLines.draft.length) app.drawLines(this.measurementLines.draft, measureDraftColor, measureDepthTest);
       const drawPlanes = (sections: ViewerSection[]) => {
         for (const rule of sections) {
           if (rule.axis !== 'box' && rule.boundary)
@@ -479,6 +771,14 @@ export class GaussianViewer {
     let elapsed = 0;
     app.on('update', (dt: number) => {
       this.navigation?.step(dt);
+      this.clickMoveEffect.update(dt);
+      this.clickMoveRenderer.sync(this.clickMoveEffect.getSnapshots());
+      const clickMoveStep = this.clickMoveAnim.step(dt);
+      if (clickMoveStep && this.camera) {
+        this.camera.setFocus(clickMoveStep.target, clickMoveStep.distance);
+        this.smoothedDistance = this.camera.navigationDistance;
+        this.targetMeasuredDistance = undefined;
+      }
       if (this.targetMeasuredDistance !== undefined && this.camera) {
         const cur = this.smoothedDistance ?? this.camera.navigationDistance;
         const next = stepLogDistance(cur, this.targetMeasuredDistance, dt);
@@ -512,11 +812,48 @@ export class GaussianViewer {
       if (this.nativeResolution && app.graphicsDevice.maxPixelRatio !== window.devicePixelRatio) this.setNativeResolution(true);
       stats(`${app.stats.frame.fps} FPS · 本帧高斯 ${app.stats.frame.gsplats.toLocaleString()}`);
     });
+    app.on('prerender', () => this.updateGaussianDepthOcclusion());
+  }
+
+  private updateGaussianDepthOcclusion() {
+    if (this.closed || this.samplingDepthSurface) return;
+    let needsOcclusion = false;
+    for (const layer of this.layers.values()) {
+      if (layer.root.enabled && layer.vector?.wantsDepthOcclusion) {
+        needsOcclusion = true;
+        break;
+      }
+    }
+    if (!needsOcclusion || !this.hasVisibleGaussianModels()) {
+      for (const layer of this.layers.values()) layer.vector?.setGaussianDepthMap(undefined);
+      return;
+    }
+    const app = this.scene.app;
+    const cam = this.scene.camera.camera;
+    const world = app.scene.layers.getLayerById(pc.LAYERID_WORLD);
+    if (!cam || !world) return;
+    const w = Math.max(256, Math.round(app.graphicsDevice.width * 0.5));
+    const h = Math.max(144, Math.round(app.graphicsDevice.height * 0.5));
+    if (!this.occlusionPicker || this.occlusionPickerSize.w !== w || this.occlusionPickerSize.h !== h) {
+      this.occlusionPicker?.destroy();
+      this.occlusionPicker = new pc.Picker(app, w, h, true);
+      this.occlusionPickerSize = { w, h };
+    }
+    this.occlusionPicker.prepare(cam, app.scene, [world]);
+    const depthTex =
+      (this.occlusionPicker as unknown as { depthBuffer?: pc.Texture | null }).depthBuffer ?? undefined;
+    if (depthTex) {
+      depthTex.minFilter = pc.FILTER_NEAREST;
+      depthTex.magFilter = pc.FILTER_NEAREST;
+    }
+    for (const layer of this.layers.values()) {
+      layer.vector?.setGaussianDepthMap(depthTex);
+    }
   }
 
   private groundHeight=(lon:number,lat:number)=>this.map?.entity.enabled ? this.map.groundHeight(lon,lat) : 0;
   private updateVectorHeights() {
-    for(const layer of this.layers.values()) if(layer.vector?.usesTerrain) layer.vector.rebuild(this.groundHeight, undefined, layer.vectorSurface);
+    for(const layer of this.layers.values()) if(layer.vector?.usesTerrain) layer.vector.rebuild(this.groundHeight, undefined, layer.vectorSurface, layer.vectorFrameSlope);
   }
   private hasVisibleGaussianModels(): boolean {
     for (const layer of this.layers.values()) {
@@ -593,6 +930,7 @@ export class GaussianViewer {
 
     const picker = new pc.Picker(app, size, size, true);
     let depthPixels: Uint8Array | undefined;
+    this.samplingDepthSurface = true;
     try {
       try {
         hideTemporarily(this.map?.entity);
@@ -644,6 +982,7 @@ export class GaussianViewer {
       console.warn('高斯表面深度采样失败，回退默认高度：', error);
       return undefined;
     } finally {
+      this.samplingDepthSurface = false;
       picker.destroy();
     }
 
@@ -692,24 +1031,193 @@ export class GaussianViewer {
       return samples[idx];
     };
   }
+  private async sampleTowerSlopeSurfaces(targets: TowerSlopeTarget[]): Promise<FrameSlopeSampler | undefined> {
+    if (this.closed || !targets.length || !this.hasVisibleGaussianModels()) return undefined;
+    const gaussianBounds = new pc.BoundingBox();
+    const tmpBounds = new pc.BoundingBox();
+    let hasGaussianBounds = false;
+    for (const layer of this.layers.values()) {
+      if (!layer.root.enabled || !layer.bounds) continue;
+      if (!layer.model?.gsplat && !(layer.environmentVisible && layer.environment?.gsplat)) continue;
+      tmpBounds.setFromTransformedAabb(layer.bounds, layer.root.getWorldTransform());
+      if (!hasGaussianBounds) {
+        gaussianBounds.copy(tmpBounds);
+        hasGaussianBounds = true;
+      } else {
+        gaussianBounds.add(tmpBounds);
+      }
+    }
+    if (!hasGaussianBounds) return undefined;
+
+    const gMin = gaussianBounds.getMin();
+    const gMax = gaussianBounds.getMax();
+    const halfSpan = 28;
+    const inRange = targets.filter(
+      (t) =>
+        t.x >= gMin.x - halfSpan &&
+        t.x <= gMax.x + halfSpan &&
+        t.y >= gMin.y - halfSpan &&
+        t.y <= gMax.y + halfSpan,
+    );
+    if (!inRange.length) return undefined;
+
+    const app = this.scene.app;
+    const world = app.scene.layers.getLayerById(pc.LAYERID_WORLD);
+    const activeCam = this.scene.camera.camera;
+    if (!world || !activeCam) return undefined;
+
+    const camNode = activeCam.entity;
+    const savedPos = camNode.getPosition().clone();
+    const savedRot = camNode.getRotation().clone();
+    const savedProjection = activeCam.projection;
+    const savedOrthoHeight = activeCam.orthoHeight;
+    const savedNearClip = activeCam.nearClip;
+    const savedFarClip = activeCam.farClip;
+    const savedAspectRatio = activeCam.aspectRatio;
+    const savedAspectRatioMode = activeCam.aspectRatioMode;
+
+    const hiddenEntities: pc.Entity[] = [];
+    const hideTemporarily = (entity?: pc.Entity) => {
+      if (entity && entity.enabled) {
+        entity.enabled = false;
+        hiddenEntities.push(entity);
+      }
+    };
+
+    const size = 256;
+    const nearClip = 0.1;
+    const upWindow = 2.0;
+    const downWindow = 2.0;
+    const farClip = upWindow + downWindow + nearClip;
+    const flipY = Boolean((app.graphicsDevice as unknown as { isWebGL2?: boolean }).isWebGL2);
+    const scratchBuf = new ArrayBuffer(4);
+    const int32View = new Uint32Array(scratchBuf);
+    const floatView = new Float32Array(scratchBuf);
+    const samplers = new Map<string, (x: number, y: number) => number | undefined>();
+    const picker = new pc.Picker(app, size, size, true);
+    this.samplingDepthSurface = true;
+
+    try {
+      hideTemporarily(this.map?.entity);
+      for (const layer of this.layers.values()) {
+        if (layer.gim || layer.pointEntity || layer.copc) {
+          if (!layer.model?.gsplat && !layer.environment?.gsplat) hideTemporarily(layer.root);
+        }
+      }
+      activeCam.projection = pc.PROJECTION_ORTHOGRAPHIC;
+      activeCam.orthoHeight = halfSpan;
+      activeCam.nearClip = nearClip;
+      activeCam.farClip = farClip;
+      activeCam.aspectRatio = 1;
+      activeCam.aspectRatioMode = pc.ASPECT_MANUAL;
+
+      for (const target of inRange) {
+        if (this.closed) break;
+        const cameraZ = target.z + upWindow + nearClip;
+        camNode.setPosition(target.x, target.y, cameraZ);
+        camNode.lookAt(target.x, target.y, target.z - downWindow, 0, 1, 0);
+        camNode.getWorldTransform();
+        picker.prepare(activeCam, app.scene, [world]);
+
+        const internal = picker as unknown as {
+          depthBuffer?: pc.Texture | null;
+          renderTargetDepth?: pc.RenderTarget | null;
+        };
+        if (!internal.depthBuffer || !internal.renderTargetDepth) continue;
+        const raw = await internal.depthBuffer.read(0, 0, size, size, {
+          immediate: true,
+          renderTarget: internal.renderTargetDepth,
+        });
+        const depthPixels =
+          raw instanceof Uint8Array
+            ? raw
+            : ArrayBuffer.isView(raw)
+              ? new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength)
+              : undefined;
+        if (!depthPixels || depthPixels.length < size * size * 4) continue;
+
+        const copy = new Uint8Array(depthPixels);
+        const cx = target.x;
+        const cy = target.y;
+        const decodeZ = (px: number, py: number): number | undefined => {
+          if (px < 0 || py < 0 || px >= size || py >= size) return undefined;
+          const row = flipY ? size - 1 - py : py;
+          const idx = (row * size + px) * 4;
+          const intBits = (
+            (copy[idx] << 24) |
+            (copy[idx + 1] << 16) |
+            (copy[idx + 2] << 8) |
+            copy[idx + 3]
+          ) >>> 0;
+          if (intBits === 0xffffffff) return undefined;
+          int32View[0] = intBits;
+          const linearDepth = floatView[0];
+          if (!Number.isFinite(linearDepth) || linearDepth <= 0.002 || linearDepth > 1) return undefined;
+          return decodeOrthoDepthZ(linearDepth, cameraZ, nearClip, farClip, 'top-down');
+        };
+
+        samplers.set(target.towerId, (x: number, y: number) => {
+          const [u, v] = orthoPointToUV(x, y, cx, cy, halfSpan, 'top-down');
+          if (u < 0 || u >= 1 || v < 0 || v >= 1) return undefined;
+          const px = Math.floor(u * size);
+          const py = Math.floor(v * size);
+          const samples: number[] = [];
+          for (let dy = -1; dy <= 1; dy++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              const z = decodeZ(px + dx, py + dy);
+              if (z !== undefined) samples.push(z);
+            }
+          }
+          if (!samples.length) return undefined;
+          if (samples.length === 1) return samples[0];
+          samples.sort((a, b) => a - b);
+          return samples[Math.floor((samples.length - 1) * 0.3)];
+        });
+      }
+    } catch (error) {
+      console.warn('塔基局部坡面采样失败：', error);
+    } finally {
+      activeCam.projection = savedProjection;
+      activeCam.orthoHeight = savedOrthoHeight;
+      activeCam.nearClip = savedNearClip;
+      activeCam.farClip = savedFarClip;
+      activeCam.aspectRatio = savedAspectRatio;
+      activeCam.aspectRatioMode = savedAspectRatioMode;
+      camNode.setPosition(savedPos);
+      camNode.setRotation(savedRot);
+      camNode.getWorldTransform();
+      for (const entity of hiddenEntities) entity.enabled = true;
+      this.samplingDepthSurface = false;
+      picker.destroy();
+    }
+
+    if (!samplers.size) return undefined;
+    return (towerId: string, x: number, y: number) => samplers.get(towerId)?.(x, y);
+  }
   async addVector(id:number, data:VectorData, base:GeoOrigin, options?:Partial<VectorDisplayOptions>): Promise<VectorProjectionStats> {
-    const vector=new VectorLayer(this.scene.app,data,base,options);
+    const vector=new VectorLayer(this.scene.app,data,base,{ ...options, labelMaxDist: options?.labelMaxDist ?? this.vectorLabelMaxDist });
     vector.setRenderLayer(this.vectorOverlay.id);
     try {
       await vector.loadIcons();
       if(this.closed) throw Error('视口已关闭');
       let surface: SurfaceHeightSampler | undefined;
+      let frameSlope: FrameSlopeSampler | undefined;
       const direction = surfaceSampleDirection(vector.displayOptions.projectionMode);
       if (vector.displayOptions.projectToGaussian && this.hasVisibleGaussianModels()) {
         surface = await this.sampleGaussianSurface(vector.getSamplePointsXY(), direction);
         if (this.closed) throw Error('视口已关闭');
+      } else if (vector.displayOptions.clampFrameToSlope && this.hasVisibleGaussianModels()) {
+        frameSlope = await this.sampleTowerSlopeSurfaces(vector.getTowerSlopeTargets(this.groundHeight));
+        if (this.closed) throw Error('视口已关闭');
       }
-      vector.rebuild(this.groundHeight, undefined, surface);
+      vector.rebuild(this.groundHeight, undefined, surface, frameSlope);
       const layer=new Layer();
       this.scene.camera.camera!.farClip=Math.max(this.scene.camera.camera!.farClip,vector.bounds.halfExtents.length()*50);
       layer.vector=vector;
       layer.vectorSurface=surface;
       layer.vectorSurfaceDirection=surface ? direction : undefined;
+      layer.vectorFrameSlope=frameSlope;
+      layer.vectorFrameSlopeOffset=frameSlope ? (vector.displayOptions.heightOffset || 0) : undefined;
       layer.bounds=vector.bounds;
       layer.root.addChild(vector.root);
       this.scene.app.root.addChild(layer.root);
@@ -722,9 +1230,12 @@ export class GaussianViewer {
     if (!layer?.vector) return undefined;
     const prevProject = layer.vector.displayOptions.projectToGaussian;
     const prevDirection = layer.vectorSurfaceDirection;
+    const prevClampSlope = Boolean(layer.vector.displayOptions.clampFrameToSlope);
     layer.vector.setOptions(options);
     const nextProject = layer.vector.displayOptions.projectToGaussian;
     const nextDirection = surfaceSampleDirection(layer.vector.displayOptions.projectionMode);
+    const nextClampSlope = Boolean(!nextProject && layer.vector.displayOptions.clampFrameToSlope);
+    const nextOffset = layer.vector.displayOptions.heightOffset || 0;
     if (!nextProject) {
       layer.vectorSurface = undefined;
       layer.vectorSurfaceDirection = undefined;
@@ -733,7 +1244,20 @@ export class GaussianViewer {
       if (this.closed || this.layers.get(id) !== layer) return undefined;
       layer.vectorSurfaceDirection = layer.vectorSurface ? nextDirection : undefined;
     }
-    layer.vector.rebuild(this.groundHeight, undefined, layer.vectorSurface);
+    if (!nextClampSlope) {
+      layer.vectorFrameSlope = undefined;
+      layer.vectorFrameSlopeOffset = undefined;
+    } else if (
+      resampleSurface ||
+      !prevClampSlope ||
+      !layer.vectorFrameSlope ||
+      layer.vectorFrameSlopeOffset !== nextOffset
+    ) {
+      layer.vectorFrameSlope = await this.sampleTowerSlopeSurfaces(layer.vector.getTowerSlopeTargets(this.groundHeight));
+      if (this.closed || this.layers.get(id) !== layer) return undefined;
+      layer.vectorFrameSlopeOffset = layer.vectorFrameSlope ? nextOffset : undefined;
+    }
+    layer.vector.rebuild(this.groundHeight, undefined, layer.vectorSurface, layer.vectorFrameSlope);
     layer.bounds = layer.vector.bounds;
     return layer.vector.projectionStats;
   }
@@ -749,6 +1273,7 @@ export class GaussianViewer {
     const mergedOptions: Partial<VectorDisplayOptions> = {
       ...existing.vector.displayOptions,
       ...options,
+      labelMaxDist: options?.labelMaxDist ?? this.vectorLabelMaxDist,
     };
     const nextVector = new VectorLayer(this.scene.app, data, base, mergedOptions);
     nextVector.setRenderLayer(this.vectorOverlay.id);
@@ -759,6 +1284,7 @@ export class GaussianViewer {
         return undefined;
       }
       let surface: SurfaceHeightSampler | undefined;
+      let frameSlope: FrameSlopeSampler | undefined;
       const direction = surfaceSampleDirection(nextVector.displayOptions.projectionMode);
       if (nextVector.displayOptions.projectToGaussian && this.hasVisibleGaussianModels()) {
         surface = await this.sampleGaussianSurface(nextVector.getSamplePointsXY(), direction);
@@ -766,12 +1292,20 @@ export class GaussianViewer {
           nextVector.destroy();
           return undefined;
         }
+      } else if (nextVector.displayOptions.clampFrameToSlope && this.hasVisibleGaussianModels()) {
+        frameSlope = await this.sampleTowerSlopeSurfaces(nextVector.getTowerSlopeTargets(this.groundHeight));
+        if (this.closed || this.layers.get(id) !== existing) {
+          nextVector.destroy();
+          return undefined;
+        }
       }
-      nextVector.rebuild(this.groundHeight, undefined, surface);
+      nextVector.rebuild(this.groundHeight, undefined, surface, frameSlope);
       existing.vector.destroy();
       existing.vector = nextVector;
       existing.vectorSurface = surface;
       existing.vectorSurfaceDirection = surface ? direction : undefined;
+      existing.vectorFrameSlope = frameSlope;
+      existing.vectorFrameSlopeOffset = frameSlope ? (nextVector.displayOptions.heightOffset || 0) : undefined;
       existing.bounds = nextVector.bounds;
       existing.root.addChild(nextVector.root);
       existing.root.enabled = prevEnabled;
@@ -779,6 +1313,12 @@ export class GaussianViewer {
     } catch (error) {
       nextVector.destroy();
       throw error;
+    }
+  }
+  setVectorLabelMaxDist(maxDist: number) {
+    this.vectorLabelMaxDist = maxDist;
+    for (const layer of this.layers.values()) {
+      layer.vector?.setLabelMaxDist(maxDist);
     }
   }
   getVectorTowers(id: number): { isTowerList: boolean; items: TowerGroupInfo[] } {
@@ -951,9 +1491,13 @@ export class GaussianViewer {
       const span = Math.max(0.1, bounds.halfExtents.length() * 2);
       if (!Number.isFinite(span)) throw new Error('无效的模型范围');
       const model = new pc.Entity();
-      model.addComponent('gsplat', { asset, lodRangeMin: renderQualities[this.quality].startLod });
+      model.addComponent('gsplat', { asset, lodRangeMin: this.effectiveStartLod() });
       layer.root.addChild(model);
-      if (resource.octree) model.gsplat!.lodBaseDistance = Math.max(0.1, span / 16);
+      if (resource.octree) {
+        model.gsplat!.lodBaseDistance = Math.max(0.1, span / 16);
+        this.scene.app.scene.gsplat.splatBudget = this.getSplatBudget();
+        this.scene.app.scene.gsplat.dirty = true;
+      }
       layer.asset = asset;
       layer.bounds = bounds;
       layer.model = model;
@@ -1049,7 +1593,7 @@ export class GaussianViewer {
       });
       if (this.closed || this.layers.get(id)!==layer) return;
       const node=new pc.Entity('环境');
-      node.addComponent('gsplat',{asset, lodRangeMin: renderQualities[this.quality].startLod});
+      node.addComponent('gsplat',{asset, lodRangeMin: this.effectiveStartLod()});
       layer.root.addChild(node);
       layer.environment=node;
       layer.environmentAsset=asset;
@@ -1148,8 +1692,9 @@ export class GaussianViewer {
     this.handles?.destroy();
     this.handles = undefined;
   }
-  boxTool(changed: (value: TransformParameters) => void) {
+  boxTool(changed: (value: TransformParameters) => void, reset = false) {
     this.boxChanged = changed;
+    if (reset) this.clearFaceHandles();
     if (this.handles) return;
     this.attachGizmo(this.boxNode, 'move', () => this.publishBox());
     const translate = this.gizmo as pc.TranslateGizmo;
@@ -1195,6 +1740,142 @@ export class GaussianViewer {
     this.camera.frame({ min: bounds.getMin(), max: bounds.getMax() });
     this.camera.setViewDirection(new pc.Vec3(0, -1, 1));
   }
+  focusBounds(min: [number, number, number], max: [number, number, number]) {
+    if (!this.camera) return;
+    this.camera.frame({ min: new pc.Vec3(...min), max: new pc.Vec3(...max) });
+  }
+  getLayerWorldMatrixRowMajor(id: number): number[][] | undefined {
+    const layer = this.layers.get(id);
+    if (!layer) return undefined;
+    const d = layer.root.getWorldTransform().data;
+    // PlayCanvas Mat4 is column-major (d[col*4 + row]); convert storage layout to 4x4 row-major without transposing geometry.
+    return [
+      [d[0], d[4], d[8], d[12]],
+      [d[1], d[5], d[9], d[13]],
+      [d[2], d[6], d[10], d[14]],
+      [d[3], d[7], d[11], d[15]],
+    ];
+  }
+  setSemanticOverlay(
+    entities: SemanticEntity[],
+    selectedId?: number,
+    hoveredId?: number,
+    mode: SemanticHighlightMode = 'highlight',
+    subObbs: SemanticObb[] = [],
+    highlightObbsOverride?: SemanticObb[],
+    highlightKeyOverride?: string,
+    subTargets: SemanticSubVolumeTarget[] = [],
+    activeSubName?: string,
+  ) {
+    this.semanticEntities = entities;
+    this.semanticSubTargets = subTargets;
+    const normal: pc.Vec3[] = [];
+    const hover: pc.Vec3[] = [];
+    const selected: pc.Vec3[] = [];
+    let selectedEntity: SemanticEntity | undefined;
+    for (const ent of entities) {
+      if (ent.label_id === selectedId) {
+        selectedEntity = ent;
+        const bucket = activeSubName ? normal : selected;
+        for (const obb of ent.obbs) bucket.push(...obbWireframeLines(obb));
+      } else if (ent.label_id === hoveredId) {
+        for (const obb of ent.obbs) hover.push(...obbWireframeLines(obb));
+      } else {
+        for (const obb of ent.obbs) normal.push(...obbWireframeLines(obb));
+      }
+    }
+    if (subTargets.length) {
+      for (const target of subTargets) {
+        const isSelectedSub = target.entity.label_id === selectedId
+          && (!activeSubName || target.subVolume.name === activeSubName);
+        if (isSelectedSub) {
+          selected.push(...obbWireframeLines(target.subVolume.obb));
+        } else if (target.entity.label_id === hoveredId) {
+          hover.push(...obbWireframeLines(target.subVolume.obb));
+        } else {
+          normal.push(...obbWireframeLines(target.subVolume.obb));
+        }
+      }
+    } else {
+      for (const obb of subObbs) normal.push(...obbWireframeLines(obb));
+    }
+    this.semanticLinesNormal = normal;
+    this.semanticLinesHover = hover;
+    this.semanticLinesSelected = selected;
+    const targetObbs = highlightObbsOverride?.length ? highlightObbsOverride : selectedEntity?.obbs;
+    const nextHighlightKey = targetObbs?.length && mode !== 'none'
+      ? `${highlightKeyOverride ?? selectedEntity?.label_id ?? 'custom'}:${mode}`
+      : '';
+    if (nextHighlightKey !== this.semanticHighlightKey) {
+      this.semanticHighlightKey = nextHighlightKey;
+      if (targetObbs?.length && mode !== 'none') {
+        this.semanticHighlight = {
+          matrices: targetObbs.slice(0, 16).map(obb => obbInverseMatrix(obb).data),
+          mode,
+        };
+      } else {
+        this.semanticHighlight = undefined;
+      }
+      this.refreshSections();
+    }
+  }
+  pickSemanticEntity(clientX: number, clientY: number): SemanticEntity | undefined {
+    return this.pickSemanticTarget(clientX, clientY)?.entity;
+  }
+  pickSemanticTarget(clientX: number, clientY: number): { entity: SemanticEntity; subVolume?: SemanticSubVolume } | undefined {
+    if (!this.semanticEntities.length && !this.semanticSubTargets.length) return undefined;
+    const cam = this.scene.camera.camera;
+    if (!cam) return undefined;
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return undefined;
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
+    const from = cam.screenToWorld(x, y, cam.nearClip);
+    const to = cam.screenToWorld(x, y, cam.farClip);
+    const ray = new pc.Ray(from, to.sub(from).normalize());
+    if (this.semanticSubTargets.length) {
+      const subHit = pickSemanticSubVolumeByRay(ray, this.semanticSubTargets);
+      if (subHit) return { entity: subHit.entity, subVolume: subHit.subVolume };
+    }
+    const entHit = pickSemanticEntityByRay(ray, this.semanticEntities);
+    return entHit ? { entity: entHit.entity } : undefined;
+  }
+  setSemanticPreviewObb(obb?: SemanticObb, guideSegment?: [XYZ, XYZ]) {
+    const lines: pc.Vec3[] = [];
+    if (obb) lines.push(...obbWireframeLines(obb));
+    if (guideSegment) {
+      lines.push(new pc.Vec3(...guideSegment[0]), new pc.Vec3(...guideSegment[1]));
+    }
+    this.semanticLinesPreview = lines;
+  }
+  rayPlaneIntersect(clientX: number, clientY: number, planeOrigin: XYZ, planeNormal: XYZ): XYZ | undefined {
+    if (this.closed || !this.camera) return undefined;
+    const ray = this.camera.pointerRay(clientX, clientY);
+    const n = new pc.Vec3(...planeNormal);
+    const denom = ray.direction.dot(n);
+    if (Math.abs(denom) < 1e-6) return undefined;
+    const diff = new pc.Vec3(...planeOrigin).sub(ray.origin);
+    const t = diff.dot(n) / denom;
+    if (t < 0 || !Number.isFinite(t)) return undefined;
+    const hit = ray.origin.clone().add(ray.direction.clone().mulScalar(t));
+    return [hit.x, hit.y, hit.z];
+  }
+  rayCameraFacingPlane(clientX: number, clientY: number, planeOrigin: XYZ, horizontalOnly = false): XYZ | undefined {
+    if (this.closed || !this.camera) return undefined;
+    const camForward = this.scene.camera.forward.clone();
+    if (horizontalOnly) {
+      camForward.z = 0;
+      if (camForward.lengthSq() < 1e-6) camForward.set(1, 0, 0);
+    }
+    camForward.normalize();
+    return this.rayPlaneIntersect(clientX, clientY, planeOrigin, [camForward.x, camForward.y, camForward.z]);
+  }
+  projectWorldPoint(point: XYZ): { x: number; y: number } | undefined {
+    if (this.closed || !this.scene.camera.camera) return undefined;
+    const screen = this.scene.camera.camera.worldToScreen(new pc.Vec3(...point));
+    if (screen.z < 0) return undefined;
+    return { x: screen.x, y: screen.y };
+  }
   fit() {
     const bounds = new pc.BoundingBox();
     let any = false;
@@ -1238,9 +1919,10 @@ export class GaussianViewer {
     this.scene.camera.camera!.farClip = Math.max(1000, radius * 32);
     this.navigation = new SceneNavigationController({
       canvas: this.canvas,
-      rightButtonPan: true,
+      rightButtonPan: false,
       manualStep: true,
       beginPan: async (x, y, pointer) => {
+        this.cancelClickMove();
         if (this.navigationScale < 1) {
           let last = pointer();
           return (nx: number, ny: number) => {
@@ -1281,15 +1963,21 @@ export class GaussianViewer {
       },
       camera: {
         move: (f, r, u) => {
+          this.cancelClickMove();
           this.probeSurfaceDistance(undefined, undefined, f >= 0);
           camera.moveByLocal(f, r, u);
         },
         look: (x, y) => {
+          this.cancelClickMove();
           this.lastLookAt = performance.now();
           camera.lookByPixels(x * this.navigationScale, y * this.navigationScale);
         },
-        pan: (x, y) => camera.panByPixels(x * this.pointerScale, y * this.pointerScale),
+        pan: (x, y) => {
+          this.cancelClickMove();
+          camera.panByPixels(x * this.pointerScale, y * this.pointerScale);
+        },
         dolly: (d) => {
+          this.cancelClickMove();
           if (d < 0) {
             this.probeSurfaceDistance(undefined, undefined, true, 250, true);
           } else {
@@ -1376,9 +2064,19 @@ export class GaussianViewer {
   setNavigationScale(scale: number) {
     this.navigationScale = Number.isFinite(scale) && scale > 0 ? scale : 1;
   }
+  getSpeedFactor() {
+    return this.userSpeedFactor;
+  }
+  setSpeedFactor(factor: number) {
+    if (!Number.isFinite(factor) || factor <= 0) return this.effectiveScale;
+    this.userSpeedFactor = Math.max(0.05, Math.min(20, factor));
+    setGlobalNavSpeed(this.userSpeedFactor);
+    return this.effectiveScale;
+  }
   adjustSpeed(multiplier: number) {
     if (!Number.isFinite(multiplier) || multiplier <= 0) return this.effectiveScale;
-    this.userSpeedFactor = Math.max(0.04, Math.min(16, this.userSpeedFactor * multiplier));
+    this.userSpeedFactor = Math.max(0.05, Math.min(20, this.userSpeedFactor * multiplier));
+    setGlobalNavSpeed(this.userSpeedFactor);
     return this.effectiveScale;
   }
   setAlignOverlay(
@@ -1496,6 +2194,367 @@ export class GaussianViewer {
       }
     }
   }
+  async moveToClickPoint(clientX: number, clientY: number): Promise<boolean> {
+    if (this.closed || !this.camera || this.dragging) return false;
+    const generation = ++this.clickMoveGeneration;
+    let hitPoint: pc.Vec3 | undefined;
+    const picked = await this.pickWorldPoint(clientX, clientY, 'any', undefined, false);
+    if (picked) {
+      hitPoint = new pc.Vec3(picked.point[0], picked.point[1], picked.point[2]);
+    } else if (this.map && this.camera) {
+      const terrain = this.map.pick(this.camera.pointerRay(clientX, clientY));
+      if (terrain) hitPoint = terrain.clone();
+    }
+    if (!hitPoint || this.closed || generation !== this.clickMoveGeneration || !this.camera) return false;
+    const camComp = this.scene.camera.camera!;
+    const eye = this.scene.camera.getPosition().clone();
+    const radius = computeClickEffectRadius(eye, hitPoint);
+    this.clickMoveEffect.trigger(hitPoint, radius);
+    const goal = computeClickMoveGoal(
+      eye,
+      this.camera.observationCenter,
+      this.camera.navigationDistance,
+      hitPoint,
+      camComp.nearClip,
+      camComp.projection === pc.PROJECTION_ORTHOGRAPHIC,
+    );
+    this.pendingWheelDelta = 0;
+    this.targetMeasuredDistance = undefined;
+    this.clickMoveAnim.start(
+      this.camera.observationCenter,
+      goal.target,
+      this.camera.navigationDistance,
+      goal.distance,
+      goal.duration,
+    );
+    this.canvas.focus();
+    return true;
+  }
+
+  getCameraPoseKey(): string {
+    const cam = this.scene.camera;
+    const p = cam.getPosition();
+    const q = cam.getRotation();
+    const comp = cam.camera;
+    return `${p.x.toFixed(3)},${p.y.toFixed(3)},${p.z.toFixed(3)}|${q.x.toFixed(4)},${q.y.toFixed(4)},${q.z.toFixed(4)},${q.w.toFixed(4)}|${comp?.projection ?? 0}|${comp?.orthoHeight.toFixed(3) ?? 0}`;
+  }
+
+  setMeasurementOverlay(data?: MeasurementOverlayData) {
+    this.measurementLines = { distance: [], area: [], elevation: [], draft: [] };
+    this.clearMeasurementMeshes();
+    if (!data || this.closed) return;
+    this.measurementXray = data.xray;
+    for (const seg of data.lines) {
+      const bucket = this.measurementLines[seg.style ?? 'distance'];
+      bucket.push(new pc.Vec3(...seg.start), new pc.Vec3(...seg.end));
+    }
+    if (!data.polygons.length) return;
+    const app = this.scene.app;
+    if (!this.measurementMeshRoot) {
+      this.measurementMeshRoot = new pc.Entity('Measurement polygons', app);
+      app.root.addChild(this.measurementMeshRoot);
+    }
+    const ensureMat = (draft: boolean): pc.StandardMaterial => {
+      const existing = draft ? this.measurementDraftMat : this.measurementAreaMat;
+      if (existing) {
+        existing.depthTest = !data.xray;
+        existing.update();
+        return existing;
+      }
+      const mat = new pc.StandardMaterial();
+      mat.useLighting = false;
+      mat.diffuse = new pc.Color(0, 0, 0);
+      mat.emissive = draft ? new pc.Color(0.92, 0.96, 1.0) : new pc.Color(0.32, 0.78, 0.94);
+      mat.opacity = draft ? 0.16 : 0.18;
+      mat.blendType = pc.BLEND_NORMAL;
+      mat.cull = pc.CULLFACE_NONE;
+      mat.depthWrite = false;
+      mat.depthTest = !data.xray;
+      mat.update();
+      if (draft) this.measurementDraftMat = mat;
+      else this.measurementAreaMat = mat;
+      return mat;
+    };
+    for (const poly of data.polygons) {
+      if (poly.vertices.length < 3 || poly.triangles.length < 3) continue;
+      const positions: number[] = [];
+      for (const v of poly.vertices) positions.push(v[0], v[1], v[2]);
+      const mesh = new pc.Mesh(app.graphicsDevice);
+      mesh.setPositions(positions);
+      mesh.setIndices(poly.triangles);
+      mesh.update(pc.PRIMITIVE_TRIANGLES);
+      const mat = ensureMat(Boolean(poly.draft));
+      const mi = new pc.MeshInstance(mesh, mat);
+      const entity = new pc.Entity('Measurement polygon', app);
+      entity.addComponent('render', {
+        meshInstances: [mi],
+        layers: [this.measurementOverlay.id],
+        castShadows: false,
+        receiveShadows: false,
+      });
+      this.measurementMeshRoot.addChild(entity);
+      this.measurementMeshEntities.push(entity);
+    }
+  }
+
+  private clearMeasurementMeshes() {
+    for (const entity of this.measurementMeshEntities) {
+      const instances = entity.render?.meshInstances ?? [];
+      for (const mi of instances) mi.mesh?.destroy();
+      entity.destroy();
+    }
+    this.measurementMeshEntities = [];
+  }
+
+  private genericMeshSnapCache = new WeakMap<pc.Mesh, { positions: number[]; indices: number[] } | null>();
+
+  private snapGenericMeshPoint(
+    instance: pc.MeshInstance,
+    worldHit: XYZ,
+    camera: pc.CameraComponent,
+    rect: DOMRect,
+    clientX: number,
+    clientY: number,
+  ): { point: XYZ; kind: string } {
+    const mesh = instance.mesh;
+    if (!mesh) return { point: worldHit, kind: '表面' };
+    let data = this.genericMeshSnapCache.get(mesh);
+    if (data === undefined) {
+      const positions: number[] = [];
+      const indices: number[] = [];
+      const vCount = mesh.getPositions(positions);
+      if (vCount > 0 && vCount <= 120_000) {
+        mesh.getIndices(indices);
+        data = { positions, indices };
+      } else {
+        data = null;
+      }
+      this.genericMeshSnapCache.set(mesh, data);
+    }
+    if (!data || !data.positions.length) return { point: worldHit, kind: '表面' };
+
+    const { positions, indices } = data;
+    const mat = instance.node.getWorldTransform();
+    const mx = clientX - rect.left;
+    const my = clientY - rect.top;
+    const hitScr = camera.worldToScreen(new pc.Vec3(...worldHit));
+    const maxDepth = hitScr.z > 0 ? hitScr.z + 1.5 : Infinity;
+    const vCount = Math.floor(positions.length / 3);
+    const tmp = new pc.Vec3();
+    const scr = new pc.Vec3();
+    const VERTEX_RADIUS = 16;
+    const EDGE_RADIUS = 11;
+    const wx = new Float32Array(vCount);
+    const wy = new Float32Array(vCount);
+    const wz = new Float32Array(vCount);
+    const sx = new Float32Array(vCount);
+    const sy = new Float32Array(vCount);
+    const sz = new Float32Array(vCount);
+
+    let bestVScore = Infinity;
+    let bestV: XYZ | undefined;
+    for (let i = 0; i < vCount; i++) {
+      tmp.set(positions[i * 3], positions[i * 3 + 1], positions[i * 3 + 2]);
+      mat.transformPoint(tmp, tmp);
+      wx[i] = tmp.x;
+      wy[i] = tmp.y;
+      wz[i] = tmp.z;
+      camera.worldToScreen(tmp, scr);
+      sx[i] = scr.x;
+      sy[i] = scr.y;
+      sz[i] = scr.z;
+      if (scr.z <= 0 || scr.z > maxDepth) continue;
+      const d = Math.hypot(scr.x - mx, scr.y - my);
+      if (d < VERTEX_RADIUS) {
+        const score = d + scr.z * 0.02;
+        if (score < bestVScore) {
+          bestVScore = score;
+          bestV = [tmp.x, tmp.y, tmp.z];
+        }
+      }
+    }
+    if (bestV) return { point: bestV, kind: '顶点' };
+
+    // Check triangle edges & midpoints
+    const triCount = indices.length >= 3 ? indices.length : vCount;
+    let bestEScore = Infinity;
+    let bestE: { point: XYZ; kind: string } | undefined;
+    const checkEdge = (a: number, b: number) => {
+      if (sz[a] <= 0 || sz[b] <= 0 || sz[a] > maxDepth || sz[b] > maxDepth) return;
+      const dx = sx[b] - sx[a];
+      const dy = sy[b] - sy[a];
+      const len2 = dx * dx + dy * dy;
+      if (len2 < 9) return;
+      const t = Math.max(0, Math.min(1, ((mx - sx[a]) * dx + (my - sy[a]) * dy) / len2));
+      const px = sx[a] + dx * t;
+      const py = sy[a] + dy * t;
+      const d = Math.hypot(px - mx, py - my);
+      if (d >= EDGE_RADIUS) return;
+      const midDist = Math.hypot((sx[a] + sx[b]) * 0.5 - mx, (sy[a] + sy[b]) * 0.5 - my);
+      const isMid = midDist < EDGE_RADIUS && Math.abs(t - 0.5) < 0.14;
+      const u = isMid ? 0.5 : t;
+      const score = (isMid ? midDist - 1.5 : d) + ((sz[a] + sz[b]) * 0.5) * 0.02;
+      if (score < bestEScore) {
+        bestEScore = score;
+        bestE = {
+          point: [
+            wx[a] + (wx[b] - wx[a]) * u,
+            wy[a] + (wy[b] - wy[a]) * u,
+            wz[a] + (wz[b] - wz[a]) * u,
+          ],
+          kind: isMid ? '中点' : '边',
+        };
+      }
+    };
+    const maxTris = Math.min(triCount, 120_000);
+    for (let i = 0; i + 2 < maxTris; i += 3) {
+      const i0 = indices.length >= 3 ? indices[i] : i;
+      const i1 = indices.length >= 3 ? indices[i + 1] : i + 1;
+      const i2 = indices.length >= 3 ? indices[i + 2] : i + 2;
+      if (i0 >= vCount || i1 >= vCount || i2 >= vCount) continue;
+      const minX = Math.min(sx[i0], sx[i1], sx[i2]) - EDGE_RADIUS;
+      const maxX = Math.max(sx[i0], sx[i1], sx[i2]) + EDGE_RADIUS;
+      const minY = Math.min(sy[i0], sy[i1], sy[i2]) - EDGE_RADIUS;
+      const maxY = Math.max(sy[i0], sy[i1], sy[i2]) + EDGE_RADIUS;
+      if (mx < minX || mx > maxX || my < minY || my > maxY) continue;
+      checkEdge(i0, i1);
+      checkEdge(i1, i2);
+      checkEdge(i2, i0);
+    }
+    if (bestE) return bestE;
+    return { point: worldHit, kind: '表面' };
+  }
+
+  private layerIdForNode(node: pc.GraphNode | null | undefined): number | undefined {
+    let cur: pc.GraphNode | null | undefined = node;
+    while (cur) {
+      for (const [id, layer] of this.layers) {
+        if (layer.root === cur) return id;
+      }
+      cur = cur.parent;
+    }
+    return undefined;
+  }
+
+  pickMeasurementPoint(clientX: number, clientY: number, snapGim = true): Promise<MeasurementPickHit | undefined> {
+    const task = this.annotationPickQueue.then(() => this.runMeasurementPointPick(clientX, clientY, snapGim));
+    this.annotationPickQueue = task.catch(() => undefined);
+    return task;
+  }
+
+  private async runMeasurementPointPick(clientX: number, clientY: number, snapGim: boolean): Promise<MeasurementPickHit | undefined> {
+    if (this.closed) return;
+    if (![...this.layers.values()].some(layer => layer.root.enabled && (layer.gim || layer.asset || layer.pointEntity || layer.copc || layer.model || (layer.environmentVisible && layer.environmentAsset)))) return;
+    const rect = this.canvas.getBoundingClientRect();
+    const w = Math.max(1, Math.round(rect.width)), h = Math.max(1, Math.round(rect.height));
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const px = (clientX - rect.left) * w / rect.width;
+    const py = (clientY - rect.top) * h / rect.height;
+    if (px < 0 || py < 0 || px >= w || py >= h) return;
+
+    // 1. Prioritize GIM geometric feature snaps (vertex / midpoint / edge, including silhouette corners)
+    const cam = this.scene.camera.camera;
+    if (snapGim && cam && this.camera) {
+      const ray = this.camera.pointerRay(clientX, clientY);
+      let bestGim: { id: number; point: XYZ; kind: string; screen: { x: number; y: number }; dist: number } | undefined;
+      for (const [id, layer] of this.layers) {
+        if (!layer.root.enabled || !layer.gim) continue;
+        const hit = layer.gim.hoverSnap(ray, cam, rect, clientX, clientY);
+        if (!hit || hit.kind === '表面') continue;
+        const dist = Math.hypot(
+          hit.point[0] - ray.origin.x,
+          hit.point[1] - ray.origin.y,
+          hit.point[2] - ray.origin.z,
+        );
+        if (!bestGim || dist < bestGim.dist) {
+          bestGim = { id, point: hit.point, kind: hit.kind, screen: hit.screen, dist };
+        }
+      }
+      if (bestGim) {
+        const localPoint = this.annotationPosition(bestGim.id, bestGim.point, true);
+        if (localPoint) {
+          return {
+            layerId: bestGim.id,
+            point: bestGim.point,
+            localPoint,
+            source: 'gim',
+            snap: bestGim.kind,
+            screen: bestGim.screen,
+          };
+        }
+      }
+    }
+
+    const app = this.scene.app;
+    const world = app.scene.layers.getLayerById(pc.LAYERID_WORLD)!;
+    const picker = this.annotationPicker ??= new pc.Picker(app, w, h, true);
+    if (picker.width !== w || picker.height !== h) picker.resize(w, h);
+    picker.prepare(this.scene.camera.camera!, app.scene, [world]);
+    const ownerOf = (item: unknown): { id: number; source: 'gsplat' | 'gim' | 'mesh'; mesh?: pc.MeshInstance } | undefined => {
+      if (item instanceof pc.GSplatComponent) {
+        const entry = [...this.layers].find(([, layer]) => layer.model?.gsplat === item || layer.environment?.gsplat === item);
+        return entry ? { id: entry[0], source: 'gsplat' } : undefined;
+      }
+      if (item instanceof pc.MeshInstance) {
+        const gimEntry = [...this.layers].find(([, layer]) => !!layer.gim?.part(item));
+        if (gimEntry) return { id: gimEntry[0], source: 'gim', mesh: item };
+        const layerId = this.layerIdForNode(item.node);
+        if (layerId !== undefined) return { id: layerId, source: 'mesh', mesh: item };
+      }
+    };
+    const findMatch = (selected: unknown[]) => {
+      for (const item of selected) {
+        const owner = ownerOf(item);
+        if (owner) return owner;
+      }
+    };
+    const tryPick = async (x: number, y: number): Promise<MeasurementPickHit | undefined> => {
+      const match = findMatch(await picker.getSelectionAsync(x, y, 1, 1));
+      if (!match) return;
+      const hit = await picker.getWorldPointAsync(x, y);
+      if (!hit || ![hit.x, hit.y, hit.z].every(Number.isFinite)) return;
+      let worldPt: XYZ = [hit.x, hit.y, hit.z];
+      let snap: string | undefined;
+      if (snapGim && match.mesh) {
+        if (match.source === 'gim') {
+          const gim = this.layers.get(match.id)?.gim;
+          if (gim) {
+            const snapped = gim.snapPoint(match.mesh, worldPt, this.scene.camera.camera!, rect, clientX, clientY);
+            worldPt = snapped.point;
+            snap = snapped.kind;
+          }
+        } else if (match.source === 'mesh') {
+          const snapped = this.snapGenericMeshPoint(match.mesh, worldPt, this.scene.camera.camera!, rect, clientX, clientY);
+          worldPt = snapped.point;
+          snap = snapped.kind;
+        }
+      }
+      const localPoint = this.annotationPosition(match.id, worldPt, true);
+      if (!localPoint) return;
+      const screenVec = this.annotationScreen(worldPt);
+      const screen = screenVec
+        ? { x: screenVec.x, y: screenVec.y }
+        : { x: x * rect.width / w, y: y * rect.height / h };
+      return { layerId: match.id, point: worldPt, localPoint, source: match.source, snap, screen };
+    };
+    const direct = await tryPick(px, py);
+    if (direct) return direct;
+    const radius = 3;
+    const area = await picker.getSelectionAsync(Math.max(0, px - radius), Math.max(0, py - radius), radius * 2 + 1, radius * 2 + 1);
+    if (!findMatch(area)) return;
+    const offsets: [number, number][] = [];
+    for (let dy = -radius; dy <= radius; dy++) {
+      for (let dx = -radius; dx <= radius; dx++) if (dx || dy) offsets.push([dx, dy]);
+    }
+    offsets.sort((a, b) => (a[0] * a[0] + a[1] * a[1]) - (b[0] * b[0] + b[1] * b[1]));
+    for (const [dx, dy] of offsets) {
+      const x = px + dx, y = py + dy;
+      if (x < 0 || y < 0 || x >= w || y >= h) continue;
+      const nearby = await tryPick(x, y);
+      if (nearby) return nearby;
+    }
+  }
+
   annotationPosition(id:number, point:XYZ, toLocal=false): XYZ | undefined {
     const layer=this.layers.get(id);
     if (!layer) return;
@@ -1601,7 +2660,7 @@ export class GaussianViewer {
     this.scene.app.root.addChild(layer.root);
     layer.model = new pc.Entity();
     layer.root.addChild(layer.model);
-    layer.model.addComponent('gsplat',{asset:layer.asset, lodRangeMin: renderQualities[this.quality].startLod});
+    layer.model.addComponent('gsplat',{asset:layer.asset, lodRangeMin: this.effectiveStartLod()});
     layer.model.gsplat!.lodBaseDistance = source.model.gsplat!.lodBaseDistance;
     this.refreshSections();
   }
@@ -1626,14 +2685,22 @@ export class GaussianViewer {
         else layer.environment.enabled=false;
       }
     }
-    for (const group of groups.values()) applySections(group.node.gsplat!,group.rules.map(local=>[...this.sceneSections,...local]));
+    for (const group of groups.values()) applySections(group.node.gsplat!,group.rules.map(local=>[...this.sceneSections,...local]),this.semanticHighlight);
   }
   destroy() {
     this.closed = true;
+    this.cancelClickMove();
+    this.clickMoveEffect.clear();
+    this.clickMoveRenderer.destroy();
     this.backdropRequest?.abort();
     this.releaseBackdrop?.();
+    this.clearMeasurementMeshes();
+    this.measurementMeshRoot?.destroy();
+    this.measurementAreaMat?.destroy();
+    this.measurementDraftMat?.destroy();
     this.panPicker?.destroy();
     this.annotationPicker?.destroy();
+    this.occlusionPicker?.destroy();
     this.mapRequest?.abort();
     this.map?.destroy();
     this.inputs.abort();

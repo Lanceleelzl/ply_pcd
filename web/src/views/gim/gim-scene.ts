@@ -129,12 +129,18 @@ export class GimScene {
     const meshes=await openIfc(this.data,scope,this.app.graphicsDevice,signal);
     for(const [source,mesh] of meshes){mesh.incRefCount();this.meshes.set(source,{mesh,skipped:[]});}
     let added=0;
+    let ifcWorldBounds:pc.BoundingBox|undefined;
     for(const child of scope.children){
       const mesh=child.geometry ? this.meshes.get(child.geometry)?.mesh : undefined;
       if(!mesh) continue;
       const instance=this.attachPart(this.content,child,mesh,this.instances);
-      if(this.bounds) this.bounds.add(instance.aabb); else this.bounds=instance.aabb.clone();
+      if(ifcWorldBounds) ifcWorldBounds.add(instance.aabb); else ifcWorldBounds=instance.aabb.clone();
       added++;
+    }
+    if(ifcWorldBounds){
+      const localIfc=new pc.BoundingBox();
+      localIfc.setFromTransformedAabb(ifcWorldBounds,this.root.getWorldTransform().clone().invert());
+      if(this.bounds) this.bounds.add(localIfc); else this.bounds=localIfc;
     }
     this.applyVisibility();
     return added;

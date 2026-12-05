@@ -251,14 +251,11 @@ export function applyElevationControlPoints(
   for (const pf of projectedFeatures) {
     for (const ps of pf.shapes) {
       if (ps.shape.kind === 'Point') continue;
-      const newRings = ps.shape.rings.map((ring, rIdx) => {
-        const projRing = ps.projectedRings[rIdx];
-        const m = ring.length;
-        totalVertices += m;
-
+      const newRings = ps.shape.rings.map((origRing, rIdx) => {
+        const origProjRing = ps.projectedRings[rIdx];
         // If this is a compact tower-base rectangle (Polygon or short LineString <= 60m span) around a tower, lock all vertices to that tower's height.
         let minE = Infinity, maxE = -Infinity, minN = Infinity, maxN = -Infinity;
-        for (const [e, n] of projRing) {
+        for (const [e, n] of origProjRing) {
           if (e < minE) minE = e;
           if (e > maxE) maxE = e;
           if (n < minN) minN = n;
@@ -268,10 +265,56 @@ export function applyElevationControlPoints(
         if (span <= 60) {
           const owner = findNearest((minE + maxE) * 0.5, (minN + maxN) * 0.5, towerFrameRadiusSq);
           if (owner) {
-            matchedLineVertices += m;
-            return ring.map((v) => [v[0], v[1], owner.height] as XYZ);
+            totalVertices += origRing.length;
+            matchedLineVertices += origRing.length;
+            return origRing.map((v) => [v[0], v[1], owner.height] as XYZ);
           }
         }
+
+        // For route LineStrings, insert straight-tower control points (e.g. Z14, Z17, Z18) that lie along segments without an existing KML vertex.
+        let ring = origRing;
+        let projRing = origProjRing;
+        if (ps.shape.kind === 'LineString' && origRing.length >= 2) {
+          const expandedRing: XYZ[] = [origRing[0]];
+          const expandedProj: [number, number][] = [origProjRing[0]];
+          for (let i = 0; i < origRing.length - 1; i++) {
+            const [ax, ay] = origProjRing[i];
+            const [bx, by] = origProjRing[i + 1];
+            const dx = bx - ax;
+            const dy = by - ay;
+            const lenSq = dx * dx + dy * dy;
+            if (lenSq > spatialTolSq * 4) {
+              const along: { t: number; cp: ElevationControlPoint }[] = [];
+              for (const cp of controls) {
+                const t = ((cp.easting - ax) * dx + (cp.northing - ay) * dy) / lenSq;
+                if (t <= 0.001 || t >= 0.999) continue;
+                const px = ax + t * dx;
+                const py = ay + t * dy;
+                const perpSq = (cp.easting - px) ** 2 + (cp.northing - py) ** 2;
+                if (perpSq > spatialTolSq) continue;
+                const dASq = (cp.easting - ax) ** 2 + (cp.northing - ay) ** 2;
+                const dBSq = (cp.easting - bx) ** 2 + (cp.northing - by) ** 2;
+                if (dASq <= spatialTolSq || dBSq <= spatialTolSq) continue;
+                along.push({ t, cp });
+              }
+              if (along.length) {
+                along.sort((a, b) => a.t - b.t);
+                for (const { cp } of along) {
+                  const [lon, lat] = toMetric.inverse([cp.easting, cp.northing]);
+                  expandedRing.push([lon, lat, cp.height]);
+                  expandedProj.push([cp.easting, cp.northing]);
+                }
+              }
+            }
+            expandedRing.push(origRing[i + 1]);
+            expandedProj.push(origProjRing[i + 1]);
+          }
+          ring = expandedRing;
+          projRing = expandedProj;
+        }
+
+        const m = ring.length;
+        totalVertices += m;
 
         const cumDist = new Array<number>(m).fill(0);
         for (let i = 1; i < m; i++) {

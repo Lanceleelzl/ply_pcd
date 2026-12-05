@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { markRaw, computed, onMounted, onUnmounted, reactive, ref, shallowRef, toRaw, watch } from 'vue';
 import CoordinateAnnotations, { type AnnotationMarkData } from './CoordinateAnnotations.vue';
+import SceneMeasurements from './SceneMeasurements.vue';
+import type { MeasurementToolMode } from './measurement-math';
 import ViewportCube from '../../components/ViewportCube.vue';
 import ViewportWatermark from '../../components/ViewportWatermark.vue';
 import { providers, readMapService, type Provider, type RasterLayer } from './map-service';
@@ -12,13 +14,26 @@ import type { TransformParameters } from '../../coordinate-math';
 import { readOrigin, cgcsProjections, isGeographic, metricCode, convertOrigin, geographicPosition, sceneOffset, type GeoOrigin } from './viewer-origin';
 import { mountViewControls } from '../workbench/view-controls';
 import '../../view-gizmo.css';
-import { GaussianViewer, renderQualities, type RenderQuality } from '../../engine/modules/GaussianViewer';
+import {
+  DEFAULT_GAUSSIAN_DISPLAY,
+  GaussianViewer,
+  gaussianAntiAliases,
+  gaussianToneMappings,
+  renderQualities,
+  viewerBackgrounds,
+  type GaussianAntiAlias,
+  type GaussianToneMapping,
+  type RenderQuality,
+  type ViewerBackground,
+} from '../../engine/modules/GaussianViewer';
+import { getGlobalNavSpeed, getGlobalSplatBudget, setGlobalSplatBudget } from '../../engine/core/Application';
 import {
   describeVectorHeightFallback,
   VIEWER_VECTOR_DISPLAY_OPTIONS,
   type CoordDisplayFormat,
   type CoordLabelMode,
   type GaussianProjectionMode,
+  type LabelLeaderMode,
   type TowerGroupInfo,
   type TowerLabelStyle,
   type TowerOverride,
@@ -26,12 +41,13 @@ import {
 import {
   collectDirectoryFiles,
   ensureHandlePermission,
-  pickDirectory,
+  pickDirectoryHandle,
   pickFile,
   type PickedDirectoryHandle,
   type PickedFileHandle,
   type PickedHandle,
 } from '../../shared/directory-selection';
+import { openLazyStreamDirectory, releaseLocalDirMount } from './local-stream-source';
 import {
   attachStoredHandles,
   deleteSceneRecord,
@@ -53,6 +69,32 @@ import {getApiKey} from '../../api/api-auth';
 import {useBackgroundCacheStore} from '../../stores/background-cache-store';
 import {gimFingerprint,isCollapsedWrapper,readGim,treeNodeFor,type GimData,type Part} from '../gim/gim-data';
 import GimTree from '../gim/GimTree.vue';
+import SemanticTree from '../gim/SemanticTree.vue';
+import SemanticInspector from '../gim/SemanticInspector.vue';
+import SemanticGenerateModal from '../gim/SemanticGenerateModal.vue';
+import { apiFetch } from '../../api/api-auth';
+import {
+  buildDiagonalObb,
+  buildThreePointBaseObb,
+  loadSemanticLedger,
+  obbsBounds,
+  obbToTransform,
+  parseSemanticDataset,
+  saveSemanticLedger,
+  transformToObb,
+  type SemanticDataset,
+  type SemanticEntity,
+  type SemanticHighlightMode,
+  type SemanticLedgerEntry,
+  type SemanticObb,
+  type SemanticSubVolumeTarget,
+} from '../gim/semantic-layer';
+import {
+  buildScopedExportPayload,
+  parseReviewXlsxImport,
+  type ExportFormat,
+  type ExportScope,
+} from '../gim/semantic-export';
 const props=defineProps<{gimMode?:boolean}>();
 const gimPicker=ref<HTMLInputElement>();
 const gimLoading=ref<{title:string;detail:string;percent?:number}|null>(null);
@@ -68,7 +110,7 @@ const renderQualityHint=computed(()=>{
   }
   return `渲染质量预算仅对流式 SOG、LCC、LCC2 等多级 LOD 数据生效；当前单文件模型（${staticGaussianNames.value.join('、')}）不支持按预算裁剪，此设置不会生效，将按全量高斯渲染。`;
 });
-type GimState={hidden:Set<number>;storageKey:string;data:GimData;chosen?:Part;loadingId?:number;revision:number;azimuth?:number};
+type GimState={hidden:Set<number>;storageKey:string;data:GimData;digest?:string;chosen?:Part;loadingId?:number;revision:number;azimuth?:number};
 async function setPartVisible(part:Part,visible:boolean){
   const layer=selected.value;
   const state=layer?.gim;
@@ -221,6 +263,34 @@ async function displayGimRoot(layer:typeof layers[number]){
 }
 const ALIGN_CLIP_ID = -999;
 let press=[0,0];
+const canvasGesture = {
+  id: null as number | null,
+  button: -1,
+  startX: 0,
+  startY: 0,
+  maxDist: 0,
+  activePointers: new Set<number>(),
+  multiTouch: false,
+};
+function onCanvasPointerDown(event: PointerEvent) {
+  canvasGesture.activePointers.add(event.pointerId);
+  if (canvasGesture.activePointers.size > 1) {
+    canvasGesture.multiTouch = true;
+    canvasGesture.id = null;
+    return;
+  }
+  canvasGesture.multiTouch = false;
+  canvasGesture.id = event.pointerId;
+  canvasGesture.button = event.button;
+  canvasGesture.startX = event.clientX;
+  canvasGesture.startY = event.clientY;
+  canvasGesture.maxDist = 0;
+  press = [event.clientX, event.clientY];
+}
+function onCanvasPointerCancel(event: PointerEvent) {
+  canvasGesture.activePointers.delete(event.pointerId);
+  if (canvasGesture.id === event.pointerId) canvasGesture.id = null;
+}
 type AlignRole = 'source' | 'target';
 type AlignRef = { pair: 0 | 1; role: AlignRole };
 type AlignPair = { source?: [number, number, number]; target?: [number, number, number]; sourceSnap?: string };
@@ -335,6 +405,7 @@ function selectAlignPoint(pair:0|1,role:AlignRole){
   attachAlignHandle();
 }
 function startAlignPick(pair:0|1,role:AlignRole){
+  stopMeasureTool();
   align.step={pair,role};
   align.selectedPoint=null;
   align.hover=undefined;
@@ -445,20 +516,49 @@ function hoverAlignSnap(event:PointerEvent){
   if(!canHoverSnapRole(role) || event.buttons){
     pendingHoverPos=undefined;
     if(align.hover) align.hover=undefined;
-    return;
+  } else {
+    pendingHoverPos=[event.clientX,event.clientY];
+    if(!hoverRaf){
+      hoverRaf=requestAnimationFrame(()=>{
+        hoverRaf=0;
+        const curRole=align.step?.role;
+        if(!pendingHoverPos || !canHoverSnapRole(curRole)) return;
+        const [cx,cy]=pendingHoverPos;
+        align.hover=runHoverSnap(cx,cy,curRole!);
+      });
+    }
   }
-  pendingHoverPos=[event.clientX,event.clientY];
-  if(hoverRaf) return;
-  hoverRaf=requestAnimationFrame(()=>{
-    hoverRaf=0;
-    const curRole=align.step?.role;
-    if(!pendingHoverPos || !canHoverSnapRole(curRole)) return;
-    const [cx,cy]=pendingHoverPos;
-    align.hover=runHoverSnap(cx,cy,curRole!);
-  });
+  if (canvasGesture.id === event.pointerId) {
+    const dist = Math.hypot(event.clientX - canvasGesture.startX, event.clientY - canvasGesture.startY);
+    if (dist > canvasGesture.maxDist) canvasGesture.maxDist = dist;
+  }
+  hoverSemanticDraw(event);
 }
 async function pickPart(event:PointerEvent){
-  if(event.button!==0||Math.hypot(event.clientX-press[0],event.clientY-press[1])>4)return;
+  canvasGesture.activePointers.delete(event.pointerId);
+  const validTap =
+    canvasGesture.id === event.pointerId &&
+    canvasGesture.button === event.button &&
+    !canvasGesture.multiTouch &&
+    canvasGesture.maxDist <= 4 &&
+    Math.hypot(event.clientX - canvasGesture.startX, event.clientY - canvasGesture.startY) <= 4;
+  if (canvasGesture.id === event.pointerId) canvasGesture.id = null;
+  if (!validTap) return;
+  if (measureMode.value || measurementsRef.value?.isEditing()) {
+    if (event.button === 0) {
+      await measurementsRef.value?.handleCanvasClick(event);
+    } else if (event.button === 2) {
+      measurementsRef.value?.handleRightClickFinish();
+    }
+    return;
+  }
+  if (event.button === 2) {
+    if (!align.active && !clipPick.active && !semanticDraw.active) {
+      void viewer?.moveToClickPoint(event.clientX, event.clientY);
+    }
+    return;
+  }
+  if(event.button!==0)return;
   if(align.active){
     if(viewer?.consumeAnnotationInteraction())return;
     if(!align.step)return;
@@ -536,6 +636,28 @@ async function pickPart(event:PointerEvent){
     }
     return;
   }
+  if (semanticDraw.active && semanticSelectedEntity.value) {
+    try {
+      await handleSemanticDrawClick(event);
+    } catch (error) {
+      message.value = String(error);
+    }
+    return;
+  }
+  if (semanticLayer.value && semanticVisible.value && panel.value !== 'annotations' && !transformOpen.value && !editingSemanticSubVolume.value) {
+    const picked = viewer?.pickSemanticTarget(event.clientX, event.clientY);
+    if (picked) {
+      semanticExpanded.value = true;
+      if (picked.subVolume) {
+        semanticSelectedId.value = picked.entity.label_id;
+        semanticActiveBay.value = picked.entity.bay_name;
+        selectSemanticSubVolume(picked.subVolume.name, false, false);
+      } else {
+        selectSemanticEntity(picked.entity, false);
+      }
+      return;
+    }
+  }
   if(!props.gimMode || panel.value==='annotations'||transformOpen.value)return;
   try{
     const hit=await viewer?.pickGim(event.clientX,event.clientY);
@@ -543,11 +665,756 @@ async function pickPart(event:PointerEvent){
   }catch(error){message.value=String(error);}
 }
 const pointChoices=ref<{file:File;path:string;sidecar?:File}[]>([]);
+const semanticLayer = ref<SemanticDataset>();
+const semanticVisible = ref(true);
+const semanticExpanded = ref(true);
+const semanticSelectedId = ref<number>();
+const semanticHoveredId = ref<number>();
+const semanticHighlightMode = ref<SemanticHighlightMode>('highlight');
+const semanticBoxScope = ref<'all' | 'bay' | 'selected'>('bay');
+const semanticActiveBay = ref<string>();
+const semanticLedger = ref<Record<number, SemanticLedgerEntry>>({});
+const semanticActiveSubName = ref<string>();
+const semanticSubEditing = ref(false);
+type SemanticDrawMode = 'diagonal' | 'three-point';
+const semanticDraw = reactive<{
+  active: boolean;
+  mode: SemanticDrawMode;
+  pointName: string;
+  points: [number, number, number][];
+  previewObb?: SemanticObb;
+  hover?: { point: [number, number, number]; kind: string; screen: { x: number; y: number } };
+  dims: { x: number; y: number; z: number };
+}>({
+  active: false,
+  mode: 'diagonal',
+  pointName: '',
+  points: [],
+  dims: { x: 0.3, y: 0.3, z: 0.3 },
+});
+
+const semanticSelectedEntity = computed(() =>
+  semanticLayer.value?.entities.find(e => e.label_id === semanticSelectedId.value),
+);
+
+const activeSemanticSubVolume = computed(() => {
+  if (semanticSelectedId.value === undefined || !semanticActiveSubName.value) return undefined;
+  return semanticLedger.value[semanticSelectedId.value]?.subVolumes?.[semanticActiveSubName.value];
+});
+
+const editingSemanticSubVolume = computed(() =>
+  semanticSubEditing.value ? activeSemanticSubVolume.value : undefined,
+);
+
+const semanticDrawStepText = computed(() => {
+  if (!semanticDraw.active) return '';
+  if (semanticDraw.points.length === 0) {
+    return semanticDraw.mode === 'diagonal' ? '点击第 1 个角点' : '点击底面第 1 点';
+  }
+  if (semanticDraw.mode === 'diagonal') return '移动并点击对角第 2 点（或直接输入尺寸）';
+  if (semanticDraw.points.length === 1) return '移动并点击底面第 2 点（定长与朝向）';
+  if (semanticDraw.points.length === 2) return '移动并点击底面第 3 点（定宽）';
+  return '上下移动并点击定高';
+});
+
+const activeSnapHover = computed(() =>
+  align.active ? align.hover : (semanticDraw.active ? semanticDraw.hover : undefined),
+);
+
+let semDrawRaf = 0;
+let semDrawPos: [number, number] | undefined;
+let semSurfacePickTimer = 0;
+let semSurfacePickSeq = 0;
+
+function syncSemanticDimsFromObb(obb: SemanticObb) {
+  semanticDraw.dims.x = Math.round(obb.size[0] * 100) / 100;
+  semanticDraw.dims.y = Math.round(obb.size[1] * 100) / 100;
+  semanticDraw.dims.z = Math.round(obb.size[2] * 100) / 100;
+}
+
+function setSemanticDrawMode(mode: SemanticDrawMode) {
+  if (semanticDraw.mode === mode) return;
+  semanticDraw.mode = mode;
+  if (semanticDraw.points.length > 1) {
+    semanticDraw.points = [semanticDraw.points[0]];
+  }
+  semanticDraw.previewObb = undefined;
+  viewer?.setSemanticPreviewObb(undefined);
+}
+
+function updateSemanticDrawPreview(cursorPt: [number, number, number]) {
+  const pts = semanticDraw.points;
+  if (pts.length === 0) {
+    semanticDraw.previewObb = undefined;
+    viewer?.setSemanticPreviewObb(undefined);
+    return;
+  }
+  let obb: SemanticObb | undefined;
+  let guide: [[number, number, number], [number, number, number]] | undefined;
+  if (semanticDraw.mode === 'diagonal') {
+    obb = buildDiagonalObb(pts[0], cursorPt);
+  } else if (pts.length === 1) {
+    const p2Flat: [number, number, number] = [cursorPt[0], cursorPt[1], pts[0][2]];
+    obb = buildThreePointBaseObb(pts[0], p2Flat);
+    guide = [pts[0], p2Flat];
+  } else if (pts.length === 2) {
+    const p3Flat: [number, number, number] = [cursorPt[0], cursorPt[1], pts[0][2]];
+    obb = buildThreePointBaseObb(pts[0], pts[1], p3Flat);
+  } else {
+    const hSigned = cursorPt[2] - pts[0][2];
+    obb = buildThreePointBaseObb(pts[0], pts[1], pts[2], hSigned);
+  }
+  semanticDraw.previewObb = obb;
+  if (obb) syncSemanticDimsFromObb(obb);
+  viewer?.setSemanticPreviewObb(obb, guide);
+}
+
+function hoverSemanticDraw(event: PointerEvent) {
+  if (!semanticDraw.active || event.buttons) {
+    semDrawPos = undefined;
+    if (semanticDraw.hover) semanticDraw.hover = undefined;
+    return;
+  }
+  semDrawPos = [event.clientX, event.clientY];
+  if (semDrawRaf) return;
+  semDrawRaf = requestAnimationFrame(() => {
+    semDrawRaf = 0;
+    if (!semanticDraw.active || !semDrawPos) return;
+    const [cx, cy] = semDrawPos;
+    const pts = semanticDraw.points;
+
+    // Step 3 in three-point mode: vertical extrusion on camera-facing vertical plane
+    if (semanticDraw.mode === 'three-point' && pts.length === 3) {
+      const hit = viewer?.rayCameraFacingPlane(cx, cy, pts[2], true);
+      if (hit) {
+        const scr = viewer?.projectWorldPoint(hit);
+        semanticDraw.hover = scr ? { point: hit, kind: '定高', screen: scr } : undefined;
+        updateSemanticDrawPreview(hit);
+      }
+      return;
+    }
+
+    // Try fast GIM vertex/midpoint/edge/face snap first
+    const gimSnap = viewer?.hoverGimSnap(cx, cy);
+    if (gimSnap) {
+      const pt: [number, number, number] =
+        semanticDraw.mode === 'three-point' && pts.length >= 1
+          ? [gimSnap.point[0], gimSnap.point[1], pts[0][2]]
+          : gimSnap.point;
+      semanticDraw.hover = { point: pt, kind: gimSnap.kind, screen: gimSnap.screen };
+      if (pts.length >= 1) updateSemanticDrawPreview(pt);
+      return;
+    }
+
+    // In three-point mode after P1, project directly onto horizontal base plane at P1.z (60 FPS)
+    if (semanticDraw.mode === 'three-point' && pts.length >= 1) {
+      const planePt = viewer?.rayPlaneIntersect(cx, cy, pts[0], [0, 0, 1]);
+      if (planePt) {
+        const scr = viewer?.projectWorldPoint(planePt);
+        semanticDraw.hover = scr ? { point: planePt, kind: '底面', screen: scr } : undefined;
+        updateSemanticDrawPreview(planePt);
+      }
+      return;
+    }
+
+    // Diagonal mode after P1: immediate fallback on camera-facing plane so box moves smoothly
+    if (semanticDraw.mode === 'diagonal' && pts.length === 1) {
+      const fallbackPt = viewer?.rayCameraFacingPlane(cx, cy, pts[0], false);
+      if (fallbackPt) updateSemanticDrawPreview(fallbackPt);
+    }
+
+    // Throttled Gaussian splat surface snap for P1 or diagonal P2
+    if (!semSurfacePickTimer) {
+      const seq = ++semSurfacePickSeq;
+      semSurfacePickTimer = window.setTimeout(async () => {
+        semSurfacePickTimer = 0;
+        if (!semanticDraw.active || !semDrawPos || seq !== semSurfacePickSeq) return;
+        const [sx, sy] = semDrawPos;
+        const hit = await viewer?.pickWorldPoint(sx, sy, 'any', undefined, true);
+        if (!semanticDraw.active || seq !== semSurfacePickSeq) return;
+        if (hit) {
+          const scr = viewer?.projectWorldPoint(hit.point);
+          semanticDraw.hover = scr ? { point: hit.point, kind: hit.snap || '表面', screen: scr } : undefined;
+          if (semanticDraw.points.length >= 1) updateSemanticDrawPreview(hit.point);
+        } else {
+          semanticDraw.hover = undefined;
+        }
+      }, 75);
+    }
+  });
+}
+
+function commitSemanticSubVolume(obb: SemanticObb) {
+  const ent = semanticSelectedEntity.value;
+  if (!ent) return;
+  const pointName = semanticDraw.pointName;
+  const existing = semanticLedger.value[ent.label_id] ?? {
+    ledgerCode: '',
+    ledgerName: '',
+    voltageLevel: ent.area_name.match(/\d+kV/i)?.[0] ?? '',
+    inspectionNote: '',
+    reviewStatus: ent.status === 'needs_review' ? 'needs_review' : 'pending',
+  };
+  updateSemanticLedger(ent.label_id, {
+    ...existing,
+    subVolumes: {
+      ...(existing.subVolumes ?? {}),
+      [pointName]: { name: pointName, obb },
+    },
+  });
+  semanticDraw.active = false;
+  semanticDraw.pointName = '';
+  semanticDraw.points = [];
+  semanticDraw.previewObb = undefined;
+  semanticDraw.hover = undefined;
+  viewer?.setSemanticPreviewObb(undefined);
+  semanticActiveSubName.value = pointName;
+  semanticSubEditing.value = true;
+  syncSemanticDimsFromObb(obb);
+  syncSemanticOverlay();
+  updateTool(true);
+  showNotice(`已生成「${pointName}」语义体，可拖拽微调后点击「完成确认」`);
+}
+
+async function handleSemanticDrawClick(event: PointerEvent) {
+  const pts = semanticDraw.points;
+  const resolveSurfacePoint = async (): Promise<[number, number, number] | undefined> => {
+    const liveGim = viewer?.hoverGimSnap(event.clientX, event.clientY);
+    if (liveGim) return liveGim.point;
+    const hit = await viewer?.pickWorldPoint(event.clientX, event.clientY, 'any', undefined, true);
+    if (hit) return hit.point;
+    if (semanticDraw.hover) return semanticDraw.hover.point;
+    return undefined;
+  };
+
+  if (pts.length === 0) {
+    const p1 = await resolveSurfacePoint();
+    if (!p1) {
+      showNotice('未命中模型表面，请点击目标构件表面的角点');
+      return;
+    }
+    semanticDraw.points = [p1];
+    semanticDraw.dims = { x: 0.3, y: 0.3, z: 0.3 };
+    showNotice(semanticDraw.mode === 'diagonal'
+      ? `「${semanticDraw.pointName}」已选第 1 点，请移动并点击对角第 2 点`
+      : `「${semanticDraw.pointName}」已选底面第 1 点，请点击底面第 2 点`);
+    return;
+  }
+
+  if (semanticDraw.mode === 'diagonal') {
+    const p2 = (await resolveSurfacePoint()) ?? viewer?.rayCameraFacingPlane(event.clientX, event.clientY, pts[0], false);
+    if (!p2) return;
+    commitSemanticSubVolume(buildDiagonalObb(pts[0], p2));
+    return;
+  }
+
+  // Three-point base + vertical extrude
+  if (pts.length === 1) {
+    const liveGim = viewer?.hoverGimSnap(event.clientX, event.clientY);
+    const raw = liveGim?.point ?? viewer?.rayPlaneIntersect(event.clientX, event.clientY, pts[0], [0, 0, 1]);
+    if (!raw) return;
+    const p2: [number, number, number] = [raw[0], raw[1], pts[0][2]];
+    semanticDraw.points = [pts[0], p2];
+    showNotice('已定底面边长，请点击底面第 3 点确定宽度');
+    return;
+  }
+  if (pts.length === 2) {
+    const liveGim = viewer?.hoverGimSnap(event.clientX, event.clientY);
+    const raw = liveGim?.point ?? viewer?.rayPlaneIntersect(event.clientX, event.clientY, pts[0], [0, 0, 1]);
+    if (!raw) return;
+    const p3: [number, number, number] = [raw[0], raw[1], pts[0][2]];
+    semanticDraw.points = [pts[0], pts[1], p3];
+    showNotice('已定底面，请上下移动鼠标并点击确定高度');
+    return;
+  }
+  const hit = viewer?.rayCameraFacingPlane(event.clientX, event.clientY, pts[2], true);
+  if (!hit) return;
+  const hSigned = hit[2] - pts[0][2];
+  commitSemanticSubVolume(buildThreePointBaseObb(pts[0], pts[1], pts[2], hSigned));
+}
+
+function applySemanticManualDims(commit = false) {
+  const sx = Math.max(0.05, Number(semanticDraw.dims.x) || 0.05);
+  const sy = Math.max(0.05, Number(semanticDraw.dims.y) || 0.05);
+  const sz = Math.max(0.05, Number(semanticDraw.dims.z) || 0.05);
+  if (semanticDraw.active && semanticDraw.points.length >= 1) {
+    const p1 = semanticDraw.points[0];
+    const base = semanticDraw.previewObb;
+    const obb: SemanticObb = base
+      ? { ...base, size: [sx, sy, sz] }
+      : {
+          type: 'box',
+          action: 'keep',
+          center: [p1[0] + sx / 2, p1[1] + sy / 2, p1[2] + sz / 2],
+          size: [sx, sy, sz],
+          rotation: [1, 0, 0, 0],
+        };
+    semanticDraw.previewObb = obb;
+    viewer?.setSemanticPreviewObb(obb);
+    if (commit) commitSemanticSubVolume(obb);
+    return;
+  }
+  const sub = editingSemanticSubVolume.value;
+  const ent = semanticSelectedEntity.value;
+  if (!sub || !ent) return;
+  const existing = semanticLedger.value[ent.label_id];
+  if (!existing?.subVolumes?.[sub.name]) return;
+  const nextObb: SemanticObb = { ...sub.obb, size: [sx, sy, sz] };
+  updateSemanticLedger(ent.label_id, {
+    ...existing,
+    subVolumes: {
+      ...existing.subVolumes,
+      [sub.name]: { ...sub, obb: nextObb },
+    },
+  });
+  viewer?.editBoxNode(obbToTransform(nextObb));
+  syncSemanticOverlay();
+}
+
+function onSemanticSubBoxChanged(value: TransformParameters) {
+  const sub = editingSemanticSubVolume.value;
+  const ent = semanticSelectedEntity.value;
+  if (!sub || !ent) return;
+  const existing = semanticLedger.value[ent.label_id];
+  if (!existing?.subVolumes?.[sub.name]) return;
+  const nextObb = transformToObb(value);
+  updateSemanticLedger(ent.label_id, {
+    ...existing,
+    subVolumes: {
+      ...existing.subVolumes,
+      [sub.name]: { ...sub, obb: nextObb },
+    },
+  });
+  syncSemanticDimsFromObb(nextObb);
+  syncSemanticOverlay();
+}
+
+function startSemanticSubDraw(pointName: string) {
+  if (!semanticSelectedEntity.value) return;
+  stopMeasureTool();
+  semanticSubEditing.value = false;
+  semanticActiveSubName.value = undefined;
+  semanticDraw.active = true;
+  semanticDraw.pointName = pointName;
+  semanticDraw.points = [];
+  semanticDraw.previewObb = undefined;
+  semanticDraw.hover = undefined;
+  viewer?.setSemanticPreviewObb(undefined);
+  updateTool();
+  showNotice(`正在为「${pointName}」绘制语义体：请在场景捕捉并点击第 1 点`);
+}
+
+function cancelSemanticSubDraw() {
+  semanticDraw.active = false;
+  semanticDraw.pointName = '';
+  semanticDraw.points = [];
+  semanticDraw.previewObb = undefined;
+  semanticDraw.hover = undefined;
+  viewer?.setSemanticPreviewObb(undefined);
+  updateTool();
+}
+
+function finishSemanticSubEdit() {
+  const name = semanticActiveSubName.value;
+  semanticSubEditing.value = false;
+  syncSemanticOverlay();
+  updateTool();
+  if (name) showNotice(`已完成确认「${name}」语义体`);
+}
+
+function selectSemanticSubFromTree(entity: SemanticEntity, subName: string) {
+  if (semanticDraw.active) cancelSemanticSubDraw();
+  semanticSelectedId.value = entity.label_id;
+  semanticActiveBay.value = entity.bay_name;
+  selectSemanticSubVolume(subName, false);
+}
+
+function selectSemanticSubVolume(pointName: string | undefined, edit = false, focus = true) {
+  if (semanticDraw.active) cancelSemanticSubDraw();
+  semanticActiveSubName.value = pointName;
+  semanticSubEditing.value = Boolean(pointName && edit);
+  syncSemanticOverlay();
+  if (pointName && semanticSelectedId.value !== undefined) {
+    const sub = semanticLedger.value[semanticSelectedId.value]?.subVolumes?.[pointName];
+    if (sub) {
+      syncSemanticDimsFromObb(sub.obb);
+      if (focus) {
+        const bounds = obbsBounds([sub.obb]);
+        if (bounds) viewer?.focusBounds(bounds.min, bounds.max);
+      }
+    }
+  }
+  updateTool(Boolean(pointName && edit));
+}
+
+function editSemanticSubVolume(pointName: string) {
+  selectSemanticSubVolume(pointName, true);
+}
+
+function deleteSemanticSubVolume(pointName: string) {
+  const ent = semanticSelectedEntity.value;
+  if (!ent) return;
+  const existing = semanticLedger.value[ent.label_id];
+  if (!existing?.subVolumes?.[pointName]) return;
+  const nextSubs = { ...existing.subVolumes };
+  delete nextSubs[pointName];
+  updateSemanticLedger(ent.label_id, { ...existing, subVolumes: nextSubs });
+  if (semanticActiveSubName.value === pointName) {
+    semanticActiveSubName.value = undefined;
+    semanticSubEditing.value = false;
+  }
+  syncSemanticOverlay();
+  updateTool();
+  showNotice(`已删除「${pointName}」补绘语义体`);
+}
+
+function visibleSemanticEntities(): SemanticEntity[] {
+  const ds = semanticLayer.value;
+  if (!ds || !semanticVisible.value) return [];
+  if (semanticBoxScope.value === 'selected') {
+    return semanticSelectedEntity.value ? [semanticSelectedEntity.value] : [];
+  }
+  if (semanticBoxScope.value === 'bay' && semanticActiveBay.value) {
+    return ds.entities.filter(e => e.bay_name === semanticActiveBay.value);
+  }
+  return ds.entities;
+}
+
+function semanticEntityCombinedObbs(entity: SemanticEntity): SemanticObb[] {
+  const subs = semanticLedger.value[entity.label_id]?.subVolumes;
+  if (!subs) return entity.obbs;
+  const subObbs = Object.values(subs).map(s => s.obb);
+  return subObbs.length ? [...entity.obbs, ...subObbs] : entity.obbs;
+}
+
+function semanticObbSignature(obb: SemanticObb): string {
+  return `${obb.center.join(',')}:${obb.size.join(',')}:${obb.rotation.join(',')}`;
+}
+
+function syncSemanticOverlay() {
+  if (!viewer) return;
+  const visibleEnts = visibleSemanticEntities();
+  const subTargets: SemanticSubVolumeTarget[] = [];
+  if (semanticVisible.value) {
+    for (const ent of visibleEnts) {
+      const subs = semanticLedger.value[ent.label_id]?.subVolumes;
+      if (!subs) continue;
+      for (const subVolume of Object.values(subs)) {
+        subTargets.push({ entity: ent, subVolume });
+      }
+    }
+  }
+  const subObbs = subTargets.map(t => t.subVolume.obb);
+  const selectedEnt = semanticSelectedId.value !== undefined
+    ? visibleEnts.find(e => e.label_id === semanticSelectedId.value)
+    : undefined;
+  const activeSub = selectedEnt && semanticActiveSubName.value
+    ? semanticLedger.value[selectedEnt.label_id]?.subVolumes?.[semanticActiveSubName.value]
+    : undefined;
+  let highlightObbs: SemanticObb[] | undefined;
+  let highlightKey: string | undefined;
+  if (activeSub && selectedEnt) {
+    highlightObbs = [activeSub.obb];
+    highlightKey = `${selectedEnt.label_id}:sub:${activeSub.name}:${semanticObbSignature(activeSub.obb)}`;
+  } else if (selectedEnt) {
+    const combinedObbs = semanticEntityCombinedObbs(selectedEnt);
+    highlightObbs = combinedObbs;
+    highlightKey = `${selectedEnt.label_id}:all:${combinedObbs.map(semanticObbSignature).join('|')}`;
+  }
+  viewer.setSemanticOverlay(
+    visibleEnts,
+    semanticSelectedId.value,
+    semanticHoveredId.value,
+    semanticHighlightMode.value,
+    subObbs,
+    highlightObbs,
+    highlightKey,
+    subTargets,
+    activeSub?.name,
+  );
+}
+
+function selectSemanticEntity(entity: SemanticEntity, focus = true) {
+  cancelSemanticSubDraw();
+  semanticActiveSubName.value = undefined;
+  semanticSubEditing.value = false;
+  semanticSelectedId.value = entity.label_id;
+  semanticActiveBay.value = entity.bay_name;
+  syncSemanticOverlay();
+  updateTool();
+  if (focus) {
+    const bounds = obbsBounds(semanticEntityCombinedObbs(entity));
+    if (bounds) viewer?.focusBounds(bounds.min, bounds.max);
+  }
+}
+
+function focusSemanticLayer() {
+  const ds = semanticLayer.value;
+  if (!ds) return;
+  const allObbs = ds.entities.flatMap(semanticEntityCombinedObbs);
+  const bounds = obbsBounds(allObbs);
+  if (bounds) viewer?.focusBounds(bounds.min, bounds.max);
+}
+
+function unloadSemanticLayer() {
+  cancelSemanticSubDraw();
+  semanticLayer.value = undefined;
+  semanticSelectedId.value = undefined;
+  semanticHoveredId.value = undefined;
+  semanticActiveBay.value = undefined;
+  semanticActiveSubName.value = undefined;
+  semanticSubEditing.value = false;
+  viewer?.setSemanticOverlay([], undefined, undefined, 'none');
+  updateTool();
+}
+
+function updateSemanticLedger(labelId: number, entry: SemanticLedgerEntry) {
+  semanticLedger.value = { ...semanticLedger.value, [labelId]: entry };
+  if (semanticLayer.value) saveSemanticLedger(semanticLayer.value.id, semanticLedger.value);
+}
+
+function triggerDownloadData(filename: string, data: string | Uint8Array, mime: string) {
+  const blobPart: BlobPart = typeof data === 'string' ? data : new Uint8Array(data);
+  const blob = new Blob([blobPart], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+const semanticExportMenu = ref<HTMLDetailsElement>();
+const semanticExportScope = ref<ExportScope>('all');
+const semanticGenOpen = ref(false);
+const semanticTask = reactive<{
+  active: boolean;
+  taskId: string;
+  status: string;
+  progress: number;
+  stage: string;
+  gimLayerId?: number;
+  gimDigest: string;
+  gimName: string;
+  matrixKey: string;
+}>({
+  active: false,
+  taskId: '',
+  status: '',
+  progress: 0,
+  stage: '',
+  gimDigest: '',
+  gimName: '',
+  matrixKey: '',
+});
+
+const activeGimLayer = computed(() => {
+  if (selected.value?.gim) return selected.value;
+  return layers.find(l => l.gim && !l.loading);
+});
+
+const activeGimMatrix = computed(() => {
+  const gl = activeGimLayer.value;
+  return gl ? viewer?.getLayerWorldMatrixRowMajor(gl.id) : undefined;
+});
+
+function matrixFingerprint(m?: number[][]): string {
+  if (!m) return '';
+  return m.flat().map(v => v.toFixed(4)).join(',');
+}
+
+function handleSemanticExport(format: ExportFormat) {
+  if (!semanticLayer.value) return;
+  if (semanticExportMenu.value) semanticExportMenu.value.open = false;
+  const scope = semanticExportScope.value;
+  const payload = buildScopedExportPayload(
+    semanticLayer.value,
+    semanticLedger.value,
+    scope,
+    format,
+    semanticActiveBay.value,
+    semanticSelectedId.value,
+  );
+  if (payload.count === 0) {
+    showNotice('当前导出范围内没有设备数据，请切换范围或先选中设备');
+    return;
+  }
+  triggerDownloadData(payload.filename, payload.data, payload.mime);
+  showNotice(`已导出 ${payload.filename}（共 ${payload.count} 个实体）`);
+}
+
+function triggerImportReviewXlsx() {
+  if (!semanticLayer.value) return;
+  if (semanticExportMenu.value) semanticExportMenu.value.open = false;
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    if (!file || !semanticLayer.value) return;
+    try {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const res = parseReviewXlsxImport(bytes, semanticLayer.value, semanticLedger.value);
+      if (res.errors.length) {
+        message.value = `Excel 回填校验失败（${res.errors.length} 处）：${res.errors[0]}`;
+        return;
+      }
+      semanticLedger.value = res.nextLedger;
+      saveSemanticLedger(semanticLayer.value.id, semanticLedger.value);
+      for (const [lblIdStr, pts] of Object.entries(res.addedVirtualPoints)) {
+        const ent = semanticLayer.value.entities.find(e => e.label_id === Number(lblIdStr));
+        if (ent) {
+          ent.virtual_inspection_points = [...(ent.virtual_inspection_points ?? []), ...pts];
+        }
+      }
+      syncSemanticOverlay();
+      showNotice(`Excel 回填成功：更新 ${res.updatedCount} 条台账，新增 ${res.addedPointCount} 个巡视点`);
+    } catch (err) {
+      message.value = err instanceof Error ? err.message : String(err);
+    }
+  };
+  input.click();
+}
+
+let semanticPollToken = 0;
+
+function onSemanticTaskSubmitted(info: {
+  taskId: string;
+  gimDigest: string;
+  gimName: string;
+  matrix: number[][];
+  bayFilter: string;
+}) {
+  const token = ++semanticPollToken;
+  semanticTask.active = true;
+  semanticTask.taskId = info.taskId;
+  semanticTask.status = 'running';
+  semanticTask.progress = 2;
+  semanticTask.stage = '已提交后端异步任务，准备执行...';
+  semanticTask.gimLayerId = activeGimLayer.value?.id;
+  semanticTask.gimDigest = info.gimDigest;
+  semanticTask.gimName = info.gimName || '语义单体图层';
+  semanticTask.matrixKey = matrixFingerprint(info.matrix);
+  void pollSemanticTask(info.taskId, token);
+}
+
+async function pollSemanticTask(taskId: string, token: number) {
+  let failCount = 0;
+  while (token === semanticPollToken && !lifetime.signal.aborted) {
+    try {
+      const res = await apiFetch(`/api/v2/gim/semantic-tasks/${taskId}`, { method: 'GET', signal: lifetime.signal });
+      if (!res.ok) {
+        if (res.status === 404) {
+          semanticTask.active = false;
+          message.value = '语义化任务已过期或服务已重启，请重新提交';
+          return;
+        }
+        throw new Error(`查询进度失败 (${res.status})`);
+      }
+      failCount = 0;
+      const data = await res.json();
+      if (token !== semanticPollToken) return;
+      semanticTask.status = String(data.status || '');
+      semanticTask.progress = Number(data.progress ?? 0);
+      semanticTask.stage = String(data.stage || '');
+
+      if (data.status === 'completed') {
+        // Verify registration snapshot has not drifted while task was running
+        if (semanticTask.gimLayerId !== undefined) {
+          const currentMat = viewer?.getLayerWorldMatrixRowMajor(semanticTask.gimLayerId);
+          if (!currentMat || matrixFingerprint(currentMat) !== semanticTask.matrixKey) {
+            semanticTask.active = false;
+            showNotice('计算已完成，但计算期间 GIM 配准已变动或图层已卸载，已阻止旧结果自动覆盖');
+            return;
+          }
+        }
+        semanticTask.stage = '正在加载语义图层到场景...';
+        const resData = await apiFetch(`/api/v2/gim/semantic-tasks/${taskId}/result`, { method: 'GET', signal: lifetime.signal });
+        if (!resData.ok) throw new Error('拉取语义化成果 JSON 失败');
+        const rawJson = await resData.json();
+        const parsed = parseSemanticDataset(rawJson, `${semanticTask.gimName}_semantic.json`);
+        semanticLayer.value = parsed;
+        semanticVisible.value = true;
+        semanticExpanded.value = true;
+        semanticSelectedId.value = undefined;
+        semanticHoveredId.value = undefined;
+        semanticActiveBay.value = parsed.entities[0]?.bay_name;
+        semanticLedger.value = loadSemanticLedger(parsed.id);
+        syncSemanticOverlay();
+        semanticTask.active = false;
+        showNotice(`语义化完成：已自动加载 ${parsed.entities.length} 个设备语义实体`);
+        return;
+      }
+      if (data.status === 'cancelled') {
+        semanticTask.active = false;
+        showNotice('高斯单体语义化任务已取消');
+        return;
+      }
+      if (data.status === 'failed') {
+        semanticTask.active = false;
+        message.value = `语义化任务失败：${data.error || '未知错误'}`;
+        return;
+      }
+    } catch (err) {
+      if (lifetime.signal.aborted || token !== semanticPollToken) return;
+      failCount++;
+      if (failCount >= 5) {
+        semanticTask.active = false;
+        message.value = `语义化进度轮询中断：${err instanceof Error ? err.message : String(err)}`;
+        return;
+      }
+    }
+    await new Promise(resolve => setTimeout(resolve, Math.min(3000, 900 + failCount * 500)));
+  }
+}
+
+async function cancelRunningSemanticTask() {
+  if (!semanticTask.active || !semanticTask.taskId) return;
+  semanticTask.stage = '正在停止后台任务...';
+  try {
+    await apiFetch(`/api/v2/gim/semantic-tasks/${semanticTask.taskId}`, { method: 'DELETE' });
+  } catch {
+    // Polling loop will reconcile final state
+  }
+}
+
+async function loadSemanticJsonFile(file: File) {
+  try {
+    const parsed = parseSemanticDataset(JSON.parse(await file.text()), file.name);
+    semanticLayer.value = parsed;
+    semanticVisible.value = true;
+    semanticExpanded.value = true;
+    semanticSelectedId.value = undefined;
+    semanticHoveredId.value = undefined;
+    semanticActiveBay.value = parsed.entities[0]?.bay_name;
+    semanticLedger.value = loadSemanticLedger(parsed.id);
+    syncSemanticOverlay();
+    showNotice(`已加载语义单体图层「${parsed.name}」（${parsed.entities.length} 个设备实体）`);
+  } catch (error) {
+    message.value = error instanceof Error ? error.message : String(error);
+  }
+}
+
+function chooseSemanticJson() {
+  if (menu.value) menu.value.open = false;
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.json,application/json';
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    if (file) await loadSemanticJsonFile(file);
+  };
+  input.click();
+}
+
+watch([semanticVisible, semanticHighlightMode, semanticBoxScope, semanticActiveBay, semanticHoveredId], () => {
+  syncSemanticOverlay();
+});
 const canvas = ref<HTMLCanvasElement>(),
   viewport = ref<HTMLElement>();
 const filePicker = ref<HTMLInputElement>(),
   directoryPicker = ref<HTMLInputElement>();
-const kmlPicker=ref<HTMLInputElement>(),shpPicker=ref<HTMLInputElement>(),elevationPicker=ref<HTMLInputElement>();
+const vectorPicker=ref<HTMLInputElement>(),elevationPicker=ref<HTMLInputElement>();
 interface VectorItem {
   id: number;
   name: string;
@@ -561,8 +1428,14 @@ interface VectorItem {
   coordFormat: CoordDisplayFormat;
   sideLabel: boolean;
   sideLabelOffset: number;
+  labelLeaderMode: LabelLeaderMode;
+  poleHeight: number;
   showLineLabels: boolean;
+  showTowerFrames: boolean;
+  showFrameCorners: boolean;
+  showOuterAuxPoints: boolean;
   heightOffset: number;
+  clampFrameToSlope: boolean;
   elevationFileName?: string;
   elevationSummary?: string;
   towerOverrides: Record<string, TowerOverride>;
@@ -580,6 +1453,24 @@ interface VectorItem {
 }
 const vectors = reactive<VectorItem[]>([]);
 const currentVector = computed(() => vectors.find((v) => v.id === selectedId.value));
+const vectorSections = reactive({ display: true, elevation: true, label: true });
+function setVectorLeaderMode(v: VectorItem, mode: LabelLeaderMode) {
+  if (v.labelLeaderMode === mode) return;
+  v.labelLeaderMode = mode;
+  v.sideLabel = mode === 'side';
+  void updateVectorOptions(v);
+}
+function toggleVectorOverlay(v: VectorItem) {
+  v.overlay = !v.overlay;
+  viewer?.setVectorOverlay(v.id, v.overlay);
+}
+function toggleVectorDisplayFlag(
+  v: VectorItem,
+  key: 'showLineLabels' | 'showTowerFrames' | 'showFrameCorners' | 'showOuterAuxPoints',
+) {
+  v[key] = !v[key];
+  void updateVectorOptions(v);
+}
 const vectorHeightHint = computed(() => {
   if (!currentVector.value) return undefined;
   const terrainActive =
@@ -605,10 +1496,16 @@ async function updateVectorOptions(v: VectorItem, resampleSurface = false) {
         projectionMode: v.projectionMode,
         coordLabelMode: v.coordLabelMode,
         coordFormat: v.coordFormat,
-        sideLabel: v.sideLabel,
+        sideLabel: v.labelLeaderMode === 'side',
         sideLabelOffset: v.sideLabelOffset,
+        labelLeaderMode: v.labelLeaderMode,
+        poleHeight: v.poleHeight,
         showLineLabels: v.showLineLabels,
+        showTowerFrames: v.showTowerFrames,
+        showFrameCorners: v.showFrameCorners,
+        showOuterAuxPoints: v.showOuterAuxPoints,
         heightOffset: Number.isFinite(v.heightOffset) ? v.heightOffset : 0,
+        clampFrameToSlope: v.clampFrameToSlope,
         towerOverrides: { ...v.towerOverrides },
       },
       resampleSurface,
@@ -705,10 +1602,16 @@ async function applyElevationFileToVector(v: VectorItem, file: File) {
       projectionMode: 'off',
       coordLabelMode: v.coordLabelMode,
       coordFormat: v.coordFormat,
-      sideLabel: v.sideLabel,
+      sideLabel: v.labelLeaderMode === 'side',
       sideLabelOffset: v.sideLabelOffset,
+      labelLeaderMode: v.labelLeaderMode,
+      poleHeight: v.poleHeight,
       showLineLabels: v.showLineLabels,
+      showTowerFrames: v.showTowerFrames,
+      showFrameCorners: v.showFrameCorners,
+      showOuterAuxPoints: v.showOuterAuxPoints,
       heightOffset: Number.isFinite(v.heightOffset) ? v.heightOffset : 0,
+      clampFrameToSlope: v.clampFrameToSlope,
       towerOverrides: { ...v.towerOverrides },
     });
     viewer.setVectorOverlay(v.id, v.overlay);
@@ -734,10 +1637,16 @@ async function clearElevationFile(v: VectorItem) {
       projectionMode: v.projectionMode,
       coordLabelMode: v.coordLabelMode,
       coordFormat: v.coordFormat,
-      sideLabel: v.sideLabel,
+      sideLabel: v.labelLeaderMode === 'side',
       sideLabelOffset: v.sideLabelOffset,
+      labelLeaderMode: v.labelLeaderMode,
+      poleHeight: v.poleHeight,
       showLineLabels: v.showLineLabels,
+      showTowerFrames: v.showTowerFrames,
+      showFrameCorners: v.showFrameCorners,
+      showOuterAuxPoints: v.showOuterAuxPoints,
       heightOffset: Number.isFinite(v.heightOffset) ? v.heightOffset : 0,
+      clampFrameToSlope: v.clampFrameToSlope,
       towerOverrides: { ...v.towerOverrides },
     });
     viewer.setVectorOverlay(v.id, v.overlay);
@@ -762,9 +1671,9 @@ function removeVector(id:number){
   vectors.splice(vectors.findIndex(v=>v.id===id),1);
   if(selectedId.value===id){selectedId.value=0;panel.value=undefined;}
 }
-function chooseVector(format:'kml'|'shp'){
+function chooseVector(){
   if(menu.value)menu.value.open=false;
-  (format==='shp'?shpPicker:kmlPicker).value?.click();
+  vectorPicker.value?.click();
 }
 function selectVectors(event:Event){
   const input=event.target as HTMLInputElement, files=Array.from(input.files??[]);input.value='';
@@ -840,8 +1749,14 @@ async function importVectors(files:File[],paths?:string[]){
         coordFormat: initialOptions.coordFormat,
         sideLabel: initialOptions.sideLabel,
         sideLabelOffset: initialOptions.sideLabelOffset,
+        labelLeaderMode: initialOptions.labelLeaderMode ?? 'pole',
+        poleHeight: initialOptions.poleHeight ?? 1.5,
         showLineLabels: initialOptions.showLineLabels,
+        showTowerFrames: initialOptions.showTowerFrames ?? false,
+        showFrameCorners: initialOptions.showFrameCorners ?? false,
+        showOuterAuxPoints: initialOptions.showOuterAuxPoints ?? false,
         heightOffset: initialOptions.heightOffset,
+        clampFrameToSlope: false,
         elevationFileName,
         elevationSummary,
         towerOverrides: {},
@@ -867,6 +1782,67 @@ const menu = ref<HTMLDetailsElement>();
 const sceneMenu = ref<HTMLDetailsElement>();
 const sceneConfigPicker = ref<HTMLInputElement>();
 const annotationsRef = ref<InstanceType<typeof CoordinateAnnotations>>();
+const measurementsRef = ref<InstanceType<typeof SceneMeasurements>>();
+const measureMenu = ref<HTMLDetailsElement>();
+const qualityRulerWrap = ref<HTMLElement>();
+const measureMode = ref<MeasurementToolMode | null>(null);
+const measureCount = ref(0);
+const measureHint = ref('');
+const measureButtonLabel = computed(() => {
+  if (measureMode.value === 'distance') return '距离测量';
+  if (measureMode.value === 'area') return '面积测量';
+  if (measureMode.value === 'elevation') return '标高查询';
+  return '测量工具';
+});
+function closeTopMenus(except?: HTMLElement | null) {
+  for (const el of [menu.value, sceneMenu.value, semanticExportMenu.value, measureMenu.value]) {
+    if (el && el !== except && el.open) el.open = false;
+  }
+  if (qualityRulerOpen.value && qualityRulerWrap.value !== except) {
+    qualityRulerOpen.value = false;
+  }
+}
+function onMenuEsc(el: HTMLDetailsElement | undefined, event: KeyboardEvent) {
+  if (el?.open) {
+    event.preventDefault();
+    event.stopPropagation();
+    el.open = false;
+  }
+}
+function handleOutsideMenuPointerDown(event: PointerEvent) {
+  const target = event.target as Node | null;
+  for (const el of [menu.value, sceneMenu.value, semanticExportMenu.value, measureMenu.value]) {
+    if (el?.open && (!target || !el.contains(target))) el.open = false;
+  }
+  if (qualityRulerOpen.value && qualityRulerWrap.value && (!target || !qualityRulerWrap.value.contains(target))) {
+    qualityRulerOpen.value = false;
+  }
+}
+function stopMeasureTool() {
+  if (!measureMode.value) return;
+  measureMode.value = null;
+  updateTool();
+}
+function selectMeasureMode(mode: MeasurementToolMode) {
+  if (measureMenu.value) measureMenu.value.open = false;
+  if (measureMode.value === mode) {
+    stopMeasureTool();
+    return;
+  }
+  stopAlignTool();
+  stopClipBoxPick();
+  if (semanticDraw.active) cancelSemanticSubDraw();
+  if (semanticSubEditing.value) semanticSubEditing.value = false;
+  if (panel.value === 'annotations') panel.value = undefined;
+  transformOpen.value = false;
+  measureMode.value = mode;
+  updateTool();
+  canvas.value?.focus();
+}
+function clearMeasurements() {
+  if (measureMenu.value) measureMenu.value.open = false;
+  measurementsRef.value?.clearAll();
+}
 const recentScenes = shallowRef<SavedSceneRecord[]>([]);
 const saveDialog = reactive({ open: false, name: '', busy: false });
 function clonePlain<T>(value: T): T {
@@ -921,7 +1897,9 @@ const layersOpen = ref(false);
 type Panel = 'properties' | 'clip' | 'settings' | 'map' | 'vector' | 'annotations';
 const panel = ref<Panel>();
 function togglePanel(next: Panel) {
-  panel.value = panel.value === next ? undefined : next;
+  const targetPanel = panel.value === next ? undefined : next;
+  if (targetPanel === 'annotations' || targetPanel === 'clip') stopMeasureTool();
+  panel.value = targetPanel;
 }
 function selectLayer(id: number) {
   selectedId.value = id;
@@ -950,6 +1928,7 @@ function toggleClipBoxPick(rule: ViewerSection) {
     return;
   }
   stopAlignTool();
+  stopMeasureTool();
   clipPick.active = true;
   clipPick.ruleId = rule.id;
   clipPick.first = undefined;
@@ -962,12 +1941,24 @@ const layerClipOpen = ref(false);
 const target = computed(() => panel.value==='clip' ? sceneTarget : selected.value);
 const editingClip = computed(() => panel.value==='clip' || (panel.value==='properties' && layerClipOpen.value));
 const active = computed(() => target.value?.sections.find(rule=>rule.id===target.value?.activeSection));
-function updateTool() {
+function updateTool(resetBoxHandles = false) {
+  if (measureMode.value) {
+    viewer?.axisTools(undefined);
+    viewer?.edit(0, false, () => {});
+    viewer?.setAnnotationHandle(undefined);
+    return;
+  }
   const rule = active.value;
   viewer?.axisTools(editingClip.value && target.value?.visible && !clipPick.active ? target.value.id : undefined);
   if (editingClip.value && target.value?.visible && rule?.axis==='box' && rule.boundary && !clipPick.active) {
     viewer?.editBoxNode(rule.box);
-    viewer?.boxTool(value=>{rule.box=value;});
+    viewer?.boxTool(value=>{rule.box=value;}, resetBoxHandles);
+    return;
+  }
+  const activeSub = editingSemanticSubVolume.value;
+  if (activeSub && !semanticDraw.active && !editingClip.value && !align.active && !clipPick.active && semanticVisible.value) {
+    viewer?.editBoxNode(obbToTransform(activeSub.obb));
+    viewer?.boxTool(onSemanticSubBoxChanged, resetBoxHandles);
     return;
   }
   const layer = selected.value;
@@ -1141,6 +2132,59 @@ function showNotice(text: string) {
   clearTimeout(limitTimer);
   limitTimer = setTimeout(() => { notice.value = ''; }, 2000);
 }
+const navSpeedFactor = ref(getGlobalNavSpeed());
+const speedDragging = ref(false);
+let speedDrag: { pointerId: number; startX: number; startFactor: number } | undefined;
+
+function onSpeedPointerDown(event: PointerEvent) {
+  if (event.button !== 0 || !viewer) return;
+  const el = event.currentTarget as HTMLElement | null;
+  el?.setPointerCapture(event.pointerId);
+  speedDragging.value = true;
+  speedDrag = {
+    pointerId: event.pointerId,
+    startX: event.clientX,
+    startFactor: viewer.getSpeedFactor(),
+  };
+}
+
+function onSpeedPointerMove(event: PointerEvent) {
+  if (!speedDrag || event.pointerId !== speedDrag.pointerId || !viewer) return;
+  const dx = event.clientX - speedDrag.startX;
+  // Exponential scrub: every 60px right = 1.5x faster, left = 1.5x slower
+  const nextFactor = speedDrag.startFactor * Math.pow(1.5, dx / 60);
+  const scale = viewer.setSpeedFactor(nextFactor);
+  navSpeedFactor.value = viewer.getSpeedFactor();
+  showNotice(`漫游速度：${scale.toFixed(2)}×（${navSpeedFactor.value.toFixed(2)}x）`);
+}
+
+function onSpeedPointerUp(event: PointerEvent) {
+  if (!speedDrag || event.pointerId !== speedDrag.pointerId) return;
+  const el = event.currentTarget as HTMLElement | null;
+  if (el?.hasPointerCapture(event.pointerId)) el.releasePointerCapture(event.pointerId);
+  speedDragging.value = false;
+  speedDrag = undefined;
+}
+
+function onSpeedWheel(event: WheelEvent) {
+  if (!viewer) return;
+  event.preventDefault();
+  const scale = viewer.adjustSpeed(event.deltaY < 0 ? 1.25 : 1 / 1.25);
+  navSpeedFactor.value = viewer.getSpeedFactor();
+  showNotice(`漫游速度：${scale.toFixed(2)}×（${navSpeedFactor.value.toFixed(2)}x）`);
+}
+
+function resetNavSpeed() {
+  if (!viewer) return;
+  const scale = viewer.setSpeedFactor(1);
+  navSpeedFactor.value = viewer.getSpeedFactor();
+  showNotice(`漫游速度已复位：${scale.toFixed(2)}×`);
+}
+
+function formatSpeedFactor(val: number): string {
+  return val >= 10 ? `${val.toFixed(0)}x` : val >= 1 ? `${val.toFixed(1)}x` : `${val.toFixed(2)}x`;
+}
+
 function handleSpeedKey(event: KeyboardEvent) {
   if (!viewer || event.ctrlKey || event.metaKey || event.altKey) return;
   const target = event.target as HTMLElement | null;
@@ -1150,10 +2194,13 @@ function handleSpeedKey(event: KeyboardEvent) {
   if (!plus && !minus) return;
   event.preventDefault();
   const scale = viewer.adjustSpeed(plus ? 1.5 : 1 / 1.5);
+  navSpeedFactor.value = viewer.getSpeedFactor();
   showNotice(`漫游速度：${scale.toFixed(2)}×${align.active && align.fineNav ? '（精细模式）' : ''}`);
 }
 onMounted(() => {
   window.addEventListener('keydown', handleSpeedKey, { signal: lifetime.signal });
+  window.addEventListener('pointerdown', handleOutsideMenuPointerDown, { capture: true, signal: lifetime.signal });
+  window.addEventListener('blur', () => closeTopMenus(), { signal: lifetime.signal });
   void listSavedScenes().then((items) => { recentScenes.value = items; });
   controls = mountViewControls(viewport.value!, {
     direction: (value) => viewer?.direction(value),
@@ -1163,21 +2210,182 @@ onMounted(() => {
   try {
     viewer = new GaussianViewer(canvas.value!, viewport.value!, value => { stats.value = value; }, o => controls?.update(o), () => showNotice('已缩放至全球范围'),
       dimensions => { renderDimensions.value = dimensions; });
+    const hw = viewer.detectHardwareBudgetLimit();
+    gpuHardwareInfo.value = hw;
+    const storedBudget = getGlobalSplatBudget();
+    if (!storedBudget.hasCustomMax) {
+      qualityMaxMillion.value = hw.recommendedMaxMillion;
+      setGlobalSplatBudget(qualityBudgetMillion.value, hw.recommendedMaxMillion, false);
+    }
+    applyBudgetMillion(qualityBudgetMillion.value);
     if (configured.value && hasVisibleMapLayer()) void applyMap();
   } catch (error) { message.value = String(error); }
 });
-const nativeResolution = ref(true);
+const nativeResolution = ref<boolean>(DEFAULT_GAUSSIAN_DISPLAY.nativeResolution);
 const renderDimensions = ref('');
 watch(nativeResolution, enabled => viewer?.setNativeResolution(enabled));
-const gaussianToneMapping = ref(false);
-watch(gaussianToneMapping, enabled => viewer?.setGaussianToneMapping(enabled));
-const renderQuality = ref<RenderQuality>('standard');
-watch(renderQuality, value => viewer?.setRenderQuality(value));
+const gaussianToneMapping = ref<GaussianToneMapping>(DEFAULT_GAUSSIAN_DISPLAY.toneMapping);
+watch(gaussianToneMapping, mode => viewer?.setGaussianToneMapping(mode));
+const exposure = ref<number>(DEFAULT_GAUSSIAN_DISPLAY.exposure);
+watch(exposure, value => viewer?.setExposure(value));
+const gaussianAntiAlias = ref<GaussianAntiAlias>(DEFAULT_GAUSSIAN_DISPLAY.antiAlias);
+watch(gaussianAntiAlias, mode => viewer?.setGaussianAntiAlias(mode));
+const gaussianAntiAliasFilterSize = ref<number>(DEFAULT_GAUSSIAN_DISPLAY.antiAliasFilterSize);
+watch(gaussianAntiAliasFilterSize, size => viewer?.setGaussianAntiAliasFilterSize(size));
+const alphaClipForward = ref<number>(DEFAULT_GAUSSIAN_DISPLAY.alphaClipForward);
+watch(alphaClipForward, threshold => viewer?.setAlphaClipForward(threshold));
+const viewerBackground = ref<ViewerBackground>(DEFAULT_GAUSSIAN_DISPLAY.background);
+watch(viewerBackground, preset => viewer?.setViewerBackground(preset));
+const contrast = ref<number>(DEFAULT_GAUSSIAN_DISPLAY.contrast);
+const saturation = ref<number>(DEFAULT_GAUSSIAN_DISPLAY.saturation);
+const highlights = ref<number>(DEFAULT_GAUSSIAN_DISPLAY.highlights);
+const shadows = ref<number>(DEFAULT_GAUSSIAN_DISPLAY.shadows);
+const sharpness = ref<number>(DEFAULT_GAUSSIAN_DISPLAY.sharpness);
+watch([contrast, saturation, highlights, shadows, sharpness], ([c, sat, hi, sh, sharp]) => {
+  viewer?.setColorGrading({ contrast: c, saturation: sat, highlights: hi, shadows: sh, sharpness: sharp });
+});
+const cameraFov = ref<number>(DEFAULT_GAUSSIAN_DISPLAY.fov);
+watch(cameraFov, fov => viewer?.setCameraFov(fov));
+const shUpdateAngle = ref<number>(DEFAULT_GAUSSIAN_DISPLAY.shUpdateAngle);
+watch(shUpdateAngle, angle => viewer?.setShUpdateAngle(angle));
+const minPixelSize = ref<number>(DEFAULT_GAUSSIAN_DISPLAY.minPixelSize);
+watch(minPixelSize, pixels => viewer?.setMinPixelSize(pixels));
+const highPrecisionBuffer = ref<boolean>(DEFAULT_GAUSSIAN_DISPLAY.highPrecisionBuffer);
+watch(highPrecisionBuffer, enabled => viewer?.setHighPrecisionBuffer(enabled));
+const radialSorting = ref<boolean>(DEFAULT_GAUSSIAN_DISPLAY.radialSorting);
+watch(radialSorting, enabled => viewer?.setRadialSorting(enabled));
+const resetGaussianDisplay = () => {
+  gaussianToneMapping.value = DEFAULT_GAUSSIAN_DISPLAY.toneMapping;
+  exposure.value = DEFAULT_GAUSSIAN_DISPLAY.exposure;
+  gaussianAntiAlias.value = DEFAULT_GAUSSIAN_DISPLAY.antiAlias;
+  gaussianAntiAliasFilterSize.value = DEFAULT_GAUSSIAN_DISPLAY.antiAliasFilterSize;
+  alphaClipForward.value = DEFAULT_GAUSSIAN_DISPLAY.alphaClipForward;
+  viewerBackground.value = DEFAULT_GAUSSIAN_DISPLAY.background;
+};
+const isDefaultGaussianDisplay = computed(() =>
+  gaussianToneMapping.value === DEFAULT_GAUSSIAN_DISPLAY.toneMapping &&
+  Math.abs(exposure.value - DEFAULT_GAUSSIAN_DISPLAY.exposure) < 1e-4 &&
+  gaussianAntiAlias.value === DEFAULT_GAUSSIAN_DISPLAY.antiAlias &&
+  Math.abs(gaussianAntiAliasFilterSize.value - DEFAULT_GAUSSIAN_DISPLAY.antiAliasFilterSize) < 1e-4 &&
+  Math.abs(alphaClipForward.value - DEFAULT_GAUSSIAN_DISPLAY.alphaClipForward) < 1e-4 &&
+  viewerBackground.value === DEFAULT_GAUSSIAN_DISPLAY.background
+);
+const resetColorGrading = () => {
+  contrast.value = DEFAULT_GAUSSIAN_DISPLAY.contrast;
+  saturation.value = DEFAULT_GAUSSIAN_DISPLAY.saturation;
+  highlights.value = DEFAULT_GAUSSIAN_DISPLAY.highlights;
+  shadows.value = DEFAULT_GAUSSIAN_DISPLAY.shadows;
+  sharpness.value = DEFAULT_GAUSSIAN_DISPLAY.sharpness;
+};
+const isDefaultColorGrading = computed(() =>
+  Math.abs(contrast.value - DEFAULT_GAUSSIAN_DISPLAY.contrast) < 1e-4 &&
+  Math.abs(saturation.value - DEFAULT_GAUSSIAN_DISPLAY.saturation) < 1e-4 &&
+  Math.abs(highlights.value - DEFAULT_GAUSSIAN_DISPLAY.highlights) < 1e-4 &&
+  Math.abs(shadows.value - DEFAULT_GAUSSIAN_DISPLAY.shadows) < 1e-4 &&
+  Math.abs(sharpness.value - DEFAULT_GAUSSIAN_DISPLAY.sharpness) < 1e-4
+);
+const renderQuality = ref<RenderQuality>(DEFAULT_GAUSSIAN_DISPLAY.renderQuality);
+const qualityRulerOpen = ref(false);
+const qualityMinMillion = 100; // 100 万
+const initialGlobalBudget = getGlobalSplatBudget();
+const qualityMaxMillion = ref(initialGlobalBudget.maxMillion); // 默认 2000 万，初始化后按硬件自动更新并可在设置里修改
+const qualityBudgetMillion = ref(initialGlobalBudget.budgetMillion); // 当前刻度值（单位：万点，全局持久化同步）
+const gpuHardwareInfo = ref<{ gpu: string; maxTextureSize: number; recommendedMaxMillion: number }>();
+const QUALITY_TICKS = 20; // 0..20 共 21 个刻度齿（每 5 格 1 个大刻度，中间 4 个小刻度）
+
+const qualityTierLabel = computed(() => {
+  const ratio = (qualityBudgetMillion.value - qualityMinMillion) / Math.max(1, qualityMaxMillion.value - qualityMinMillion);
+  if (ratio <= 0.12) return '极速';
+  if (ratio <= 0.35) return '偏低';
+  if (ratio <= 0.62) return '标准';
+  if (ratio <= 0.85) return '高清';
+  return '极致';
+});
+
+const qualityActiveTick = computed(() => {
+  const span = Math.max(1, qualityMaxMillion.value - qualityMinMillion);
+  const ratio = Math.max(0, Math.min(1, (qualityBudgetMillion.value - qualityMinMillion) / span));
+  return Math.round(ratio * QUALITY_TICKS);
+});
+
+function applyBudgetMillion(million: number) {
+  const clamped = Math.round(Math.max(qualityMinMillion, Math.min(qualityMaxMillion.value, million)));
+  qualityBudgetMillion.value = clamped;
+  setGlobalSplatBudget(clamped, qualityMaxMillion.value);
+  viewer?.setSplatBudget(clamped * 10_000, clamped >= qualityMaxMillion.value);
+}
+
+function selectQualityTick(tickIndex: number) {
+  const ratio = Math.max(0, Math.min(1, tickIndex / QUALITY_TICKS));
+  const million = qualityMinMillion + ratio * (qualityMaxMillion.value - qualityMinMillion);
+  applyBudgetMillion(Math.round(million / 50) * 50 || qualityMinMillion);
+}
+
+let rulerDragging = false;
+function scrubQualityRuler(event: PointerEvent) {
+  const el = event.currentTarget as HTMLElement | null;
+  if (!el) return;
+  const rect = el.getBoundingClientRect();
+  if (rect.width <= 0) return;
+  const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+  selectQualityTick(Math.round(ratio * QUALITY_TICKS));
+}
+
+function onRulerPointerDown(event: PointerEvent) {
+  if (event.button !== 0) return;
+  rulerDragging = true;
+  (event.currentTarget as HTMLElement | null)?.setPointerCapture(event.pointerId);
+  scrubQualityRuler(event);
+}
+
+function onRulerPointerMove(event: PointerEvent) {
+  if (!rulerDragging) return;
+  scrubQualityRuler(event);
+}
+
+function onRulerPointerUp(event: PointerEvent) {
+  if (!rulerDragging) return;
+  rulerDragging = false;
+  const el = event.currentTarget as HTMLElement | null;
+  if (el?.hasPointerCapture(event.pointerId)) el.releasePointerCapture(event.pointerId);
+}
+
+function resetQualityMaxToHardware() {
+  if (!gpuHardwareInfo.value) return;
+  qualityMaxMillion.value = gpuHardwareInfo.value.recommendedMaxMillion;
+  setGlobalSplatBudget(Math.min(qualityBudgetMillion.value, qualityMaxMillion.value), qualityMaxMillion.value, false);
+  if (qualityBudgetMillion.value > qualityMaxMillion.value) {
+    applyBudgetMillion(qualityMaxMillion.value);
+  }
+}
+
+watch(qualityMaxMillion, (maxVal) => {
+  const safe = Math.round(Math.max(300, Math.min(6000, Number(maxVal) || 2000)));
+  if (safe !== maxVal) { qualityMaxMillion.value = safe; return; }
+  const isCustom = gpuHardwareInfo.value ? safe !== gpuHardwareInfo.value.recommendedMaxMillion : true;
+  setGlobalSplatBudget(Math.min(qualityBudgetMillion.value, safe), safe, isCustom);
+  if (qualityBudgetMillion.value > safe) applyBudgetMillion(safe);
+});
+
+watch(renderQuality, (value) => {
+  applyBudgetMillion(Math.round(renderQualities[value].budget / 10_000));
+});
+const vectorLabelMaxDist = ref<number>(400);
+watch(vectorLabelMaxDist, dist => viewer?.setVectorLabelMaxDist(dist));
 const showGrid = ref(true), showAxes = ref(true);
 const projectionMode = ref<'perspective' | 'ortho'>('perspective');
 watch([showGrid, showAxes], ([grid, axes]) => {
   if (viewer) { viewer.showGrid = grid; viewer.showAxes = axes; }
 });
+watch(
+  () => layers.some(layer => !layer.loading),
+  (hasLoaded, hadLoaded) => {
+    if (hasLoaded && !hadLoaded) {
+      showGrid.value = false;
+      showAxes.value = false;
+    }
+  },
+);
 watch(projectionMode, (mode) => {
   viewer?.projection(mode === 'ortho');
 });
@@ -1187,7 +2395,7 @@ let nextSectionId = 1;
 const newAxis = ref<ViewerSection['axis']>('box');
 const boxAlreadyPresent = computed(() => newAxis.value === 'box' && target.value?.sections.some(rule => rule.axis === 'box'));
 const lifetime = new AbortController();
-watch([panel, editingClip, active, selectedId, transformOpen, () => align.active, () => active.value?.boundary, () => target.value?.visible], updateTool);
+watch([panel, editingClip, active, selectedId, transformOpen, () => align.active, () => active.value?.boundary, () => target.value?.visible], () => updateTool());
 watch(() => target.value?.sections, sections=>{
   if (sections && target.value) viewer?.setSections(target.value.id,sections);
   if (active.value?.axis==='box') viewer?.editBoxNode(active.value.box);
@@ -1233,13 +2441,14 @@ function editBox(event: Event, key: keyof TransformParameters, index: number) {
   } else input.value = String(box[key][index]);
 }
 let nextLayerId = 1;
-const resources = new Map<number, { urls: string[]; controller: AbortController }>();
+const resources = new Map<number, { urls: string[]; controller: AbortController; lazyMountId?: string }>();
 function releaseLayer(id: number) {
   const resource = resources.get(id);
   resources.delete(id);
   if (resource && [...resources.values()].includes(resource)) return;
   resource?.controller.abort();
   resource?.urls.forEach(url => URL.revokeObjectURL(url));
+  releaseLocalDirMount(resource?.lazyMountId);
 }
 async function duplicateLayer(original:typeof layers[number]) {
   const resource=resources.get(original.id);
@@ -1435,10 +2644,11 @@ async function open(
   paths = files.map((file) => file.webkitRelativePath || file.name),
   sidecar?: File,
   directoryChecked=false,
-  options?: { source?: LayerSource; preset?: SavedLayerRecord },
+  options?: { source?: LayerSource; preset?: SavedLayerRecord; directoryHandle?: PickedDirectoryHandle },
 ) {
-  if (!files.length) return;
-  if (directory && !paths.some(p=>/(?:^|\/)(lod-meta\.json|meta\.json|[^/]+\.lcc2?)$/i.test(p))) {
+  const directoryHandle = options?.directoryHandle;
+  if (!files.length && !directoryHandle) return;
+  if (directory && files.length && !paths.some(p=>/(?:^|\/)(lod-meta\.json|meta\.json|[^/]+\.lcc2?)$/i.test(p))) {
     const byPath=new Map(paths.map((p,i)=>[p.toLowerCase(),files[i]]));
     const choices=paths.flatMap((path,i)=>{
       if (/\.las$/i.test(path)) return [{path,file:files[i],sidecar:byPath.get(path.toLowerCase().replace(/\.las$/,'.copc.laz'))}];
@@ -1451,7 +2661,7 @@ async function open(
   }
   message.value = '';
   let gimHash: string | undefined;
-  if (props.gimMode && /\.gim$/i.test(files[0].name)) {
+  if (props.gimMode && files[0] && /\.gim$/i.test(files[0].name)) {
     gimLoading.value = { title: '正在校验 GIM 文件', detail: files[0].name };
     try {
       gimHash = await gimFingerprint(files[0]);
@@ -1472,9 +2682,10 @@ async function open(
   }
   const id = nextLayerId++;
   const controller = new AbortController(), urls: string[] = [];
-  resources.set(id, { controller, urls });
-  const isGimFile = Boolean(props.gimMode && /\.gim$/i.test(files[0].name));
-  const defaultFileName = directory ? paths[0].split('/')[0] : files[0].name;
+  const resourceEntry: { urls: string[]; controller: AbortController; lazyMountId?: string } = { controller, urls };
+  resources.set(id, resourceEntry);
+  const isGimFile = Boolean(props.gimMode && files[0] && /\.gim$/i.test(files[0].name));
+  const defaultFileName = directory ? (directoryHandle?.name ?? paths[0].split('/')[0]) : files[0].name;
   const source: LayerSource = options?.source ?? {
     kind: isGimFile ? 'gim' : directory ? 'directory' : 'file',
     fileName: defaultFileName,
@@ -1508,13 +2719,14 @@ async function open(
   pending = new Promise<void>((resolve) => {
     done = resolve;
   });
+  let delegated = false;
   try {
     layer.status = '等待前序任务完成…';
     await previous;
     layer.status = '正在读取本地模型';
     lifetime.signal.throwIfAborted();
     controller.signal.throwIfAborted();
-    if(props.gimMode && /\.gim$/i.test(files[0].name)){
+    if(props.gimMode && files[0] && /\.gim$/i.test(files[0].name)){
       if(!viewer)throw Error('三维视口未初始化');
       layer.format='GIM';layer.status='正在读取解析缓存或解析模型';
       try{
@@ -1537,7 +2749,7 @@ async function open(
         const hidden=new Set<number>();
         if(data.ifcGroup)hidden.add(data.ifcGroup.id);
         for(const ifc of data.ifcFiles)hidden.add(ifc.id);
-        layer.gim={hidden,storageKey,data,revision:0};
+        layer.gim={hidden,storageKey,data,digest:hash,revision:0};
         viewer.addGim(id,data);
         for(const partId of hidden)viewer.gimPartVisible(id,data.parts[partId],false);
         layer.originDraft={epsg:'',offset:['','',''],heightDatum:'待确认',message:''};
@@ -1600,7 +2812,6 @@ async function open(
       title: loadingTitle,
       detail: `${layer.name}${sizeLabel} · 正在读取索引与坐标…`,
     };
-    const entries = new Map(files.map((file, i) => [paths[i], file]));
     const onOrigin=(origin:GeoOrigin) => {
       try {
         positionLayer(layer, origin);
@@ -1611,7 +2822,53 @@ async function open(
       }
     };
     let model;
-    if (sidecar) {
+    if (directoryHandle && !files.length) {
+      const lazy = await openLazyStreamDirectory(
+        directoryHandle,
+        urls,
+        controller.signal,
+        onOrigin,
+        reason => { layer.geo = reason; },
+        format => { layer.format = format; },
+      );
+      if (lazy) {
+        resourceEntry.lazyMountId = lazy.mountId;
+        model = lazy.model;
+      } else {
+        const scannedFiles: File[] = [];
+        const scannedPaths: string[] = [];
+        modelLoading.value = {
+          title: loadingTitle,
+          detail: `${layer.name} · 正在扫描目录文件…`,
+        };
+        await collectDirectoryFiles(directoryHandle, directoryHandle.name, scannedFiles, scannedPaths, (count) => {
+          if (modelLoading.value) {
+            modelLoading.value = {
+              title: loadingTitle,
+              detail: `${layer.name} · 正在扫描目录（已读取 ${count} 个文件）…`,
+            };
+          }
+        });
+        controller.signal.throwIfAborted();
+        if (!scannedFiles.length) throw new Error('所选目录为空');
+        if (!scannedPaths.some(p => /(?:^|\/)(lod-meta\.json|meta\.json|[^/]+\.lcc2?)$/i.test(p))) {
+          // Non-gaussian directory (e.g. LAS/COPC/SHP/KML): remove placeholder layer and delegate to open()
+          const idx = layers.findIndex(l => l.id === id);
+          if (idx >= 0) layers.splice(idx, 1);
+          releaseLayer(id);
+          delegated = true;
+          releasePending();
+          return open(scannedFiles, true, scannedPaths, undefined, false, {
+            source: options?.source,
+            preset: options?.preset,
+          });
+        }
+        files = scannedFiles;
+        paths = scannedPaths;
+      }
+    }
+    const entries = !model ? new Map(files.map((file, i) => [paths[i], file])) : undefined;
+    if (!model && sidecar) {
       try {
         const {matchCopc}=await import('./local-copc');
         const copc=await matchCopc(files[0],sidecar,controller.signal);
@@ -1620,7 +2877,7 @@ async function open(
         if (copc.origin) onOrigin(copc.origin);
       } catch (error) { controller.signal.throwIfAborted(); layer.pointHint='同名 COPC 无法使用：'+String(error); }
     }
-    model??=await localModel(entries,urls,controller.signal,onOrigin,reason=>{layer.geo=reason;},format=>{layer.format=format;});
+    model??=await localModel(entries!,urls,controller.signal,onOrigin,reason=>{layer.geo=reason;},format=>{layer.format=format;});
     if (model.points) {
       layer.las=files[0];
       if (directoryChecked && model.points.total>model.points.cloud.count)
@@ -1697,9 +2954,11 @@ async function open(
   } catch (error) {
     layer.status = String(error);
   } finally {
-    layer.loading = false;
-    if (!sceneLoadingTitle.value) modelLoading.value = null;
-    releasePending();
+    if (!delegated) {
+      layer.loading = false;
+      if (!sceneLoadingTitle.value) modelLoading.value = null;
+      releasePending();
+    }
   }
 }
 async function chooseGim() {
@@ -1734,10 +2993,11 @@ async function choose(directory: boolean) {
     return;
   }
   try {
-    const picked = await pickDirectory(() => directoryPicker.value?.click());
-    if (picked) {
-      await open(picked.files, true, picked.paths, undefined, false, {
-        source: { kind: 'directory', fileName: picked.name, handle: picked.handle },
+    const handle = await pickDirectoryHandle(() => directoryPicker.value?.click());
+    if (handle) {
+      await open([], true, [], undefined, false, {
+        directoryHandle: handle,
+        source: { kind: 'directory', fileName: handle.name, handle },
       });
     }
   } catch (error) {
@@ -1763,16 +3023,25 @@ async function drop(event: DragEvent) {
         message.value = '请在「加载模型」中选择「加载目录（流式 SOG／LCC／LCC2）」';
         return;
       }
-      const files: File[] = [],
-        paths: string[] = [];
-      await collectDirectoryFiles(handle, handle.name, files, paths);
-      await open(files, true, paths, undefined, false, {
+      await open([], true, [], undefined, false, {
+        directoryHandle: handle,
         source: { kind: 'directory', fileName: handle.name, handle },
       });
     } catch (error) {
       message.value = String(error);
     }
   } else if (file) {
+    if (/\.json$/i.test(file.name)) {
+      try {
+        const preview = JSON.parse(await file.text()) as Record<string, unknown>;
+        if (preview && Array.isArray(preview.entities)) {
+          await loadSemanticJsonFile(file);
+          return;
+        }
+      } catch {
+        // Fall through to normal file loader
+      }
+    }
     let handle: PickedFileHandle | undefined;
     try {
       const maybe = await (
@@ -1862,9 +3131,18 @@ function buildCurrentSceneRecord(name: string): SavedSceneRecord {
     projectionMode: v.projectionMode,
     coordLabelMode: v.coordLabelMode,
     coordFormat: v.coordFormat,
-    sideLabel: v.sideLabel,
+    sideLabel: v.labelLeaderMode === 'side',
     sideLabelOffset: v.sideLabelOffset,
+    labelLeaderMode: v.labelLeaderMode,
+    poleHeight: v.poleHeight,
     showLineLabels: v.showLineLabels,
+    showTowerFrames: v.showTowerFrames,
+    showFrameCorners: v.showFrameCorners,
+    showOuterAuxPoints: v.showOuterAuxPoints,
+    heightOffset: Number.isFinite(v.heightOffset) ? v.heightOffset : 0,
+    clampFrameToSlope: v.clampFrameToSlope,
+    elevationFileName: v.elevationFileName,
+    elevationSummary: v.elevationSummary,
     data: sanitizeVectorDataForSave(toRaw(v.data)),
   }));
   return {
@@ -1878,11 +3156,27 @@ function buildCurrentSceneRecord(name: string): SavedSceneRecord {
     base: base ? clonePlain(base) : undefined,
     settings: {
       gaussianToneMapping: gaussianToneMapping.value,
+      exposure: exposure.value,
+      gaussianAntiAlias: gaussianAntiAlias.value,
+      gaussianAntiAliasFilterSize: gaussianAntiAliasFilterSize.value,
+      alphaClipForward: alphaClipForward.value,
+      viewerBackground: viewerBackground.value,
+      contrast: contrast.value,
+      saturation: saturation.value,
+      highlights: highlights.value,
+      shadows: shadows.value,
+      sharpness: sharpness.value,
+      cameraFov: cameraFov.value,
+      shUpdateAngle: shUpdateAngle.value,
+      minPixelSize: minPixelSize.value,
+      highPrecisionBuffer: highPrecisionBuffer.value,
+      radialSorting: radialSorting.value,
       nativeResolution: nativeResolution.value,
       renderQuality: renderQuality.value,
       showGrid: showGrid.value,
       showAxes: showAxes.value,
       projection: projectionMode.value,
+      labelMaxDist: vectorLabelMaxDist.value,
     },
     map: {
       visible: parentVisible.value,
@@ -1965,10 +3259,7 @@ async function resolveLayerFilesFromHandle(
   if (!ok) return null;
   try {
     if (handle.kind === 'directory') {
-      const files: File[] = [];
-      const paths: string[] = [];
-      await collectDirectoryFiles(handle, handle.name, files, paths);
-      return files.length ? { files, paths, handle } : null;
+      return { files: [], paths: [], handle };
     }
     const file = await handle.getFile();
     return { files: [file], paths: [file.name], handle };
@@ -2028,11 +3319,11 @@ async function linkMissingLayer(index: number) {
   if (!item) return;
   try {
     if (item.record.kind === 'directory') {
-      const picked = await pickDirectory(() => showNotice('当前浏览器不支持目录句柄选择'));
-      if (!picked) return;
-      item.files = picked.files;
-      item.paths = picked.paths;
-      item.handle = picked.handle;
+      const handle = await pickDirectoryHandle(() => showNotice('当前浏览器不支持目录句柄选择'));
+      if (!handle) return;
+      item.files = [];
+      item.paths = [];
+      item.handle = handle;
       item.ready = true;
     } else {
       const isGim = item.record.kind === 'gim';
@@ -2070,6 +3361,8 @@ async function confirmRelinkAndLoad() {
 }
 async function loadSceneWithItems(record: SavedSceneRecord, items: PendingLayerLink[]) {
   stopAlignTool();
+  stopMeasureTool();
+  measurementsRef.value?.clearAll();
   annotationsRef.value?.clearMarks();
   transformOpen.value = false;
   layerClipOpen.value = false;
@@ -2114,7 +3407,8 @@ async function loadSceneWithItems(record: SavedSceneRecord, items: PendingLayerL
       handle: rawHandle,
     };
     const beforeIds = new Set(layers.map((l) => l.id));
-    await open(item.files!, isDir, item.paths ?? item.files!.map((f) => f.name), undefined, false, {
+    await open(item.files ?? [], isDir, item.paths ?? (item.files ?? []).map((f) => f.name), undefined, false, {
+      directoryHandle: isDir && item.handle?.kind === 'directory' ? item.handle : undefined,
       source,
       preset: clonePlain({ ...item.record, handle: undefined }),
     });
@@ -2149,7 +3443,14 @@ async function loadSceneWithItems(record: SavedSceneRecord, items: PendingLayerL
         coordFormat: vecRec.coordFormat,
         sideLabel: vecRec.sideLabel,
         sideLabelOffset: vecRec.sideLabelOffset,
+        labelLeaderMode: vecRec.labelLeaderMode ?? (vecRec.sideLabel ? 'side' : 'above'),
+        poleHeight: vecRec.poleHeight ?? 1.5,
         showLineLabels: vecRec.showLineLabels,
+        showTowerFrames: vecRec.showTowerFrames ?? false,
+        showFrameCorners: vecRec.showFrameCorners ?? false,
+        showOuterAuxPoints: vecRec.showOuterAuxPoints ?? false,
+        heightOffset: vecRec.heightOffset ?? 0,
+        clampFrameToSlope: vecRec.clampFrameToSlope ?? false,
       };
       try {
         await viewer.addVector(id, data, origin, vecOptions);
@@ -2170,8 +3471,16 @@ async function loadSceneWithItems(record: SavedSceneRecord, items: PendingLayerL
           coordFormat: vecOptions.coordFormat,
           sideLabel: vecOptions.sideLabel,
           sideLabelOffset: vecOptions.sideLabelOffset,
+          labelLeaderMode: vecOptions.labelLeaderMode,
+          poleHeight: vecOptions.poleHeight,
           showLineLabels: vecOptions.showLineLabels,
-          heightOffset: 0,
+          showTowerFrames: vecOptions.showTowerFrames,
+          showFrameCorners: vecOptions.showFrameCorners,
+          showOuterAuxPoints: vecOptions.showOuterAuxPoints,
+          heightOffset: vecOptions.heightOffset,
+          clampFrameToSlope: vecOptions.clampFrameToSlope,
+          elevationFileName: vecRec.elevationFileName,
+          elevationSummary: vecRec.elevationSummary,
           towerOverrides: {},
           isTowerList: towerInfo.isTowerList,
           towers: towerInfo.items,
@@ -2213,16 +3522,71 @@ async function loadSceneWithItems(record: SavedSceneRecord, items: PendingLayerL
   }
   if (record.settings) {
     if (record.settings.gaussianToneMapping !== undefined) {
-      gaussianToneMapping.value = record.settings.gaussianToneMapping;
-      viewer?.setGaussianToneMapping(record.settings.gaussianToneMapping);
+      const savedTone = record.settings.gaussianToneMapping;
+      const mode: GaussianToneMapping =
+        typeof savedTone === 'boolean' ? (savedTone ? 'aces' : 'none') : savedTone;
+      gaussianToneMapping.value = mode;
+      viewer?.setGaussianToneMapping(mode);
+    }
+    if (record.settings.exposure !== undefined) {
+      exposure.value = record.settings.exposure;
+      viewer?.setExposure(record.settings.exposure);
+    }
+    if (record.settings.gaussianAntiAlias !== undefined) {
+      gaussianAntiAlias.value = record.settings.gaussianAntiAlias;
+      viewer?.setGaussianAntiAlias(record.settings.gaussianAntiAlias);
+    }
+    if (record.settings.gaussianAntiAliasFilterSize !== undefined) {
+      gaussianAntiAliasFilterSize.value = record.settings.gaussianAntiAliasFilterSize;
+      viewer?.setGaussianAntiAliasFilterSize(record.settings.gaussianAntiAliasFilterSize);
+    }
+    if (record.settings.alphaClipForward !== undefined) {
+      alphaClipForward.value = record.settings.alphaClipForward;
+      viewer?.setAlphaClipForward(record.settings.alphaClipForward);
+    }
+    if (record.settings.viewerBackground) {
+      viewerBackground.value = record.settings.viewerBackground;
+      viewer?.setViewerBackground(record.settings.viewerBackground);
+    }
+    if (record.settings.contrast !== undefined) contrast.value = record.settings.contrast;
+    if (record.settings.saturation !== undefined) saturation.value = record.settings.saturation;
+    if (record.settings.highlights !== undefined) highlights.value = record.settings.highlights;
+    if (record.settings.shadows !== undefined) shadows.value = record.settings.shadows;
+    if (record.settings.sharpness !== undefined) sharpness.value = record.settings.sharpness;
+    viewer?.setColorGrading({
+      contrast: contrast.value,
+      saturation: saturation.value,
+      highlights: highlights.value,
+      shadows: shadows.value,
+      sharpness: sharpness.value,
+    });
+    if (record.settings.cameraFov !== undefined) {
+      cameraFov.value = record.settings.cameraFov;
+      viewer?.setCameraFov(record.settings.cameraFov);
+    }
+    if (record.settings.shUpdateAngle !== undefined) {
+      shUpdateAngle.value = record.settings.shUpdateAngle;
+      viewer?.setShUpdateAngle(record.settings.shUpdateAngle);
+    }
+    if (record.settings.minPixelSize !== undefined) {
+      minPixelSize.value = record.settings.minPixelSize;
+      viewer?.setMinPixelSize(record.settings.minPixelSize);
+    }
+    if (record.settings.highPrecisionBuffer !== undefined) {
+      highPrecisionBuffer.value = record.settings.highPrecisionBuffer;
+      viewer?.setHighPrecisionBuffer(record.settings.highPrecisionBuffer);
+    }
+    if (record.settings.radialSorting !== undefined) {
+      radialSorting.value = record.settings.radialSorting;
+      viewer?.setRadialSorting(record.settings.radialSorting);
     }
     if (record.settings.nativeResolution !== undefined) {
       nativeResolution.value = record.settings.nativeResolution;
       viewer?.setNativeResolution(record.settings.nativeResolution);
     }
-    if (record.settings.renderQuality) {
+    if (record.settings.renderQuality && renderQualities[record.settings.renderQuality]) {
       renderQuality.value = record.settings.renderQuality;
-      viewer?.setRenderQuality(record.settings.renderQuality);
+      applyBudgetMillion(Math.round(renderQualities[record.settings.renderQuality].budget / 10_000));
     }
     if (record.settings.showGrid !== undefined) {
       showGrid.value = record.settings.showGrid;
@@ -2235,6 +3599,10 @@ async function loadSceneWithItems(record: SavedSceneRecord, items: PendingLayerL
     if (record.settings.projection) {
       projectionMode.value = record.settings.projection;
       viewer?.projection(record.settings.projection === 'ortho');
+    }
+    if (record.settings.labelMaxDist !== undefined) {
+      vectorLabelMaxDist.value = record.settings.labelMaxDist;
+      viewer?.setVectorLabelMaxDist(record.settings.labelMaxDist);
     }
   }
   if (record.map) {
@@ -2312,22 +3680,22 @@ onUnmounted(() => {
 </script>
 <template>
   <main ref="viewport" class="viewer" :class="{'gim-view':gimMode}" @dragover.prevent @drop.prevent="drop">
-    <canvas @pointerdown="press=[$event.clientX,$event.clientY]" @pointermove="hoverAlignSnap" @pointerleave="align.hover=undefined" @pointerup="pickPart" ref="canvas" tabindex="0" aria-label="高斯浏览场景" />
+    <canvas @pointerdown="onCanvasPointerDown" @pointermove="hoverAlignSnap" @pointerleave="align.hover=undefined; semanticDraw.hover=undefined" @pointerup="pickPart" @pointercancel="onCanvasPointerCancel" ref="canvas" tabindex="0" aria-label="高斯浏览场景" />
     <div class="bars">
       <div class="bar primary">
-        <nav aria-label="当前位置"><RouterLink to="/">高斯视界</RouterLink><span aria-hidden="true">›</span><b>{{gimMode?'GIM 模型浏览':'高斯浏览'}}</b></nav>
-        <details ref="menu" class="load" @keydown.esc="menu && (menu.open = false)"
+        <nav aria-label="当前位置"><RouterLink to="/">高斯视界</RouterLink><span aria-hidden="true">›</span><b>{{gimMode?'高斯·GIM':'高斯浏览'}}</b></nav>
+        <details ref="menu" class="load" @keydown.esc="event => onMenuEsc(menu, event)"
           @focusout="event => { if (menu && !menu.contains(event.relatedTarget as Node)) menu.open = false; }">
           <summary><ViewerIcon name="folder" />加载模型<ViewerIcon name="down" /></summary>
           <div class="choices">
             <button v-if="gimMode" @click="chooseGim">加载 GIM 模型</button>
             <button @click="choose(false)">加载模型文件（PLY／SPZ／SOG／LAS／COPC）</button>
             <button @click="choose(true)">加载目录（流式 SOG／LCC／LCC2）</button>
-            <button @click="chooseVector('kml')">加载 KMZ／KML</button>
-            <button @click="chooseVector('shp')">加载 SHP</button>
+            <button @click="chooseVector">加载 KML／KMZ／SHP</button>
+            <button v-if="gimMode" @click="chooseSemanticJson">加载语义单体（JSON）</button>
           </div>
         </details>
-        <details ref="sceneMenu" class="load scene-menu" @keydown.esc="sceneMenu && (sceneMenu.open = false)"
+        <details ref="sceneMenu" class="load scene-menu" @keydown.esc="event => onMenuEsc(sceneMenu, event)"
           @focusout="event => { if (sceneMenu && !sceneMenu.contains(event.relatedTarget as Node)) sceneMenu.open = false; }">
           <summary><ViewerIcon name="layers" />场景<ViewerIcon name="down" /></summary>
           <div class="choices scene-choices">
@@ -2345,15 +3713,144 @@ onUnmounted(() => {
             </div>
           </div>
         </details>
+        <button v-if="gimMode" type="button" title="基于已配准 GIM 与原始 PLY 异步生成高斯语义单体" @click="semanticGenOpen = true">单体语义化</button>
+        <details v-if="gimMode && semanticLayer" ref="semanticExportMenu" class="load sem-export-menu" @keydown.esc="event => onMenuEsc(semanticExportMenu, event)"
+          @focusout="event => { if (semanticExportMenu && !semanticExportMenu.contains(event.relatedTarget as Node)) semanticExportMenu.open = false; }">
+          <summary>导出语义<ViewerIcon name="down" /></summary>
+          <div class="choices sem-export-panel">
+            <div class="sem-export-scope">
+              <button type="button" :class="{ active: semanticExportScope === 'all' }" @click="semanticExportScope = 'all'">全站</button>
+              <button type="button" :class="{ active: semanticExportScope === 'bay' }" :disabled="!semanticActiveBay" @click="semanticExportScope = 'bay'">当前间隔</button>
+              <button type="button" :class="{ active: semanticExportScope === 'selected' }" :disabled="semanticSelectedId === undefined" @click="semanticExportScope = 'selected'">当前设备</button>
+            </div>
+            <button type="button" @click="handleSemanticExport('xlsx')">Excel (.xlsx) · 台账复核与回导</button>
+            <button type="button" @click="handleSemanticExport('csv')">CSV (.csv) · 扁平数据交换</button>
+            <button type="button" @click="handleSemanticExport('json')">JSON (.json) · 完整语义与 OBB</button>
+            <button type="button" @click="handleSemanticExport('xml')">XML (.xml) · 巡视点位模型</button>
+            <div class="scene-sep">台账回填</div>
+            <button type="button" @click="triggerImportReviewXlsx">导入 Excel (.xlsx) 回填更新</button>
+          </div>
+        </details>
+      </div>
+      <div v-if="gimMode && (semanticDraw.active || editingSemanticSubVolume)" class="sem-draw-dock" role="region" aria-label="语义框绘制与编辑工具条">
+        <div class="bar sem-draw-bar">
+          <template v-if="semanticDraw.active">
+            <span class="sem-draw-title">补绘 · {{ semanticDraw.pointName }}</span>
+            <i class="divider" aria-hidden="true" />
+            <div class="sem-draw-modes" role="group" aria-label="绘制方式">
+              <button type="button" :class="{ on: semanticDraw.mode === 'diagonal' }" @click="setSemanticDrawMode('diagonal')">对角线</button>
+              <button type="button" :class="{ on: semanticDraw.mode === 'three-point' }" @click="setSemanticDrawMode('three-point')">三点拉伸</button>
+            </div>
+            <span class="sem-draw-step">{{ semanticDrawStepText }}</span>
+            <button type="button" class="sem-draw-act primary" :disabled="semanticDraw.points.length < 1" @click="applySemanticManualDims(true)">完成确认</button>
+            <button type="button" class="sem-draw-act danger" @click="cancelSemanticSubDraw">取消</button>
+          </template>
+          <template v-else-if="editingSemanticSubVolume">
+            <span class="sem-draw-title">编辑 · {{ editingSemanticSubVolume.name }}</span>
+            <i class="divider" aria-hidden="true" />
+            <span class="sem-draw-step">拖拽箭头平移 · 圆环旋转 · 面柄推拉</span>
+            <button type="button" class="sem-draw-act" @click="startSemanticSubDraw(editingSemanticSubVolume.name)">重绘</button>
+            <button type="button" class="sem-draw-act primary" @click="finishSemanticSubEdit">完成确认</button>
+          </template>
+        </div>
+        <div v-if="(semanticDraw.active && semanticDraw.points.length >= 1) || (!semanticDraw.active && editingSemanticSubVolume)" class="sem-draw-dims">
+          <label><span>长</span><input v-model.number="semanticDraw.dims.x" type="number" min="0.05" max="100" step="0.01" @input="applySemanticManualDims(false)" @keydown.enter.prevent="applySemanticManualDims(true)" /><em>m</em></label>
+          <label><span>宽</span><input v-model.number="semanticDraw.dims.y" type="number" min="0.05" max="100" step="0.01" @input="applySemanticManualDims(false)" @keydown.enter.prevent="applySemanticManualDims(true)" /><em>m</em></label>
+          <label><span>高</span><input v-model.number="semanticDraw.dims.z" type="number" min="0.05" max="100" step="0.01" @input="applySemanticManualDims(false)" @keydown.enter.prevent="applySemanticManualDims(true)" /><em>m</em></label>
+          <button v-if="semanticDraw.active" type="button" class="sem-draw-apply" @click="applySemanticManualDims(true)">确认生成</button>
+        </div>
       </div>
       <div class="bar tools" role="group" aria-label="视图与面板">
         <button title="回中" @click="viewer?.fit()"><ViewerIcon name="center" />回中</button>
         <label class="projection"><ViewerIcon name="cube" /><select aria-label="视图" v-model="projectionMode"><option value="perspective">透视</option><option value="ortho">轴测</option></select></label>
         <i class="divider" aria-hidden="true" />
         <button :aria-expanded="panel === 'annotations'" @click="togglePanel('annotations')">标注</button>
+        <details ref="measureMenu" class="load measure-menu" @keydown.esc="event => onMenuEsc(measureMenu, event)"
+          @focusout="event => { if (measureMenu && !measureMenu.contains(event.relatedTarget as Node)) measureMenu.open = false; }">
+          <summary :class="{ 'measure-active': Boolean(measureMode) }" title="场景测量工具（距离测量、面积测量、标高查询）">
+            <ViewerIcon name="ruler" />{{ measureButtonLabel }}<ViewerIcon name="down" />
+          </summary>
+          <div class="choices measure-choices">
+            <button type="button" :class="{ active: measureMode === 'distance' }" @click="selectMeasureMode('distance')">
+              <span>距离测量</span><small v-if="measureMode === 'distance'">✓</small>
+            </button>
+            <button type="button" :class="{ active: measureMode === 'area' }" @click="selectMeasureMode('area')">
+              <span>面积测量</span><small v-if="measureMode === 'area'">✓</small>
+            </button>
+            <button type="button" :class="{ active: measureMode === 'elevation' }" @click="selectMeasureMode('elevation')">
+              <span>标高查询</span><small v-if="measureMode === 'elevation'">✓</small>
+            </button>
+            <template v-if="measureMode || measureCount > 0">
+              <div class="measure-menu-sep" aria-hidden="true" />
+              <button type="button" @click="measureMenu && (measureMenu.open = false); measurementsRef?.toggleManager()">
+                测量面板{{ measureCount > 0 ? `（${measureCount}）` : '' }}
+              </button>
+              <button v-if="measureCount > 0" type="button" class="danger" @click="clearMeasurements">
+                清空测量（{{ measureCount }}）
+              </button>
+              <button v-if="measureMode" type="button" @click="measureMenu && (measureMenu.open = false); stopMeasureTool()">
+                退出测量
+              </button>
+            </template>
+          </div>
+        </details>
         <button :aria-expanded="panel === 'clip'" @click="togglePanel('clip')"><ViewerIcon name="clip" />剖切</button>
         <button :aria-expanded="panel === 'map'" @click="togglePanel('map')"><ViewerIcon name="map" />地图</button>
         <button :aria-expanded="layersOpen" @click="layersOpen = !layersOpen"><ViewerIcon name="layers" />图层</button>
+        <i class="divider" aria-hidden="true" />
+        <button
+          type="button"
+          class="speed-scrub-btn"
+          :class="{ dragging: speedDragging }"
+          title="按住左右拖拽调速 · 滚轮微调 · 双击复位 · 键盘 +/-"
+          @pointerdown="onSpeedPointerDown"
+          @pointermove="onSpeedPointerMove"
+          @pointerup="onSpeedPointerUp"
+          @pointercancel="onSpeedPointerUp"
+          @wheel.prevent="onSpeedWheel"
+          @dblclick="resetNavSpeed"
+        >
+          <span class="scrub-arrow" aria-hidden="true">‹</span>
+          <span class="speed-text">速度 <b class="speed-val">{{ formatSpeedFactor(navSpeedFactor) }}</b></span>
+          <span class="scrub-arrow" aria-hidden="true">›</span>
+        </button>
+        <div ref="qualityRulerWrap" class="quality-ruler-wrap">
+          <button
+            type="button"
+            class="quality-toggle-btn"
+            :aria-expanded="qualityRulerOpen"
+            :title="renderQualityHint || `当前性能档位：${qualityTierLabel}（${qualityBudgetMillion}万 / 上限${qualityMaxMillion}万），点击展开流畅-精细刻度尺`"
+            @click="qualityRulerOpen = !qualityRulerOpen"
+          >
+            性能
+          </button>
+          <div v-if="qualityRulerOpen" class="quality-ruler-pop" role="group" aria-label="性能刻度尺">
+            <span class="ruler-end">流畅</span>
+            <div
+              class="ruler-track"
+              :title="`当前：${qualityBudgetMillion}万 / 上限 ${qualityMaxMillion}万`"
+              @pointerdown="onRulerPointerDown"
+              @pointermove="onRulerPointerMove"
+              @pointerup="onRulerPointerUp"
+              @pointercancel="onRulerPointerUp"
+            >
+              <div class="ruler-fill" :style="{ width: `${(qualityActiveTick / QUALITY_TICKS) * 100}%` }" />
+              <div class="ruler-ticks">
+                <span
+                  v-for="i in QUALITY_TICKS + 1"
+                  :key="i - 1"
+                  class="ruler-tick"
+                  :class="{
+                    major: (i - 1) % 5 === 0,
+                    active: (i - 1) <= qualityActiveTick,
+                    current: (i - 1) === qualityActiveTick,
+                  }"
+                />
+              </div>
+            </div>
+            <span class="ruler-end">精细</span>
+          </div>
+        </div>
         <button :aria-expanded="panel === 'settings'" @click="togglePanel('settings')"><ViewerIcon name="settings" />设置</button>
       </div>
     </div>
@@ -2362,6 +3859,29 @@ onUnmounted(() => {
       <GimTree :hidden="selected.gim.hidden" :root="selected.gim.data.root" :ifc-group="selected.gim.data.ifcGroup" :chosen="selected.gim.chosen"
         :loading-id="selected.gim.loadingId" :revision="selected.gim.revision"
         @visible="setPartVisible" @select="choosePart" @focus="focusPart"/>
+    </aside>
+    <aside v-else-if="gimMode && semanticLayer && semanticExpanded" class="gim-tree viewer-panel semantic-left-panel" aria-label="语义单体树">
+      <header>
+        <h2>语义单体树</h2>
+        <button type="button" aria-label="关闭语义树" @click="semanticExpanded = false"><ViewerIcon name="close" /></button>
+      </header>
+      <div class="semantic-panel-body">
+        <div class="semantic-scope-bar">
+          <button type="button" :class="{ active: semanticBoxScope === 'bay' }" @click="semanticBoxScope = 'bay'">当前间隔</button>
+          <button type="button" :class="{ active: semanticBoxScope === 'selected' }" @click="semanticBoxScope = 'selected'">仅选中项</button>
+          <button type="button" :class="{ active: semanticBoxScope === 'all' }" @click="semanticBoxScope = 'all'">全显线框</button>
+        </div>
+        <SemanticTree
+          :entities="semanticLayer.entities"
+          :ledger="semanticLedger"
+          :selected-id="semanticSelectedId"
+          :active-sub-volume-name="semanticActiveSubName"
+          @select="ent => selectSemanticEntity(ent, true)"
+          @select-sub="selectSemanticSubFromTree"
+          @hover="id => { semanticHoveredId = id; }"
+          @select-bay="bay => { semanticActiveBay = bay; }"
+        />
+      </div>
     </aside>
     <aside v-if="layersOpen || panel" class="dock">
       <section v-if="layersOpen" class="viewer-panel layer-panel" aria-label="图层">
@@ -2377,7 +3897,15 @@ onUnmounted(() => {
               </div>
             </div>
           </div>
-          <p v-if="!layers.length && !vectors.length && !configured" class="empty">尚未加载图层</p>
+          <p v-if="!layers.length && !vectors.length && !semanticLayer && !configured" class="empty">尚未加载图层</p>
+          <div v-if="semanticLayer" class="layer-row">
+            <button class="layer-name" :aria-expanded="semanticExpanded" :aria-pressed="semanticExpanded" @click="semanticExpanded = !semanticExpanded">
+              <span class="layer-title">单体 · {{ semanticLayer.name }} ({{ semanticLayer.entities.length }})</span>
+            </button>
+            <button type="button" title="卸载语义单体图层" aria-label="卸载语义单体图层" @click="unloadSemanticLayer"><ViewerIcon name="unload" /></button>
+            <button type="button" title="定位到语义单体区域" aria-label="定位到语义单体区域" @click="focusSemanticLayer"><ViewerIcon name="locate" /></button>
+            <button type="button" :aria-pressed="semanticVisible" title="显示/隐藏线框" aria-label="显示/隐藏语义线框" @click="semanticVisible = !semanticVisible"><ViewerIcon :name="semanticVisible ? 'eye' : 'hidden'" /></button>
+          </div>
           <div v-for="v in vectors" :key="'vector-'+v.id" class="layer-row">
             <button class="layer-name" :aria-pressed="selectedId===v.id" @click="selectVector(v.id)"><span class="layer-title">{{ v.name }}</span></button>
             <button :aria-label="'卸载 '+v.name" title="卸载" @click="removeVector(v.id)"><ViewerIcon name="unload" /></button>
@@ -2412,60 +3940,129 @@ onUnmounted(() => {
         <div class="panel-body">
           <div v-if="panel === 'annotations'" id="annotation-fields"></div>
           <template v-if="panel==='vector' && currentVector">
-            <b>{{ currentVector.name }}</b>
-            <label class="toggle">透视显示<input type="checkbox" v-model="currentVector.overlay" @change="viewer?.setVectorOverlay(currentVector.id,currentVector.overlay)"></label>
-            <label class="field">贴合模式<select aria-label="贴合模式" v-model="currentVector.projectionMode" :disabled="currentVector.projecting" @change="updateVectorOptions(currentVector, currentVector.projectionMode !== 'off')">
-              <option value="points-and-smooth-lines">点线平滑贴合表面（滤波去噪）</option>
-              <option value="ground-under-canopy">贴合底层地面（仰视穿透树冠）</option>
-              <option value="points-and-straight-lines">点与端点贴合（线段直连）</option>
-              <option value="points-only">仅投影点与标注（不投影线）</option>
-              <option value="off">不贴合模型（按原高／底图地形）</option>
-            </select></label>
-            <p v-if="vectorHeightHint" class="vector-height-hint" :class="vectorHeightHint.level" role="status">{{ vectorHeightHint.text }}</p>
-            <button v-if="currentVector.projectionMode !== 'off'" type="button" class="apply-origin" :disabled="currentVector.projecting" @click="updateVectorOptions(currentVector, true)">{{ currentVector.projecting ? '正在采样高斯表面…' : '重新贴合高斯表面' }}</button>
-            <div class="field vector-elev-field">
-              <span>高程配准</span>
-              <span class="vector-elev-actions">
-                <button type="button" class="vector-elev-btn" :disabled="currentVector.projecting" @click="chooseElevationFile">{{ currentVector.elevationFileName ? '更换 .DAT' : '选择 .DAT 高程' }}</button>
-                <button v-if="currentVector.elevationFileName" type="button" class="vector-elev-btn secondary" :disabled="currentVector.projecting" @click="clearElevationFile(currentVector)">清除</button>
-              </span>
+            <div class="vec-header">
+              <strong class="vec-title" :title="currentVector.name">{{ currentVector.name }}</strong>
             </div>
-            <p v-if="currentVector.elevationFileName" class="vector-height-hint info" role="status">{{ currentVector.elevationFileName }}（{{ currentVector.elevationSummary }}）</p>
-            <label class="field vector-offset-field">
-              <span>高程偏移 ΔH</span>
-              <span class="vector-offset-ctrl">
-                <input type="number" aria-label="高程偏移" step="0.5" v-model.number="currentVector.heightOffset" :disabled="currentVector.projecting" @change="updateVectorOptions(currentVector)">
-                <span class="vector-offset-unit">m</span>
-              </span>
-            </label>
-            <label class="toggle">旁侧文字标注<input type="checkbox" v-model="currentVector.sideLabel" @change="updateVectorOptions(currentVector)"></label>
-            <div v-if="currentVector.sideLabel" class="field vector-range-field">
-              <span>旁侧偏移</span>
-              <span class="vector-range-ctrl">
-                <input type="range" aria-label="旁侧偏移距离" min="12" max="180" step="4" v-model.number="currentVector.sideLabelOffset" @input="updateVectorOptions(currentVector)">
-                <span class="vector-range-val">{{ currentVector.sideLabelOffset }} px</span>
-              </span>
-            </div>
-            <label class="toggle">显示线名称<input type="checkbox" v-model="currentVector.showLineLabels" @change="updateVectorOptions(currentVector)"></label>
-            <label class="field">点位坐标标注<select aria-label="点位坐标标注" v-model="currentVector.coordLabelMode" @change="updateVectorOptions(currentVector)">
-              <option value="tower-default">塔基／非白框点（默认）</option>
-              <option value="all">全部点位</option>
-              <option value="off">关闭</option>
-            </select></label>
-            <label v-if="currentVector.coordLabelMode !== 'off'" class="field">坐标格式<select aria-label="坐标格式" v-model="currentVector.coordFormat" @change="updateVectorOptions(currentVector)">
-              <option value="auto">跟随模型坐标系</option>
-              <option value="projected">投影坐标（E / N / H）</option>
-              <option value="wgs84">WGS 84 经纬度</option>
-              <option value="local">场景局部 XYZ</option>
-            </select></label>
-            <div v-for="(v,k) in {'格式':currentVector.format,'源坐标系':currentVector.crs,'高度模式':currentVector.heights,'要素数':currentVector.features.length}" :key="k" class="field"><span>{{ k }}</span><span>{{ v }}</span></div>
-            <div v-if="currentVector.towers.length" class="vector-tower-group">
-              <div class="layer-row vector-tower-header">
-                <button type="button" class="layer-name" :aria-expanded="currentVector.towersExpanded" @click="currentVector.towersExpanded = !currentVector.towersExpanded">
-                  <span class="layer-title">{{ currentVector.isTowerList ? '塔位列表' : '要素列表' }}（{{ currentVector.towers.length }}）</span>
-                </button>
+
+            <div class="vec-card">
+              <button type="button" class="vec-card-head" :aria-expanded="vectorSections.display" @click="vectorSections.display = !vectorSections.display">
+                <span class="vec-card-title"><span class="vec-caret" :class="{ open: vectorSections.display }">▸</span>显示内容</span>
+              </button>
+              <div v-if="vectorSections.display" class="vec-card-body">
+                <div class="vec-chip-grid">
+                  <button type="button" class="vec-chip" :class="{ on: currentVector.overlay }" :aria-pressed="currentVector.overlay" title="穿透高斯模型与地形遮挡，始终可见" @click="toggleVectorOverlay(currentVector)">
+                    <span class="vec-chip-dot"></span>透视显示
+                  </button>
+                  <button type="button" class="vec-chip" :class="{ on: currentVector.showLineLabels }" :aria-pressed="currentVector.showLineLabels" @click="toggleVectorDisplayFlag(currentVector, 'showLineLabels')">
+                    <span class="vec-chip-dot"></span>线名称
+                  </button>
+                  <button v-if="currentVector.isTowerList" type="button" class="vec-chip" :class="{ on: currentVector.showTowerFrames }" :aria-pressed="currentVector.showTowerFrames" @click="toggleVectorDisplayFlag(currentVector, 'showTowerFrames')">
+                    <span class="vec-chip-dot"></span>塔基方框
+                  </button>
+                  <button v-if="currentVector.isTowerList" type="button" class="vec-chip" :class="{ on: currentVector.showFrameCorners }" :aria-pressed="currentVector.showFrameCorners" @click="toggleVectorDisplayFlag(currentVector, 'showFrameCorners')">
+                    <span class="vec-chip-dot"></span>方框角点
+                  </button>
+                  <button v-if="currentVector.isTowerList" type="button" class="vec-chip" :class="{ on: currentVector.showOuterAuxPoints }" :aria-pressed="currentVector.showOuterAuxPoints" @click="toggleVectorDisplayFlag(currentVector, 'showOuterAuxPoints')">
+                    <span class="vec-chip-dot"></span>外围辅助点
+                  </button>
+                </div>
               </div>
-              <div v-if="currentVector.towersExpanded" class="vector-tower-body">
+            </div>
+
+            <div class="vec-card">
+              <button type="button" class="vec-card-head" :aria-expanded="vectorSections.elevation" @click="vectorSections.elevation = !vectorSections.elevation">
+                <span class="vec-card-title"><span class="vec-caret" :class="{ open: vectorSections.elevation }">▸</span>高程与贴合</span>
+              </button>
+              <div v-if="vectorSections.elevation" class="vec-card-body">
+                <label class="vec-stack-field">
+                  <span>高程贴合模式</span>
+                  <select aria-label="贴合模式" v-model="currentVector.projectionMode" :disabled="currentVector.projecting" @change="updateVectorOptions(currentVector, currentVector.projectionMode !== 'off')">
+                    <option value="off">按原高／配准高程</option>
+                    <option value="points-only">仅点位与标注贴合</option>
+                    <option value="points-and-straight-lines">点与端点贴合（线段直连）</option>
+                  </select>
+                </label>
+                <p v-if="vectorHeightHint" class="vector-height-hint" :class="vectorHeightHint.level" role="status">{{ vectorHeightHint.text }}</p>
+                <button v-if="currentVector.projectionMode !== 'off'" type="button" class="apply-origin" :disabled="currentVector.projecting" @click="updateVectorOptions(currentVector, true)">{{ currentVector.projecting ? '正在采样高斯表面…' : '重新贴合高斯表面' }}</button>
+
+                <div class="vec-dat-box">
+                  <div class="vec-dat-row">
+                    <span class="vec-sub-label">高程配准（.DAT）</span>
+                    <span class="vector-elev-actions">
+                      <button type="button" class="vector-elev-btn" :disabled="currentVector.projecting" @click="chooseElevationFile">{{ currentVector.elevationFileName ? '更换' : '导入 .DAT' }}</button>
+                      <button v-if="currentVector.elevationFileName" type="button" class="vector-elev-btn secondary" :disabled="currentVector.projecting" @click="clearElevationFile(currentVector)">清除</button>
+                    </span>
+                  </div>
+                </div>
+
+                <label class="vec-inline-field">
+                  <span>高程偏移 ΔH</span>
+                  <span class="vector-offset-ctrl">
+                    <input type="number" aria-label="高程偏移" step="0.5" v-model.number="currentVector.heightOffset" :disabled="currentVector.projecting" @change="updateVectorOptions(currentVector)">
+                    <span class="vector-offset-unit">m</span>
+                  </span>
+                </label>
+
+                <label v-if="currentVector.projectionMode === 'off' && currentVector.isTowerList" class="vec-toggle-row" title="以主塔实测高程为基准，在 ±2m 范围内将塔位及周边白框角点向下落模到真实坡面，立杆顶端统一抬升至设计高程上方">
+                  <span>塔位及周边落模贴坡</span>
+                  <input type="checkbox" v-model="currentVector.clampFrameToSlope" :disabled="currentVector.projecting" @change="updateVectorOptions(currentVector, false)">
+                </label>
+              </div>
+            </div>
+
+            <div class="vec-card">
+              <button type="button" class="vec-card-head" :aria-expanded="vectorSections.label" @click="vectorSections.label = !vectorSections.label">
+                <span class="vec-card-title"><span class="vec-caret" :class="{ open: vectorSections.label }">▸</span>标注样式</span>
+              </button>
+              <div v-if="vectorSections.label" class="vec-card-body">
+                <div class="vec-stack-field">
+                  <span>引线样式</span>
+                  <div class="vec-seg" role="group" aria-label="标注引线样式">
+                    <button type="button" :class="{ on: currentVector.labelLeaderMode === 'pole' }" :aria-pressed="currentVector.labelLeaderMode === 'pole'" @click="setVectorLeaderMode(currentVector, 'pole')">三维立杆</button>
+                    <button type="button" :class="{ on: currentVector.labelLeaderMode === 'side' }" :aria-pressed="currentVector.labelLeaderMode === 'side'" @click="setVectorLeaderMode(currentVector, 'side')">旁侧引线</button>
+                    <button type="button" :class="{ on: currentVector.labelLeaderMode === 'above' }" :aria-pressed="currentVector.labelLeaderMode === 'above'" @click="setVectorLeaderMode(currentVector, 'above')">正上居中</button>
+                  </div>
+                </div>
+                <div v-if="currentVector.labelLeaderMode === 'pole'" class="vec-inline-field">
+                  <span>立杆高度</span>
+                  <span class="vector-range-ctrl">
+                    <input type="range" aria-label="立杆高度" min="0.5" max="10" step="0.5" v-model.number="currentVector.poleHeight" @input="updateVectorOptions(currentVector)">
+                    <span class="vector-range-val">{{ currentVector.poleHeight.toFixed(1) }} m</span>
+                  </span>
+                </div>
+                <div v-else-if="currentVector.labelLeaderMode === 'side'" class="vec-inline-field">
+                  <span>旁侧偏移</span>
+                  <span class="vector-range-ctrl">
+                    <input type="range" aria-label="旁侧偏移距离" min="12" max="180" step="4" v-model.number="currentVector.sideLabelOffset" @input="updateVectorOptions(currentVector)">
+                    <span class="vector-range-val">{{ currentVector.sideLabelOffset }} px</span>
+                  </span>
+                </div>
+                <label class="vec-stack-field">
+                  <span>点位坐标标注</span>
+                  <select aria-label="点位坐标标注" v-model="currentVector.coordLabelMode" @change="updateVectorOptions(currentVector)">
+                    <option value="tower-default">仅主塔／非白框点（默认）</option>
+                    <option value="all">全部点位</option>
+                    <option value="off">关闭</option>
+                  </select>
+                </label>
+                <label v-if="currentVector.coordLabelMode !== 'off'" class="vec-stack-field">
+                  <span>坐标格式</span>
+                  <select aria-label="坐标格式" v-model="currentVector.coordFormat" @change="updateVectorOptions(currentVector)">
+                    <option value="auto">跟随模型坐标系</option>
+                    <option value="projected">投影坐标（E / N / H）</option>
+                    <option value="wgs84">WGS 84 经纬度</option>
+                    <option value="local">场景局部 XYZ</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <div v-if="currentVector.towers.length" class="vec-card">
+              <button type="button" class="vec-card-head" :aria-expanded="currentVector.towersExpanded" @click="currentVector.towersExpanded = !currentVector.towersExpanded">
+                <span class="vec-card-title"><span class="vec-caret" :class="{ open: currentVector.towersExpanded }">▸</span>{{ currentVector.isTowerList ? '塔位列表' : '要素列表' }}</span>
+                <span class="vec-badge">{{ currentVector.towers.length }}</span>
+              </button>
+              <div v-if="currentVector.towersExpanded" class="vec-card-body">
                 <div class="vector-tower-search">
                   <input type="text" :aria-label="currentVector.isTowerList ? '搜索塔号' : '搜索要素'" v-model.trim="currentVector.towerSearch" :placeholder="currentVector.isTowerList ? '搜索塔号（如 Z17）回车定位' : '搜索名称回车定位'" @keydown.enter.prevent="locateMatchedTower(currentVector)">
                   <button type="button" title="定位首个匹配项" aria-label="定位首个匹配项" @click="locateMatchedTower(currentVector)"><ViewerIcon name="locate" /></button>
@@ -2481,24 +4078,25 @@ onUnmounted(() => {
                       <button type="button" :aria-label="'显示 ' + t.name" :aria-pressed="isTowerVisible(currentVector, t.id)" :title="isTowerVisible(currentVector, t.id) ? '隐藏' : '显示'" @click="updateTowerOverride(currentVector, t.id, { visible: !isTowerVisible(currentVector, t.id) })"><ViewerIcon :name="isTowerVisible(currentVector, t.id) ? 'eye' : 'hidden'" /></button>
                     </div>
                     <div v-if="currentVector.expandedTowerId === t.id" class="tower-detail">
-                      <label class="field">
+                      <label class="vec-stack-field">
                         <span>显示样式</span>
                         <select :aria-label="t.name + ' 显示样式'" :value="getTowerLabelStyle(currentVector, t.id)" @change="updateTowerOverride(currentVector, t.id, { labelStyle: ($event.target as HTMLSelectElement).value as TowerLabelStyle })">
                           <option value="inherit">跟随全局</option>
-                          <option value="side">旁侧引线</option>
+                          <option value="pole">竖向三维立杆</option>
+                          <option value="side">旁侧斜向引线</option>
                           <option value="above">正上方居中</option>
                           <option value="hidden">隐藏标注</option>
                         </select>
                       </label>
-                      <div v-if="getTowerLabelStyle(currentVector, t.id) === 'side' || (getTowerLabelStyle(currentVector, t.id) === 'inherit' && currentVector.sideLabel)" class="field vector-range-field">
+                      <div v-if="getTowerLabelStyle(currentVector, t.id) === 'side' || (getTowerLabelStyle(currentVector, t.id) === 'inherit' && currentVector.labelLeaderMode === 'side')" class="vec-inline-field">
                         <span>文字偏移</span>
                         <span class="vector-range-ctrl">
                           <input type="range" :aria-label="t.name + ' 文字偏移'" min="12" max="180" step="4" :value="getTowerLabelOffset(currentVector, t.id)" @input="updateTowerOverride(currentVector, t.id, { labelOffset: Number(($event.target as HTMLInputElement).value) })">
                           <span class="vector-range-val">{{ getTowerLabelOffset(currentVector, t.id) }} px</span>
                         </span>
                       </div>
-                      <label v-if="t.frameVertexCount > 0" class="toggle">
-                        四周方框顶点标注（{{ t.frameVertexCount }}）
+                      <label v-if="t.frameVertexCount > 0" class="vec-toggle-row">
+                        <span>四周方框顶点标注（{{ t.frameVertexCount }}）</span>
                         <input type="checkbox" :checked="getTowerShowFrameVertices(currentVector, t.id)" @change="updateTowerOverride(currentVector, t.id, { showFrameVertices: ($event.target as HTMLInputElement).checked })">
                       </label>
                       <button v-if="Object.keys(getTowerOverride(currentVector, t.id)).length" type="button" class="vector-elev-btn secondary tower-reset-btn" @click="resetTowerOverride(currentVector, t.id)">恢复默认样式</button>
@@ -2713,33 +4311,183 @@ onUnmounted(() => {
             </div>
           </component>
           <template v-if="panel === 'settings'">
-            <label class="field">色调映射
-              <select v-model="gaussianToneMapping">
-                <option :value="false">原始色彩</option>
-                <option :value="true">ACES</option>
-              </select>
-            </label>
-            <label class="field">渲染分辨率
-              <select v-model="nativeResolution" :title="renderDimensions ? `当前绘制像素：${renderDimensions}` : undefined">
-                <option :value="true">原生（高清）</option>
-                <option :value="false">标准（性能）</option>
-              </select>
-            </label>
-            <label class="field">渲染质量
-              <select v-model="renderQuality">
-                <option v-for="(preset, key) in renderQualities" :key="key" :value="key">
-                  {{ preset.label }} · {{ preset.budget / 10000 }} 万
-                </option>
-              </select>
-            </label>
-            <p v-if="renderQualityHint" class="quality-hint" role="note">{{ renderQualityHint }}</p>
-            <label class="toggle">XOY 平面网格<input v-model="showGrid" type="checkbox" /></label>
-            <label class="toggle">XYZ 坐标轴<input v-model="showAxes" type="checkbox" /></label>
+            <div class="settings-group">
+              <div class="settings-group-head">
+                <span>画面效果</span>
+                <button
+                  type="button"
+                  class="settings-reset-btn"
+                  :disabled="isDefaultGaussianDisplay"
+                  title="恢复默认画面效果"
+                  @click="resetGaussianDisplay"
+                >重置</button>
+              </div>
+              <label class="field">色调映射
+                <select v-model="gaussianToneMapping">
+                  <option v-for="(preset, key) in gaussianToneMappings" :key="key" :value="key">
+                    {{ preset.label }}
+                  </option>
+                </select>
+              </label>
+              <label class="field" :title="gaussianToneMapping === 'none' ? '原始色彩模式下曝光不生效，请切换色调映射曲线' : '调节整体画面亮度（0.85～0.95 更柔和）'">曝光度
+                <span class="range-control" :class="{ disabled: gaussianToneMapping === 'none' }">
+                  <input v-model.number="exposure" type="range" min="0.5" max="1.5" step="0.02" :disabled="gaussianToneMapping === 'none'" />
+                  <output>{{ exposure.toFixed(2) }}</output>
+                </span>
+              </label>
+              <label class="field" title="对细小和远景高斯点启用低通滤波透明度补偿，抑制树冠等区域发白发亮">抗锯齿补偿
+                <select v-model="gaussianAntiAlias">
+                  <option v-for="(preset, key) in gaussianAntiAliases" :key="key" :value="key">
+                    {{ preset.label }}
+                  </option>
+                </select>
+              </label>
+              <label class="field" :title="gaussianAntiAlias === 'off' ? '抗锯齿补偿关闭时不生效' : '滤波方差（0.10 偏锐利，0.15～0.30 更柔和）'">滤波柔和度
+                <span class="range-control" :class="{ disabled: gaussianAntiAlias === 'off' }">
+                  <input v-model.number="gaussianAntiAliasFilterSize" type="range" min="0.05" max="0.4" step="0.05" :disabled="gaussianAntiAlias === 'off'" />
+                  <output>{{ gaussianAntiAliasFilterSize.toFixed(2) }}</output>
+                </span>
+              </label>
+              <label class="field" title="裁剪低透明度浮尘与半透明毛边，默认 0.004 保留最完整柔和过渡">边缘去噪
+                <span class="range-control">
+                  <input v-model.number="alphaClipForward" type="range" min="0.004" max="0.08" step="0.004" />
+                  <output>{{ alphaClipForward.toFixed(3) }}</output>
+                </span>
+              </label>
+              <label class="field">背景底色
+                <select v-model="viewerBackground">
+                  <option v-for="(preset, key) in viewerBackgrounds" :key="key" :value="key">
+                    {{ preset.label }}
+                  </option>
+                </select>
+              </label>
+            </div>
+            <div class="settings-group">
+              <div class="settings-group-head">
+                <span>高级调色</span>
+                <button
+                  type="button"
+                  class="settings-reset-btn"
+                  :disabled="isDefaultColorGrading"
+                  title="恢复默认高级调色参数"
+                  @click="resetColorGrading"
+                >重置</button>
+              </div>
+              <label class="field" title="微降对比度（0.92～0.96）可让亮暗过渡更柔和">对比度
+                <span class="range-control">
+                  <input v-model.number="contrast" type="range" min="0.6" max="1.4" step="0.02" />
+                  <output>{{ contrast.toFixed(2) }}</output>
+                </span>
+              </label>
+              <label class="field" title="略降饱和度可减少植被和亮部的刺眼感">饱和度
+                <span class="range-control">
+                  <input v-model.number="saturation" type="range" min="0.5" max="1.5" step="0.02" />
+                  <output>{{ saturation.toFixed(2) }}</output>
+                </span>
+              </label>
+              <label class="field" title="负值柔和压制树冠顶部与反光高光溢出，不影响暗部">高光抑制
+                <span class="range-control">
+                  <input v-model.number="highlights" type="range" min="-1.5" max="1.5" step="0.05" />
+                  <output>{{ highlights >= 0 ? '+' + highlights.toFixed(2) : highlights.toFixed(2) }}</output>
+                </span>
+              </label>
+              <label class="field" title="正值轻微提亮暗部细节，避免树冠阴影死黑">阴影提亮
+                <span class="range-control">
+                  <input v-model.number="shadows" type="range" min="-1.5" max="1.5" step="0.05" />
+                  <output>{{ shadows >= 0 ? '+' + shadows.toFixed(2) : shadows.toFixed(2) }}</output>
+                </span>
+              </label>
+              <label class="field" title="CAS 自适应微锐化，补回抗锯齿滤波后的细腻纹理">锐化增强
+                <span class="range-control">
+                  <input v-model.number="sharpness" type="range" min="0" max="0.6" step="0.02" />
+                  <output>{{ sharpness.toFixed(2) }}</output>
+                </span>
+              </label>
+            </div>
+            <div class="settings-group">
+              <div class="settings-group-head">
+                <span>渲染与性能</span>
+              </div>
+              <label class="field">渲染分辨率
+                <select v-model="nativeResolution" :title="renderDimensions ? `当前绘制像素：${renderDimensions}` : undefined">
+                  <option :value="true">原生（高清）</option>
+                  <option :value="false">标准（性能）</option>
+                </select>
+              </label>
+              <label class="field" title="性能刻度尺最右端（精细）对应的高斯点预算上限，单位：万点">性能上限
+                <div class="quality-max-row">
+                  <input v-model.number="qualityMaxMillion" type="number" min="300" max="6000" step="100" />
+                  <span class="quality-max-unit">万</span>
+                  <button v-if="gpuHardwareInfo" type="button" class="mini-reset-btn" title="按当前显卡自动填入推荐上限" @click="resetQualityMaxToHardware">推荐</button>
+                </div>
+              </label>
+              <div v-if="gpuHardwareInfo" class="hw-hint-card">
+                <div class="hw-hint-title">当前硬件</div>
+                <div class="hw-hint-gpu">{{ gpuHardwareInfo.gpu }}</div>
+                <div class="hw-hint-meta">建议上限 {{ gpuHardwareInfo.recommendedMaxMillion }} 万点 · 纹理上限 {{ gpuHardwareInfo.maxTextureSize }}</div>
+              </div>
+              <p v-if="renderQualityHint" class="quality-hint" role="note">{{ renderQualityHint }}</p>
+              <label class="field" title="越小保留的远景细碎枝叶与线缆越多，越大越省性能">细节保留
+                <select v-model.number="minPixelSize">
+                  <option :value="1">精细 · 1 px</option>
+                  <option :value="2">标准 · 2 px</option>
+                  <option :value="3">精简 · 3 px</option>
+                </select>
+              </label>
+              <label class="field" title="高精度模式减少色彩断层与几何抖动，会略增显存占用">缓冲精度
+                <select v-model="highPrecisionBuffer">
+                  <option :value="false">标准（紧凑）</option>
+                  <option :value="true">高精度（32 B）</option>
+                </select>
+              </label>
+              <label class="field" title="调整透视视角宽窄（45° 畸变小更扎实，60° 视野更广）">视角 FOV
+                <span class="range-control">
+                  <input v-model.number="cameraFov" type="range" min="30" max="75" step="1" />
+                  <output>{{ cameraFov }}°</output>
+                </span>
+              </label>
+              <label class="field" title="球谐颜色随视角旋转的重算角度，越小反光过渡越丝滑">SH 刷新
+                <select v-model.number="shUpdateAngle">
+                  <option :value="0">实时 · 0°</option>
+                  <option :value="2">细腻 · 2°</option>
+                  <option :value="10">标准 · 10°</option>
+                </select>
+              </label>
+              <label class="toggle" title="按到相机真实距离排序，大角度旋转环视时减少画面闪烁">径向排序（防旋转闪烁）<input v-model="radialSorting" type="checkbox" /></label>
+            </div>
+            <div class="settings-group">
+              <div class="settings-group-head">
+                <span>场景辅助</span>
+              </div>
+              <label class="field">标注视距
+                <select v-model.number="vectorLabelMaxDist">
+                  <option :value="150">近景 · 150 m</option>
+                  <option :value="400">中景 · 400 m</option>
+                  <option :value="1000">远景 · 1000 m</option>
+                  <option :value="0">不限距离</option>
+                </select>
+              </label>
+              <label class="toggle">XOY 平面网格<input v-model="showGrid" type="checkbox" /></label>
+              <label class="toggle">XYZ 坐标轴<input v-model="showAxes" type="checkbox" /></label>
+            </div>
           </template>
         </div>
       </section>
     </aside>
-    <CoordinateAnnotations ref="annotationsRef" v-if="canvas" :canvas="canvas" :engine="() => viewer" :active="panel === 'annotations'" :models="layers.filter(l=>!l.loading && viewer?.loaded(l.id))" :preferred="selectedId" @select="panel = 'annotations'" />
+    <CoordinateAnnotations ref="annotationsRef" v-if="canvas" :canvas="canvas" :engine="() => viewer" :active="panel === 'annotations'" :models="layers.filter(l=>!l.loading && viewer?.loaded(l.id))" :preferred="selectedId" @select="stopMeasureTool(); panel = 'annotations'" />
+    <SceneMeasurements
+      ref="measurementsRef"
+      v-if="canvas"
+      :canvas="canvas"
+      :engine="() => viewer"
+      :mode="measureMode"
+      :models="layers.filter(l=>!l.loading && viewer?.loaded(l.id))"
+      :scene-base="hasBase ? base : undefined"
+      @exit="stopMeasureTool"
+      @count-change="measureCount = $event"
+      @hint-change="measureHint = $event"
+      @notice="showNotice"
+    />
     <div class="view-gizmo viewer-gizmo" aria-label="快速视角"><ViewportCube /></div>
     <dialog :open="pointChoices.length>0" class="point-choices">
       <strong>选择点云</strong>
@@ -2782,17 +4530,16 @@ onUnmounted(() => {
     </dialog>
     <input ref="sceneConfigPicker" hidden type="file" accept=".json,.scene.json,.gim-scene.json" @change="handleImportSceneConfig" />
     <input ref="gimPicker" hidden type="file" accept=".gim" @change="select($event,false)">
-    <input ref="kmlPicker" hidden type="file" multiple accept=".kmz,.kml,.dat" @change="selectVectors">
-    <input ref="shpPicker" hidden type="file" multiple accept=".shp,.shx,.dbf,.prj,.cpg,.zip" @change="selectVectors">
+    <input ref="vectorPicker" hidden type="file" multiple accept=".kml,.kmz,.shp,.shx,.dbf,.prj,.cpg,.zip,.dat" @change="selectVectors">
     <input ref="elevationPicker" hidden type="file" accept=".dat,.txt,.csv" @change="selectElevationFile">
     <input ref="filePicker" hidden type="file" accept=".ply,.spz,.sog,.zip,.las,.copc.laz" @change="select($event, false)" />
     <input ref="directoryPicker" hidden type="file" webkitdirectory multiple @change="select($event, true)" />
+    <div v-if="activeSnapHover" class="snap-reticle" :class="activeSnapHover.kind==='顶点'?'vertex':activeSnapHover.kind==='边中点'?'mid':activeSnapHover.kind==='边线'?'edge':'face'"
+      :style="{ left: activeSnapHover.screen.x + 'px', top: activeSnapHover.screen.y + 'px' }">
+      <span class="snap-glyph" aria-hidden="true"></span>
+      <span class="snap-tag">{{ activeSnapHover.kind }}</span>
+    </div>
     <div v-if="align.active" class="align-pins" aria-label="点对点对齐标记">
-      <div v-if="align.hover" class="snap-reticle" :class="align.hover.kind==='顶点'?'vertex':align.hover.kind==='边中点'?'mid':align.hover.kind==='边线'?'edge':'face'"
-        :style="{ left: align.hover.screen.x + 'px', top: align.hover.screen.y + 'px' }">
-        <span class="snap-glyph" aria-hidden="true"></span>
-        <span class="snap-tag">{{ align.hover.kind }}</span>
-      </div>
       <template v-for="(scr, idx) in align.screens" :key="idx">
         <div v-if="scr?.source" class="align-anchor" :class="[idx===0?'source':'source2', { selected: isAlignSelected(idx as 0|1,'source') }]"
           :style="{ left: scr.source.x + 'px', top: scr.source.y + 'px' }">
@@ -2827,10 +4574,51 @@ onUnmounted(() => {
       </div>
     </div>
     <div v-if="notice" class="world-limit" role="status">{{ notice }}</div>
+    <SemanticInspector
+      v-if="gimMode"
+      :entity="semanticSelectedEntity"
+      :ledger-entry="semanticSelectedId !== undefined ? semanticLedger[semanticSelectedId] : undefined"
+      :highlight-mode="semanticHighlightMode"
+      :drawing-point-name="semanticDraw.active ? semanticDraw.pointName : undefined"
+      :can-confirm-draw="semanticDraw.active && semanticDraw.points.length >= 1"
+      :active-sub-volume-name="semanticActiveSubName"
+      :editing-sub-volume-name="editingSemanticSubVolume?.name"
+      @close="cancelSemanticSubDraw(); semanticSubEditing = false; semanticActiveSubName = undefined; semanticSelectedId = undefined; syncSemanticOverlay(); updateTool()"
+      @focus="semanticSelectedEntity && selectSemanticEntity(semanticSelectedEntity, true)"
+      @update:highlight-mode="mode => { semanticHighlightMode = mode; }"
+      @update-ledger="updateSemanticLedger"
+      @start-draw="startSemanticSubDraw"
+      @confirm-draw="applySemanticManualDims(true)"
+      @cancel-draw="cancelSemanticSubDraw"
+      @select-sub-volume="name => selectSemanticSubVolume(name, false)"
+      @edit-sub-volume="editSemanticSubVolume"
+      @finish-sub-edit="finishSemanticSubEdit"
+      @delete-sub-volume="deleteSemanticSubVolume"
+    />
+    <SemanticGenerateModal
+      v-if="gimMode"
+      :open="semanticGenOpen"
+      :gim-name="activeGimLayer?.name"
+      :gim-digest="activeGimLayer?.gim?.digest"
+      :initial-matrix="activeGimMatrix"
+      @close="semanticGenOpen = false"
+      @submitted="onSemanticTaskSubmitted"
+    />
+    <div v-if="semanticTask.active" class="sem-task-card" role="status" aria-live="polite">
+      <div class="sem-task-head">
+        <strong>高斯单体语义化</strong>
+        <span>{{ Math.round(semanticTask.progress) }}%</span>
+      </div>
+      <small>{{ semanticTask.stage }}</small>
+      <div class="sem-task-track">
+        <div class="sem-task-fill" :style="{ width: `${Math.min(100, Math.max(2, semanticTask.progress))}%` }" />
+      </div>
+      <button type="button" class="sem-task-cancel" @click="cancelRunningSemanticTask">取消计算</button>
+    </div>
     <ViewportWatermark :module="gimMode ? 'gim' : 'viewer'" :bottom-offset="10" :right-offset="12" />
     <footer><span role="status">{{ message || (layers.find(l => l.status === '正在读取本地模型') ? '正在读取本地模型' : '') || stats || '可拖入本地模型文件或文件夹' }}</span>
       <span v-if="mapLoaded && parentVisible">{{ attribution }}</span>
-      <span class="guide">WASD 移动 · +/- 调速 · 左键原地转向 · 右键平移 · 滚轮缩放</span></footer>
+      <span class="guide">{{ measureHint || 'WASD 移动 · +/- 调速 · 左键原地转向 · 中键平移 · 右键点击移至目标 · 滚轮缩放' }}</span></footer>
   </main>
 </template>
 <style scoped src="./viewer.css"></style>
@@ -2947,7 +4735,105 @@ onUnmounted(() => {
 .vector-tower-empty{margin:4px 0;font-size:12px;color:#94a3b8;text-align:center}
 .vector-tower-item{border-radius:4px;background:rgba(15,23,36,0.45)}
 .vector-tower-item .layer-row{padding:2px 4px}
-.tower-detail{display:grid;gap:8px;padding:6px 8px 8px 18px;border-top:1px solid rgba(148,163,184,0.16);font-size:12px}
+.tower-detail{display:grid;gap:8px;padding:8px 10px;border-top:1px solid rgba(148,163,184,0.14);font-size:12px}
 .tower-reset-btn{justify-self:start;font-size:11px;padding:3px 8px}
+.vec-header{display:grid;padding:2px 2px 2px}
+.vec-title{font-size:13px;font-weight:600;color:#f1f5f9;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.vec-card{border-top:1px solid var(--line);padding-top:6px;display:grid;gap:6px}
+.panel-body .vec-card-head{width:100%;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 8px;margin:0;border:0;border-radius:4px;background:var(--row-surface);color:#e2e8f0;font-size:12px;font-weight:600;cursor:pointer;text-align:left;box-shadow:none}
+.viewer .panel-body .vec-card-head:enabled:hover{background:#263448;color:#fff;box-shadow:none}
+.vec-card-title{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.vec-caret{display:inline-block;font-size:10px;color:#94a3b8;transition:transform .15s ease}
+.vec-caret.open{transform:rotate(90deg);color:var(--active)}
+.vec-badge{padding:1px 6px;border-radius:4px;font-size:11px;font-weight:500;color:#94a3b8;background:rgba(148,163,184,0.12);white-space:nowrap;max-width:140px;overflow:hidden;text-overflow:ellipsis}
+.vec-badge.active{color:var(--active);background:#193644}
+.vec-card-body{display:grid;gap:10px;padding:2px 2px 4px}
+.vec-chip-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px}
+.panel-body .vec-chip{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 8px;margin:0;border:0;border-radius:4px;background:var(--row-surface);color:#b9d2f0;font-size:12px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;box-shadow:none}
+.viewer .panel-body .vec-chip:enabled:hover{background:#263448;color:#fff;box-shadow:none}
+.panel-body .vec-chip.on{background:#193644;color:var(--active);box-shadow:none}
+.viewer .panel-body .vec-chip.on:enabled:hover{background:#214658;color:var(--active);box-shadow:none}
+.vec-chip-dot{flex:0 0 6px;width:6px;height:6px;border-radius:50%;background:rgba(148,163,184,0.45)}
+.panel-body .vec-chip.on .vec-chip-dot{background:var(--active)}
+.vec-stack-field{display:grid;gap:5px;padding-top:2px;font-size:12px;color:#94a3b8}
+.vec-stack-field>span{font-size:11px;color:#94a3b8;white-space:nowrap}
+.panel-body .vec-stack-field select{width:100%;min-width:0;height:30px;font-size:12px}
+.vec-inline-field{display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center;gap:10px;font-size:12px;color:#94a3b8}
+.vec-inline-field>span:first-child{white-space:nowrap}
+.vec-toggle-row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:#cbd5e1;cursor:pointer}
+.vec-toggle-row input[type="checkbox"]{margin:0}
+.vec-dat-box{display:grid;gap:6px;padding:8px;border-radius:4px;background:var(--row-surface)}
+.vec-dat-row{display:flex;align-items:center;justify-content:space-between;gap:6px}
+.vec-sub-label{font-size:11px;color:#94a3b8;white-space:nowrap}
+.vec-seg{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:2px;padding:2px;border-radius:4px;background:var(--row-surface)}
+.panel-body .vec-seg button{height:26px;padding:0 4px;margin:0;border:0;border-radius:3px;background:transparent;color:#94a3b8;font-size:11px;cursor:pointer;white-space:nowrap;box-shadow:none}
+.viewer .panel-body .vec-seg button:enabled:hover{background:#263448;color:#fff;box-shadow:none}
+.panel-body .vec-seg button.on{background:#193644;color:var(--active);font-weight:600;box-shadow:none}
+.viewer .panel-body .vec-seg button.on:enabled:hover{background:#193644;color:var(--active);box-shadow:none}
 .quality-hint{margin:0;padding:6px 8px;border-radius:4px;font-size:12px;line-height:1.45;color:#fecaca;background:rgba(239,68,68,0.12);border:1px solid rgba(248,113,113,0.35)}
+.semantic-left-panel{display:flex;flex-direction:column;width:296px}
+.semantic-panel-body{display:flex;flex-direction:column;gap:6px;padding:8px;flex:1;min-height:0;overflow:hidden}
+.semantic-scope-bar{display:grid;grid-template-columns:repeat(3,1fr);gap:4px}
+.semantic-scope-bar button{padding:4px;border-radius:4px;border:1px solid rgba(148,163,184,0.25);background:rgba(30,41,59,0.7);color:#cbd5e1;font-size:11px;cursor:pointer}
+.semantic-scope-bar button.active{border-color:#22d3ee;background:rgba(6,182,212,0.26);color:#ecfeff}
+.sem-export-panel{min-width:230px}
+.sem-export-scope{display:grid;grid-template-columns:repeat(3,1fr);gap:4px;padding:4px 6px 6px;border-bottom:1px solid rgba(148,163,184,0.16);margin-bottom:4px}
+.sem-export-scope button{padding:3px 4px;border-radius:4px;border:1px solid rgba(148,163,184,0.25);background:rgba(30,41,59,0.7);color:#cbd5e1;font-size:11px;cursor:pointer;text-align:center}
+.sem-export-scope button.active{border-color:#22d3ee;background:rgba(6,182,212,0.28);color:#ecfeff}
+.sem-export-scope button:disabled{opacity:0.4;cursor:not-allowed}
+.sem-task-card{position:fixed;left:16px;bottom:48px;z-index:45;width:300px;padding:10px 12px;border-radius:8px;border:1px solid rgba(56,189,248,0.4);background:rgba(15,23,42,0.92);backdrop-filter:blur(8px);color:#e2e8f0;display:flex;flex-direction:column;gap:6px;box-shadow:0 8px 24px rgba(0,0,0,0.45);font-size:12px}
+.sem-task-head{display:flex;justify-content:space-between;align-items:center}
+.sem-task-card small{color:#94a3b8;font-size:11px;line-height:1.35}
+.sem-task-track{height:5px;border-radius:99px;background:rgba(148,163,184,0.2);overflow:hidden}
+.sem-task-fill{height:100%;background:linear-gradient(90deg,#06b6d4,#38bdf8);transition:width .25s ease}
+.sem-task-cancel{align-self:flex-end;padding:3px 10px;border-radius:4px;border:1px solid rgba(248,113,113,0.45);background:rgba(185,28,28,0.25);color:#fecaca;font-size:11px;cursor:pointer}
+.speed-scrub-btn{cursor:ew-resize;user-select:none;font-variant-numeric:tabular-nums;width:104px;flex-shrink:0;justify-content:space-between;padding:0 6px;gap:2px;transition:border-color .15s,background .15s}
+.speed-scrub-btn .speed-text{display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
+.speed-scrub-btn .speed-val{width:38px;text-align:right;display:inline-block;font-weight:500}
+.speed-scrub-btn .scrub-arrow{font-size:13px;line-height:1;color:#38bdf8;opacity:0.25;transition:opacity .15s,transform .15s}
+.speed-scrub-btn:hover,.speed-scrub-btn.dragging{border-color:rgba(56,189,248,0.65);background:rgba(14,165,233,0.16);color:#e0f2fe}
+.speed-scrub-btn:hover .scrub-arrow,.speed-scrub-btn.dragging .scrub-arrow{opacity:1}
+.speed-scrub-btn:hover .scrub-arrow:first-child,.speed-scrub-btn.dragging .scrub-arrow:first-child{transform:translateX(-1px)}
+.speed-scrub-btn:hover .scrub-arrow:last-child,.speed-scrub-btn.dragging .scrub-arrow:last-child{transform:translateX(1px)}
+.bar.tools{position:relative}
+.quality-ruler-wrap{display:inline-flex;align-items:center}
+.quality-toggle-btn{width:54px;flex-shrink:0;justify-content:center;white-space:nowrap}
+.quality-ruler-pop{position:absolute;top:calc(100% + 10px);right:0;z-index:40;display:flex;align-items:center;gap:8px;padding:7px 12px;border-radius:6px;border:1px solid rgba(56,189,248,0.4);background:rgba(15,23,42,0.95);backdrop-filter:blur(8px);box-shadow:0 8px 24px rgba(0,0,0,0.45);white-space:nowrap;transform-origin:right center;animation:rulerSlideLeft .16s ease-out}
+@keyframes rulerSlideLeft{from{opacity:0;transform:scaleX(0.85) translateX(8px)}to{opacity:1;transform:scaleX(1) translateX(0)}}
+.ruler-end{font-size:11px;color:#94a3b8;user-select:none}
+.ruler-val{font-size:11px;color:#67e8f9;font-variant-numeric:tabular-nums;width:44px;text-align:right;user-select:none}
+.ruler-track{position:relative;width:168px;height:22px;display:flex;align-items:center;cursor:ew-resize;user-select:none}
+.ruler-fill{position:absolute;left:0;bottom:3px;height:3px;border-radius:2px;background:linear-gradient(90deg,#0284c7,#22d3ee);pointer-events:none}
+.ruler-ticks{position:relative;width:100%;height:100%;display:flex;align-items:flex-end;justify-content:space-between;padding-bottom:3px;pointer-events:none}
+.ruler-tick{width:1.5px;height:7px;background:rgba(148,163,184,0.45);border-radius:1px;transition:height .1s,background .1s}
+.ruler-tick.major{width:2px;height:13px;background:rgba(148,163,184,0.75)}
+.ruler-tick.active{background:#38bdf8}
+.ruler-tick.current{width:2.5px;height:16px;background:#22d3ee;box-shadow:0 0 6px rgba(34,211,238,0.85)}
+.quality-max-row{display:flex;gap:6px;align-items:center;min-width:0}
+.quality-max-row input{flex:1 1 auto;min-width:0}
+.quality-max-unit{flex:0 0 auto;font-size:12px;color:#94a3b8}
+.panel-body .mini-reset-btn{flex:0 0 auto;height:28px;min-height:28px;padding:0 10px;margin:0;border-radius:4px;border:1px solid rgba(56,189,248,0.48);background:rgba(2,132,199,0.22);color:#e0f2fe;font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap;box-shadow:none;transition:background .15s,border-color .15s}
+.viewer .panel-body .mini-reset-btn:enabled:hover{background:rgba(14,165,233,0.34);border-color:rgba(56,189,248,0.8);color:#fff;box-shadow:none}
+.hw-hint-card{display:grid;gap:4px;padding:8px 10px;border-radius:6px;border:1px solid rgba(148,163,184,0.22);background:rgba(15,23,36,0.6);font-size:11px;line-height:1.45;color:#94a3b8}
+.hw-hint-title{font-size:11px;font-weight:600;color:#cbd5e1}
+.hw-hint-gpu{color:#94a3b8;word-break:break-word}
+.hw-hint-meta{color:#67e8f9}
+.sem-draw-dock{display:flex;flex-direction:column;align-items:flex-start;gap:6px;margin-right:auto;pointer-events:none;max-width:640px}
+.sem-draw-bar{pointer-events:auto;border:1px solid rgba(56,189,248,0.45);background:rgba(15,23,42,0.94);gap:6px;padding:4px 8px}
+.sem-draw-title{font-size:12px;font-weight:600;color:#67e8f9;white-space:nowrap;max-width:160px;overflow:hidden;text-overflow:ellipsis}
+.sem-draw-modes{display:inline-flex;gap:2px;padding:2px;border-radius:4px;background:rgba(30,41,59,0.85)}
+.sem-draw-modes button{height:24px;min-height:24px;padding:0 8px;border-radius:3px;font-size:11px;color:#94a3b8;white-space:nowrap}
+.sem-draw-modes button.on{background:#193644;color:#22d3ee;font-weight:600}
+.sem-draw-step{font-size:11px;color:#cbd5e1;white-space:nowrap}
+.sem-draw-act{height:24px;min-height:24px;padding:0 8px;border-radius:4px;font-size:11px;border:1px solid rgba(148,163,184,0.35);background:rgba(30,41,59,0.8);color:#e2e8f0;white-space:nowrap}
+.sem-draw-act.primary{border-color:rgba(56,189,248,0.6);background:rgba(2,132,199,0.3);color:#e0f2fe}
+.sem-draw-act.danger{border-color:rgba(248,113,113,0.45);background:rgba(185,28,28,0.22);color:#fecaca}
+.sem-draw-act:disabled{opacity:.45;cursor:not-allowed}
+.sem-draw-dims{pointer-events:auto;display:flex;align-items:center;gap:8px;padding:5px 10px;border-radius:6px;border:1px solid rgba(56,189,248,0.38);background:rgba(15,23,42,0.94);backdrop-filter:blur(8px);box-shadow:0 8px 24px rgba(0,0,0,0.4);font-size:11px;color:#cbd5e1}
+.sem-draw-dims label{display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
+.sem-draw-dims label span{color:#94a3b8}
+.sem-draw-dims label em{font-style:normal;color:#64748b}
+.sem-draw-dims input[type="number"]{width:62px;height:24px;padding:0 6px;border-radius:4px;border:1px solid rgba(148,163,184,0.32);background:rgba(30,41,59,0.9);color:#f1f5f9;font-size:12px;font-variant-numeric:tabular-nums}
+.sem-draw-apply{height:24px;padding:0 10px;border-radius:4px;border:1px solid rgba(56,189,248,0.6);background:rgba(2,132,199,0.32);color:#e0f2fe;font-size:11px;cursor:pointer;white-space:nowrap}
+.sem-draw-apply:hover{background:rgba(14,165,233,0.45);color:#fff}
 </style>

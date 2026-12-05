@@ -7,6 +7,7 @@ import type {
   CoordDisplayFormat,
   CoordLabelMode,
   GaussianProjectionMode,
+  LabelLeaderMode,
 } from '../viewer/vector-projection';
 
 export interface SavedLayerRecord {
@@ -31,12 +32,28 @@ export interface SavedLayerRecord {
 }
 
 export interface SavedSceneSettings {
-  gaussianToneMapping?: boolean;
+  gaussianToneMapping?: boolean | 'none' | 'agx' | 'neutral' | 'aces' | 'filmic';
+  exposure?: number;
+  gaussianAntiAlias?: 'on' | 'auto' | 'off';
+  gaussianAntiAliasFilterSize?: number;
+  alphaClipForward?: number;
+  viewerBackground?: 'navy' | 'black' | 'charcoal' | 'light';
+  contrast?: number;
+  saturation?: number;
+  highlights?: number;
+  shadows?: number;
+  sharpness?: number;
+  cameraFov?: number;
+  shUpdateAngle?: number;
+  minPixelSize?: number;
+  highPrecisionBuffer?: boolean;
+  radialSorting?: boolean;
   nativeResolution?: boolean;
-  renderQuality?: 'performance' | 'standard' | 'ultra';
+  renderQuality?: 'eco' | 'performance' | 'standard' | 'high' | 'fine' | 'super' | 'ultra';
   showGrid?: boolean;
   showAxes?: boolean;
   projection?: 'perspective' | 'ortho';
+  labelMaxDist?: number;
 }
 
 export interface SavedSceneMapState {
@@ -74,7 +91,16 @@ export interface SavedVectorRecord {
   coordFormat: CoordDisplayFormat;
   sideLabel: boolean;
   sideLabelOffset: number;
+  labelLeaderMode?: LabelLeaderMode;
+  poleHeight?: number;
   showLineLabels: boolean;
+  showTowerFrames?: boolean;
+  showFrameCorners?: boolean;
+  showOuterAuxPoints?: boolean;
+  heightOffset?: number;
+  clampFrameToSlope?: boolean;
+  elevationFileName?: string;
+  elevationSummary?: string;
   data: VectorData;
 }
 
@@ -281,17 +307,101 @@ export function parseSceneConfig(raw: string): SavedSceneRecord {
   const rawSettings = obj.settings && typeof obj.settings === 'object' ? (obj.settings as Record<string, unknown>) : undefined;
   const settings: SavedSceneSettings | undefined = rawSettings
     ? {
-        gaussianToneMapping: typeof rawSettings.gaussianToneMapping === 'boolean' ? rawSettings.gaussianToneMapping : undefined,
+        gaussianToneMapping:
+          typeof rawSettings.gaussianToneMapping === 'boolean' ||
+          rawSettings.gaussianToneMapping === 'none' ||
+          rawSettings.gaussianToneMapping === 'agx' ||
+          rawSettings.gaussianToneMapping === 'neutral' ||
+          rawSettings.gaussianToneMapping === 'aces' ||
+          rawSettings.gaussianToneMapping === 'filmic'
+            ? rawSettings.gaussianToneMapping
+            : undefined,
+        exposure:
+          typeof rawSettings.exposure === 'number' && Number.isFinite(rawSettings.exposure) && rawSettings.exposure >= 0.2 && rawSettings.exposure <= 2
+            ? rawSettings.exposure
+            : undefined,
+        gaussianAntiAlias:
+          rawSettings.gaussianAntiAlias === 'on' ||
+          rawSettings.gaussianAntiAlias === 'auto' ||
+          rawSettings.gaussianAntiAlias === 'off'
+            ? rawSettings.gaussianAntiAlias
+            : undefined,
+        gaussianAntiAliasFilterSize:
+          typeof rawSettings.gaussianAntiAliasFilterSize === 'number' &&
+          Number.isFinite(rawSettings.gaussianAntiAliasFilterSize) &&
+          rawSettings.gaussianAntiAliasFilterSize >= 0.05 &&
+          rawSettings.gaussianAntiAliasFilterSize <= 0.5
+            ? rawSettings.gaussianAntiAliasFilterSize
+            : undefined,
+        alphaClipForward:
+          typeof rawSettings.alphaClipForward === 'number' &&
+          Number.isFinite(rawSettings.alphaClipForward) &&
+          rawSettings.alphaClipForward >= 0.003 &&
+          rawSettings.alphaClipForward <= 0.2
+            ? rawSettings.alphaClipForward
+            : undefined,
+        viewerBackground:
+          rawSettings.viewerBackground === 'navy' ||
+          rawSettings.viewerBackground === 'black' ||
+          rawSettings.viewerBackground === 'charcoal' ||
+          rawSettings.viewerBackground === 'light'
+            ? rawSettings.viewerBackground
+            : undefined,
+        contrast:
+          typeof rawSettings.contrast === 'number' && Number.isFinite(rawSettings.contrast) && rawSettings.contrast >= 0.5 && rawSettings.contrast <= 1.5
+            ? rawSettings.contrast
+            : undefined,
+        saturation:
+          typeof rawSettings.saturation === 'number' && Number.isFinite(rawSettings.saturation) && rawSettings.saturation >= 0 && rawSettings.saturation <= 2
+            ? rawSettings.saturation
+            : undefined,
+        highlights:
+          typeof rawSettings.highlights === 'number' && Number.isFinite(rawSettings.highlights) && rawSettings.highlights >= -2 && rawSettings.highlights <= 2
+            ? rawSettings.highlights
+            : undefined,
+        shadows:
+          typeof rawSettings.shadows === 'number' && Number.isFinite(rawSettings.shadows) && rawSettings.shadows >= -2 && rawSettings.shadows <= 2
+            ? rawSettings.shadows
+            : undefined,
+        sharpness:
+          typeof rawSettings.sharpness === 'number' && Number.isFinite(rawSettings.sharpness) && rawSettings.sharpness >= 0 && rawSettings.sharpness <= 1
+            ? rawSettings.sharpness
+            : undefined,
+        cameraFov:
+          typeof rawSettings.cameraFov === 'number' && Number.isFinite(rawSettings.cameraFov) && rawSettings.cameraFov >= 25 && rawSettings.cameraFov <= 85
+            ? rawSettings.cameraFov
+            : undefined,
+        shUpdateAngle:
+          typeof rawSettings.shUpdateAngle === 'number' && Number.isFinite(rawSettings.shUpdateAngle) && rawSettings.shUpdateAngle >= 0 && rawSettings.shUpdateAngle <= 45
+            ? rawSettings.shUpdateAngle
+            : undefined,
+        minPixelSize:
+          typeof rawSettings.minPixelSize === 'number' &&
+          Number.isFinite(rawSettings.minPixelSize) &&
+          rawSettings.minPixelSize >= 0.5 &&
+          rawSettings.minPixelSize <= 8
+            ? rawSettings.minPixelSize
+            : undefined,
+        highPrecisionBuffer: typeof rawSettings.highPrecisionBuffer === 'boolean' ? rawSettings.highPrecisionBuffer : undefined,
+        radialSorting: typeof rawSettings.radialSorting === 'boolean' ? rawSettings.radialSorting : undefined,
         nativeResolution: typeof rawSettings.nativeResolution === 'boolean' ? rawSettings.nativeResolution : undefined,
         renderQuality:
+          rawSettings.renderQuality === 'eco' ||
           rawSettings.renderQuality === 'performance' ||
           rawSettings.renderQuality === 'standard' ||
+          rawSettings.renderQuality === 'high' ||
+          rawSettings.renderQuality === 'fine' ||
+          rawSettings.renderQuality === 'super' ||
           rawSettings.renderQuality === 'ultra'
             ? rawSettings.renderQuality
             : undefined,
         showGrid: typeof rawSettings.showGrid === 'boolean' ? rawSettings.showGrid : undefined,
         showAxes: typeof rawSettings.showAxes === 'boolean' ? rawSettings.showAxes : undefined,
         projection: rawSettings.projection === 'ortho' ? 'ortho' : rawSettings.projection === 'perspective' ? 'perspective' : undefined,
+        labelMaxDist:
+          typeof rawSettings.labelMaxDist === 'number' && Number.isFinite(rawSettings.labelMaxDist) && rawSettings.labelMaxDist >= 0
+            ? rawSettings.labelMaxDist
+            : undefined,
       }
     : undefined;
   const rawMap = obj.map && typeof obj.map === 'object' ? (obj.map as Record<string, unknown>) : undefined;
@@ -338,13 +448,13 @@ export function parseSceneConfig(raw: string): SavedSceneRecord {
         const projectionMode: GaussianProjectionMode =
           v.projectionMode === 'off' ||
           v.projectionMode === 'points-only' ||
-          v.projectionMode === 'points-and-straight-lines' ||
+          v.projectionMode === 'ground-under-canopy' ||
           v.projectionMode === 'points-and-smooth-lines' ||
-          v.projectionMode === 'ground-under-canopy'
+          v.projectionMode === 'points-and-straight-lines'
             ? v.projectionMode
             : v.projectToGaussian === false
               ? 'off'
-              : 'points-and-smooth-lines';
+              : 'points-only';
         const coordLabelMode: CoordLabelMode =
           v.coordLabelMode === 'off' || v.coordLabelMode === 'all' || v.coordLabelMode === 'tower-default'
             ? v.coordLabelMode
@@ -367,7 +477,25 @@ export function parseSceneConfig(raw: string): SavedSceneRecord {
             coordFormat,
             sideLabel: v.sideLabel !== false,
             sideLabelOffset: offset,
+            labelLeaderMode:
+              v.labelLeaderMode === 'pole' || v.labelLeaderMode === 'side' || v.labelLeaderMode === 'above'
+                ? v.labelLeaderMode
+                : v.sideLabel !== false
+                  ? 'side'
+                  : 'above',
+            poleHeight:
+              typeof v.poleHeight === 'number' && Number.isFinite(v.poleHeight) && v.poleHeight > 0
+                ? v.poleHeight
+                : 1.5,
             showLineLabels: v.showLineLabels !== false,
+            showTowerFrames: v.showTowerFrames === true,
+            showFrameCorners: v.showFrameCorners === true,
+            showOuterAuxPoints: v.showOuterAuxPoints === true,
+            heightOffset:
+              typeof v.heightOffset === 'number' && Number.isFinite(v.heightOffset) ? v.heightOffset : 0,
+            clampFrameToSlope: v.clampFrameToSlope === true,
+            elevationFileName: typeof v.elevationFileName === 'string' && v.elevationFileName ? v.elevationFileName : undefined,
+            elevationSummary: typeof v.elevationSummary === 'string' && v.elevationSummary ? v.elevationSummary : undefined,
             data: sanitizeVectorDataForSave(rawData),
           },
         ];

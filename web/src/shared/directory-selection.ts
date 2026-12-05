@@ -10,6 +10,8 @@ export interface PickedDirectoryHandle {
   kind: 'directory';
   name: string;
   values(): AsyncIterableIterator<PickedFileHandle | PickedDirectoryHandle>;
+  getFileHandle?(name: string): Promise<PickedFileHandle>;
+  getDirectoryHandle?(name: string): Promise<PickedDirectoryHandle>;
   queryPermission?(descriptor?: { mode?: 'read' | 'readwrite' }): Promise<PermissionState>;
   requestPermission?(descriptor?: { mode?: 'read' | 'readwrite' }): Promise<PermissionState>;
 }
@@ -37,18 +39,47 @@ export async function collectDirectoryFiles(
   prefix: string,
   files: File[],
   paths: string[],
+  onProgress?: (scannedCount: number) => void,
 ): Promise<void> {
-  const entries: (PickedFileHandle | PickedDirectoryHandle)[] = [];
-  for await (const entry of directory.values()) entries.push(entry);
-  entries.sort((left, right) => left.name.localeCompare(right.name));
-  for (const entry of entries) {
-    const relative = `${prefix}/${entry.name}`;
-    if (entry.kind === 'file') {
-      files.push(await entry.getFile());
-      paths.push(relative);
-    } else {
-      await collectDirectoryFiles(entry, relative, files, paths);
+  const fileTasks: { handle: PickedFileHandle; path: string }[] = [];
+  const walk = async (dir: PickedDirectoryHandle, currentPrefix: string): Promise<void> => {
+    const entries: (PickedFileHandle | PickedDirectoryHandle)[] = [];
+    for await (const entry of dir.values()) entries.push(entry);
+    entries.sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of entries) {
+      const relative = `${currentPrefix}/${entry.name}`;
+      if (entry.kind === 'file') {
+        fileTasks.push({ handle: entry, path: relative });
+      } else {
+        await walk(entry, relative);
+      }
     }
+  };
+
+  await walk(directory, prefix);
+  if (!fileTasks.length) return;
+
+  // Fetch File metadata concurrently in batches to eliminate serial IPC bottleneck
+  const CONCURRENCY = 32;
+  const resolved = new Array<File>(fileTasks.length);
+  let nextIndex = 0;
+  let completed = 0;
+  const worker = async () => {
+    while (true) {
+      const idx = nextIndex++;
+      if (idx >= fileTasks.length) return;
+      resolved[idx] = await fileTasks[idx].handle.getFile();
+      completed++;
+      if (onProgress && (completed === fileTasks.length || completed % 64 === 0)) {
+        onProgress(completed);
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, fileTasks.length) }, worker));
+
+  for (let i = 0; i < fileTasks.length; i++) {
+    files.push(resolved[i]);
+    paths.push(fileTasks[i].path);
   }
 }
 
@@ -82,9 +113,7 @@ export async function pickFile(
   }
 }
 
-export async function pickDirectory(fallback: () => void): Promise<{
-  name: string; files: File[]; paths: string[]; handle: PickedDirectoryHandle;
-} | null> {
+export async function pickDirectoryHandle(fallback: () => void): Promise<PickedDirectoryHandle | null> {
   const picker = (window as unknown as {
     showDirectoryPicker?: () => Promise<PickedDirectoryHandle>;
   }).showDirectoryPicker;
@@ -93,13 +122,26 @@ export async function pickDirectory(fallback: () => void): Promise<{
     return null;
   }
   try {
-    const directory = await picker.call(window);
-    const files: File[] = [];
-    const paths: string[] = [];
-    await collectDirectoryFiles(directory, directory.name, files, paths);
-    return { name: directory.name, files, paths, handle: directory };
+    return await picker.call(window);
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') return null;
     throw error;
   }
+}
+
+export async function pickDirectory(
+  fallback: () => void,
+  onProgress?: (scannedCount: number, directoryName: string) => void,
+): Promise<{
+  name: string; files: File[]; paths: string[]; handle: PickedDirectoryHandle;
+} | null> {
+  const directory = await pickDirectoryHandle(fallback);
+  if (!directory) return null;
+  onProgress?.(0, directory.name);
+  const files: File[] = [];
+  const paths: string[] = [];
+  await collectDirectoryFiles(directory, directory.name, files, paths, (count) => {
+    onProgress?.(count, directory.name);
+  });
+  return { name: directory.name, files, paths, handle: directory };
 }

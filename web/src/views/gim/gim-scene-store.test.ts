@@ -128,3 +128,67 @@ test('serialize and parse scene config preserves KML vector layers and display o
   assert.equal(parsed.vectors?.[0].sideLabelOffset, 80);
   assert.equal(parsed.vectors?.[0].data.features[0].name, 'J23');
 });
+
+test('serialize and parse scene config preserves gaussian display settings and legacy boolean tonemap', () => {
+  const scene: SavedSceneRecord = {
+    ...makeBaseScene(),
+    settings: {
+      gaussianToneMapping: 'neutral',
+      exposure: 0.92,
+      gaussianAntiAlias: 'on',
+      gaussianAntiAliasFilterSize: 0.15,
+      alphaClipForward: 0.02,
+      viewerBackground: 'black',
+      contrast: 0.95,
+      saturation: 0.96,
+      highlights: -0.15,
+      shadows: 0.08,
+      sharpness: 0.08,
+      cameraFov: 45,
+      shUpdateAngle: 2,
+      minPixelSize: 1,
+      highPrecisionBuffer: true,
+      radialSorting: true,
+    },
+  };
+
+  const parsed = parseSceneConfig(serializeSceneConfig(scene));
+  assert.equal(parsed.settings?.gaussianToneMapping, 'neutral');
+  assert.equal(parsed.settings?.exposure, 0.92);
+  assert.equal(parsed.settings?.gaussianAntiAlias, 'on');
+  assert.equal(parsed.settings?.gaussianAntiAliasFilterSize, 0.15);
+  assert.equal(parsed.settings?.alphaClipForward, 0.02);
+  assert.equal(parsed.settings?.viewerBackground, 'black');
+  assert.equal(parsed.settings?.contrast, 0.95);
+  assert.equal(parsed.settings?.saturation, 0.96);
+  assert.equal(parsed.settings?.highlights, -0.15);
+  assert.equal(parsed.settings?.shadows, 0.08);
+  assert.equal(parsed.settings?.sharpness, 0.08);
+  assert.equal(parsed.settings?.cameraFov, 45);
+  assert.equal(parsed.settings?.shUpdateAngle, 2);
+  assert.equal(parsed.settings?.minPixelSize, 1);
+  assert.equal(parsed.settings?.highPrecisionBuffer, true);
+  assert.equal(parsed.settings?.radialSorting, true);
+
+  const legacyParsed = parseSceneConfig(
+    JSON.stringify({
+      ...makeBaseScene(),
+      settings: {
+        gaussianToneMapping: true,
+        exposure: 99,
+        gaussianAntiAlias: 'invalid',
+        gaussianAntiAliasFilterSize: 0.01,
+        alphaClipForward: 0.9,
+        viewerBackground: 'pink',
+        minPixelSize: 20,
+      },
+    }),
+  );
+  assert.equal(legacyParsed.settings?.gaussianToneMapping, true);
+  assert.equal(legacyParsed.settings?.exposure, undefined);
+  assert.equal(legacyParsed.settings?.gaussianAntiAlias, undefined);
+  assert.equal(legacyParsed.settings?.gaussianAntiAliasFilterSize, undefined);
+  assert.equal(legacyParsed.settings?.alphaClipForward, undefined);
+  assert.equal(legacyParsed.settings?.viewerBackground, undefined);
+  assert.equal(legacyParsed.settings?.minPixelSize, undefined);
+});

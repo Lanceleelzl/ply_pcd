@@ -11,6 +11,7 @@ const emit = defineEmits<{
   'update:transform': [value: TransformParameters];
 }>();
 const fallbackDirectoryInput = ref<HTMLInputElement>();
+const scanningText = ref('');
 
 async function applySelection(
   selected: File[],
@@ -38,8 +39,17 @@ async function choose(event: Event, shape: 'file' | 'directory'): Promise<void> 
 }
 
 async function chooseDirectory(): Promise<void> {
-  const selection = await pickDirectory(() => fallbackDirectoryInput.value?.click());
-  if (selection) await applySelection(selection.files, 'directory', selection.name, selection.paths);
+  try {
+    const selection = await pickDirectory(
+      () => fallbackDirectoryInput.value?.click(),
+      (count, name) => {
+        scanningText.value = count > 0 ? `正在扫描「${name}」（已读取 ${count} 个文件）…` : `正在扫描「${name}」…`;
+      },
+    );
+    if (selection) await applySelection(selection.files, 'directory', selection.name, selection.paths);
+  } finally {
+    scanningText.value = '';
+  }
 }
 
 </script>
@@ -64,7 +74,7 @@ async function chooseDirectory(): Promise<void> {
         </button>
         <input ref="fallbackDirectoryInput" class="directory-input-fallback" type="file" webkitdirectory multiple @change="choose($event, 'directory')">
       </div>
-      <strong>{{ file ? `${file.shape === 'directory' ? '已选择目录' : '已选择文件'}：${file.label}` : '尚未选择数据' }}</strong>
+      <strong>{{ scanningText || (file ? `${file.shape === 'directory' ? '已选择目录' : '已选择文件'}：${file.label}` : '尚未选择数据') }}</strong>
       <small>{{ file ? `${file.files.length} 个文件，${(file.bytes / 1024 / 1024).toFixed(1)} MB` : '目录上传保留相对路径' }}</small>
       <p class="dataset-guidance">
         LCC：选择包含唯一 <code>.lcc</code>、<code>Index.bin</code>、<code>Data.bin</code> 的目录；

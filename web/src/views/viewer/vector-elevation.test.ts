@@ -166,6 +166,49 @@ J19,,555284.742,3086189.889,72.888
   }
 });
 
+test('applyElevationControlPoints inserts straight-tower control points (e.g. Z14) along LineString segments to prevent mountain cut-through', () => {
+  const origin: GeoOrigin = { epsg: 4549, offset: [555000, 3084000, 0] };
+  const toWgs84 = proj4(definition(4549), 'EPSG:4326');
+
+  const p13 = toWgs84.forward([554981.463, 3083603.62]);
+  const p15 = toWgs84.forward([555046.604, 3084394.313]);
+
+  // KML LineString only has J13 -> J15 (no vertex at straight tower Z14)
+  const kmlData: VectorData = {
+    name: '陶桐220奥维KML.kml',
+    crs: 'WGS 84',
+    format: 'KML',
+    features: [
+      {
+        name: '主线路',
+        attributes: {},
+        shapes: [
+          {
+            kind: 'LineString',
+            rings: [[[p13[0], p13[1], 0], [p15[0], p15[1], 0]]],
+            mode: '贴地',
+            color: '#ff1e1eff',
+            fill: '#00000000',
+          },
+        ],
+      },
+    ],
+  };
+
+  const controls = parseCassDat(`
+J13,,554981.463,3083603.62,9.83
+Z14,,555029.584,3084187.034,95.95
+J15,,555046.604,3084394.313,132.704
+`);
+
+  const bound = applyElevationControlPoints(kmlData, controls, origin);
+  const ring = bound.data.features[0].shapes[0].rings[0];
+  assert.equal(ring.length, 3, 'expected Z14 inserted between J13 and J15');
+  assert.equal(ring[0][2], 9.83);
+  assert.equal(ring[1][2], 95.95);
+  assert.equal(ring[2][2], 132.704);
+});
+
 test('applyElevationControlPoints rejects empty control list', () => {
   const emptyData: VectorData = { name: 'a.kml', crs: 'WGS 84', format: 'KML', features: [] };
   assert.throws(

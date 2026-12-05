@@ -6,7 +6,8 @@ import type { XYZ } from '../../coordinate-math';
 export type CoordLabelMode = 'off' | 'tower-default' | 'all';
 export type CoordDisplayFormat = 'auto' | 'projected' | 'wgs84' | 'local';
 export type PointRole = 'tower' | 'white-frame' | 'normal';
-export type TowerLabelStyle = 'inherit' | 'side' | 'above' | 'hidden';
+export type LabelLeaderMode = 'side' | 'pole' | 'above';
+export type TowerLabelStyle = 'inherit' | 'side' | 'pole' | 'above' | 'hidden';
 export interface TowerOverride {
   visible?: boolean;
   labelStyle?: TowerLabelStyle;
@@ -66,8 +67,15 @@ export interface VectorDisplayOptions {
   coordFormat: CoordDisplayFormat;
   sideLabel: boolean;
   sideLabelOffset: number;
+  labelLeaderMode?: LabelLeaderMode;
+  poleHeight?: number;
   showLineLabels: boolean;
+  showTowerFrames?: boolean;
+  showFrameCorners?: boolean;
+  showOuterAuxPoints?: boolean;
   heightOffset: number;
+  clampFrameToSlope?: boolean;
+  labelMaxDist?: number;
   towerOverrides?: Record<string, TowerOverride>;
 }
 
@@ -78,19 +86,33 @@ export const DEFAULT_VECTOR_DISPLAY_OPTIONS: VectorDisplayOptions = {
   coordFormat: 'auto',
   sideLabel: false,
   sideLabelOffset: 24,
+  labelLeaderMode: 'above',
+  poleHeight: 1.5,
   showLineLabels: false,
+  showTowerFrames: true,
+  showFrameCorners: true,
+  showOuterAuxPoints: true,
   heightOffset: 0,
+  clampFrameToSlope: false,
+  labelMaxDist: 400,
 };
 
 export const VIEWER_VECTOR_DISPLAY_OPTIONS: VectorDisplayOptions = {
   projectToGaussian: true,
-  projectionMode: 'points-and-smooth-lines',
+  projectionMode: 'points-only',
   coordLabelMode: 'tower-default',
   coordFormat: 'auto',
-  sideLabel: true,
+  sideLabel: false,
   sideLabelOffset: 64,
+  labelLeaderMode: 'pole',
+  poleHeight: 1.5,
   showLineLabels: true,
+  showTowerFrames: false,
+  showFrameCorners: false,
+  showOuterAuxPoints: false,
   heightOffset: 0,
+  clampFrameToSlope: false,
+  labelMaxDist: 400,
 };
 
 function parseHexRgb(hex: string): [number, number, number] | undefined {

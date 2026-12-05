@@ -25,6 +25,13 @@ import type { XYZ } from '../../coordinate-math';
 
 export type GroundHeight = (lon: number, lat: number) => number;
 export type SurfaceHeightSampler = (x: number, y: number) => number | undefined;
+export type FrameSlopeSampler = (towerId: string, x: number, y: number) => number | undefined;
+export interface TowerSlopeTarget {
+  towerId: string;
+  x: number;
+  y: number;
+  z: number;
+}
 
 const MAX_ATLAS_SIZE = 2048;
 const MAX_LABEL_CSS_WIDTH = 360;
@@ -117,6 +124,7 @@ export class VectorLayer {
   setDepthTest(enabled: boolean) {
     this.depthTestEnabled = enabled;
     for (const material of this.materials) material.depthTest = this.depthTestEnabled;
+    this.applyDepthMapUniforms();
   }
 
   setOverlay(layerId?: number) {
@@ -125,6 +133,49 @@ export class VectorLayer {
     for (const material of this.materials) material.depthTest = this.depthTestEnabled;
     for (const child of this.draw?.children ?? []) {
       (child as pc.Entity).render!.layers = [this.renderLayerId];
+    }
+    this.applyDepthMapUniforms();
+  }
+
+  get wantsDepthOcclusion(): boolean {
+    return this.depthTestEnabled;
+  }
+
+  setGaussianDepthMap(tex?: pc.Texture) {
+    if (this.gaussianDepthMap === tex) return;
+    this.gaussianDepthMap = tex;
+    this.applyDepthMapUniforms();
+  }
+
+  private getDummyDepthTex(): pc.Texture {
+    if (!this.dummyDepthTex) {
+      const tex = new pc.Texture(this.app.graphicsDevice, {
+        name: 'VectorDummyDepth',
+        width: 1,
+        height: 1,
+        format: pc.PIXELFORMAT_RGBA8,
+        mipmaps: false,
+        minFilter: pc.FILTER_NEAREST,
+        magFilter: pc.FILTER_NEAREST,
+        addressU: pc.ADDRESS_CLAMP_TO_EDGE,
+        addressV: pc.ADDRESS_CLAMP_TO_EDGE,
+      });
+      const px = tex.lock();
+      px[0] = 255; px[1] = 255; px[2] = 255; px[3] = 255;
+      tex.unlock();
+      this.dummyDepthTex = tex;
+    }
+    return this.dummyDepthTex;
+  }
+
+  private applyDepthMapUniforms() {
+    const active = Boolean(this.depthTestEnabled && this.gaussianDepthMap);
+    const tex = active ? this.gaussianDepthMap! : this.getDummyDepthTex();
+    const useFlag = active ? 1.0 : 0.0;
+    for (const entry of this.depthAwareMaterials) {
+      entry.mat.setParameter('uGsplatDepthMap', tex);
+      entry.mat.setParameter('uUseDepthMap', useFlag);
+      entry.mat.setParameter('uOccBias', entry.occBias);
     }
   }
 
@@ -140,7 +191,28 @@ export class VectorLayer {
     this.options = { ...this.options, ...partial };
   }
 
+  setLabelMaxDist(maxDist: number) {
+    this.options.labelMaxDist = maxDist;
+    this.applyDistanceUniforms();
+  }
+
+  private effectiveMaxDist(isSub: boolean): number {
+    const raw = this.options.labelMaxDist ?? 400;
+    if (!Number.isFinite(raw) || raw <= 0) return 0;
+    return isSub ? Math.min(raw, 120) : raw;
+  }
+
+  private applyDistanceUniforms() {
+    for (const entry of this.distanceMaterials) {
+      entry.mat.setParameter('uMaxDist', this.effectiveMaxDist(entry.isSub));
+    }
+  }
+
   private materials: pc.Material[] = [];
+  private distanceMaterials: { mat: pc.ShaderMaterial; isSub: boolean }[] = [];
+  private depthAwareMaterials: { mat: pc.ShaderMaterial; occBias: number }[] = [];
+  private gaussianDepthMap?: pc.Texture;
+  private dummyDepthTex?: pc.Texture;
   private textures = new Map<Blob, pc.Texture>();
   private labelTextures: pc.Texture[] = [];
   private labelGlyphs = new Map<string, LabelGlyph>();
@@ -155,6 +227,7 @@ export class VectorLayer {
     whiteFrame: boolean;
     towerId?: string;
     isFrameChild?: boolean;
+    subKind?: 'frame-box' | 'frame-corner' | 'outer-aux';
     duplicateUnnamed?: boolean;
   })[];
 
@@ -273,7 +346,25 @@ export class VectorLayer {
     };
 
     this.shapes = prelimShapes.map((s) => {
-      if (s.kind !== 'Point' || !s.vertices[0]?.[0]) return s;
+      if (s.kind !== 'Point' || !s.vertices[0]?.[0]) {
+        // Associate compact tower-base white-frame Polygons / short LineStrings with their owner tower for slope clamping
+        if (isTowerKml && s.vertices[0]?.length) {
+          let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+          for (const ring of s.vertices) {
+            for (const [vx, vy] of ring) {
+              if (vx < minX) minX = vx;
+              if (vx > maxX) maxX = vx;
+              if (vy < minY) minY = vy;
+              if (vy > maxY) maxY = vy;
+            }
+          }
+          if (Math.hypot(maxX - minX, maxY - minY) <= 60) {
+            const ownerId = findOwnerTower((minX + maxX) * 0.5, (minY + maxY) * 0.5, '');
+            if (ownerId) return { ...s, towerId: ownerId, isFrameChild: true, subKind: 'frame-box' as const };
+          }
+        }
+        return s;
+      }
       const name = (s.label?.text || s.featureName || '').trim();
       const [x, y] = s.vertices[0][0];
       if (!name && isNearNamedPoint(x, y)) {
@@ -288,10 +379,27 @@ export class VectorLayer {
       if (ownerId) {
         const owner = seenTowers.get(ownerId);
         if (owner) owner.frameVertexCount++;
-        return { ...s, towerId: ownerId, isFrameChild: true };
+        const isCorner = s.pointRoles?.[0] === 'white-frame' || (Boolean(parseSubTowerNumber(name)) && !name.includes('-'));
+        return { ...s, towerId: ownerId, isFrameChild: true, subKind: isCorner ? ('frame-corner' as const) : ('outer-aux' as const) };
       }
       return s;
     });
+  }
+
+  getTowerSlopeTargets(ground: GroundHeight): TowerSlopeTarget[] {
+    const hOffset = Number.isFinite(this.options.heightOffset) ? this.options.heightOffset : 0;
+    const targets: TowerSlopeTarget[] = [];
+    const seen = new Set<string>();
+    for (const s of this.shapes) {
+      if (s.kind !== 'Point' || !s.towerId || s.isFrameChild || s.duplicateUnnamed || seen.has(s.towerId)) continue;
+      const v = s.vertices[0]?.[0];
+      const src = s.rings[0]?.[0];
+      if (!v || !src) continue;
+      seen.add(s.towerId);
+      const baseZ = s.mode === '绝对高度' ? v[2] : ground(src[0], src[1]) + (s.mode === '相对地面' ? src[2] : 0);
+      targets.push({ towerId: s.towerId, x: v[0], y: v[1], z: baseZ + hOffset });
+    }
+    return targets;
   }
 
   get hasTowerGroups(): boolean {
@@ -378,11 +486,11 @@ export class VectorLayer {
         unique.set(key, { title, subtitle, color: spec.color, fontPx: labelFontSize(spec.scale) });
       }
     }
-    if (!unique.size) return;
     const targetCanvas = this.app.graphicsDevice.canvas;
     const actualDpr = targetCanvas.clientWidth > 0 ? this.app.graphicsDevice.width / targetCanvas.clientWidth : (typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1);
     const dpr = Math.min(Math.max(actualDpr, 1), 2);
     this.labelDpr = dpr;
+    if (!unique.size) return;
     const measureCanvas = document.createElement('canvas');
     const measureCtx = measureCanvas.getContext('2d')!;
     const maxTextPx = Math.round(MAX_LABEL_CSS_WIDTH * dpr);
@@ -523,14 +631,21 @@ export class VectorLayer {
     });
   }
 
-  rebuild(ground: GroundHeight, toLocal?: (point: pc.Vec3) => void, surfaceSampler?: SurfaceHeightSampler) {
+  rebuild(
+    ground: GroundHeight,
+    toLocal?: (point: pc.Vec3) => void,
+    surfaceSampler?: SurfaceHeightSampler,
+    frameSlopeSampler?: FrameSlopeSampler,
+  ) {
     const groups = new Map<string, { positions: number[]; indices: number[]; type: number; color: string; texture?: pc.Texture }>();
     const labelPlacements: {
       pos: pc.Vec3;
+      designZ?: number;
       spec: RenderLabelSpec;
       hasIcon: boolean;
       iconScale?: number;
       isLine?: boolean;
+      isSub?: boolean;
       labelStyle?: TowerLabelStyle;
       labelOffset?: number;
     }[] = [];
@@ -542,12 +657,19 @@ export class VectorLayer {
         ? 'points-and-straight-lines'
         : this.options.projectionMode;
     const projectSurface = Boolean(effectiveMode !== 'off' && surfaceSampler);
+    const clampSlope = Boolean(!projectSurface && this.options.clampFrameToSlope && frameSlopeSampler);
+    const hOffset = Number.isFinite(this.options.heightOffset) ? this.options.heightOffset : 0;
     let projectedVertices = 0;
     let totalVertices = 0;
     let towerPoints = 0;
     let whiteFramePoints = 0;
 
     for (const shape of this.shapes) {
+      if (shape.isFrameChild) {
+        if (shape.subKind === 'frame-box' && this.options.showTowerFrames === false) continue;
+        if (shape.subKind === 'frame-corner' && this.options.showFrameCorners === false) continue;
+        if (shape.subKind === 'outer-aux' && this.options.showOuterAuxPoints === false) continue;
+      }
       const lift = shape.kind === 'Point' ? 0.05 : shape.kind === 'LineString' ? 0.03 : 0.015;
       const projectThisShape = projectSurface && (shape.kind === 'Point' || effectiveMode !== 'points-only');
       const densifyThisShape =
@@ -560,25 +682,35 @@ export class VectorLayer {
           : rawRing;
         const sampledItems = denseRing.map(([x, y, z], vertexIndex) => {
           totalVertices++;
-          let finalZ: number;
+          const srcRing = shape.rings[ringIndex];
+          const srcVertex = !densifyThisShape ? srcRing[vertexIndex] : undefined;
+          let baseDesignZ: number;
+          if (shape.mode === '绝对高度') {
+            baseDesignZ = z;
+          } else {
+            const [lon, lat] = srcVertex ? [srcVertex[0], srcVertex[1]] : sceneToGeographic(this.base, x, y);
+            const relH = srcVertex ? srcVertex[2] : z + this.base.offset[2];
+            baseDesignZ = ground(lon, lat) + (shape.mode === '相对地面' ? relH : 0);
+          }
+          const designZ = baseDesignZ + hOffset;
+          let finalZ = baseDesignZ;
           let hitGaussian = false;
+          let alreadyOffset = false;
           const sampled = projectThisShape ? surfaceSampler!(x, y) : undefined;
           if (sampled !== undefined && Number.isFinite(sampled)) {
             projectedVertices++;
             hitGaussian = true;
             finalZ = sampled + lift;
-          } else {
-            const srcRing = shape.rings[ringIndex];
-            const srcVertex = !densifyThisShape ? srcRing[vertexIndex] : undefined;
-            if (shape.mode === '绝对高度') {
-              finalZ = z;
-            } else {
-              const [lon, lat] = srcVertex ? [srcVertex[0], srcVertex[1]] : sceneToGeographic(this.base, x, y);
-              const relH = srcVertex ? srcVertex[2] : z + this.base.offset[2];
-              finalZ = ground(lon, lat) + (shape.mode === '相对地面' ? relH : 0);
+          } else if (clampSlope && shape.towerId && (shape.isFrameChild || shape.kind === 'Point')) {
+            const slopeZ = frameSlopeSampler!(shape.towerId, x, y);
+            if (slopeZ !== undefined && Number.isFinite(slopeZ)) {
+              projectedVertices++;
+              hitGaussian = true;
+              alreadyOffset = true;
+              finalZ = slopeZ + lift;
             }
           }
-          return { x, y, finalZ, hitGaussian };
+          return { x, y, finalZ, designZ, hitGaussian, alreadyOffset };
         });
 
         if (densifyThisShape && sampledItems.length >= 3 && sampledItems.some((item) => item.hitGaussian)) {
@@ -591,14 +723,14 @@ export class VectorLayer {
           }
         }
 
-        return sampledItems.map(({ x, y, finalZ }) => {
-          const offsetZ = finalZ + (Number.isFinite(this.options.heightOffset) ? this.options.heightOffset : 0);
+        return sampledItems.map(({ x, y, finalZ, designZ, alreadyOffset }) => {
+          const offsetZ = alreadyOffset ? finalZ : finalZ + hOffset;
           const sceneCoord: XYZ = [x, y, offsetZ];
           const v = new pc.Vec3(x, y, offsetZ);
           toLocal?.(v);
           min.min(v);
           max.max(v);
-          return { v, sceneCoord };
+          return { v, sceneCoord, designZ: alreadyOffset ? designZ : offsetZ, usedSlope: alreadyOffset };
         });
       });
 
@@ -622,7 +754,30 @@ export class VectorLayer {
           this.towerPositions.set(shape.towerId, [p.x, p.y, p.z]);
         }
         if (override?.visible === false) continue;
-        if (shape.iconScale !== 0) batch(pc.PRIMITIVE_POINTS, shape.color, vertices.map((_, i) => i));
+        if (shape.iconScale !== 0) {
+          batch(pc.PRIMITIVE_POINTS, shape.color, vertices.map((_, i) => i));
+          // 3D world-space horizontal ground contact ring for main tower points only
+          if (!shape.isFrameChild) {
+            const towerVerts = vertices.filter((_, i) => shape.pointRoles?.[i] === 'tower');
+            if (towerVerts.length) {
+              const ringColor = '#7ce4ffdd';
+              const ringKey = `${pc.PRIMITIVE_LINES}/${ringColor}/`;
+              let rg = groups.get(ringKey);
+              if (!rg) { rg = { type: pc.PRIMITIVE_LINES, color: ringColor, positions: [], indices: [] }; groups.set(ringKey, rg); }
+              const radius = 0.16;
+              const segs = 16;
+              for (const v of towerVerts) {
+                const baseIdx = rg.positions.length / 3;
+                const rz = v.z + 0.01;
+                for (let s = 0; s < segs; s++) {
+                  const ang = (s / segs) * Math.PI * 2;
+                  rg.positions.push(v.x + Math.cos(ang) * radius, v.y + Math.sin(ang) * radius, rz);
+                  rg.indices.push(baseIdx + s, baseIdx + ((s + 1) % segs));
+                }
+              }
+            }
+          }
+        }
         let pointIdx = 0;
         for (const ring of resolvedRings) {
           for (const item of ring) {
@@ -640,9 +795,10 @@ export class VectorLayer {
                   ? override.showFrameVertices
                   : this.options.coordLabelMode === 'all')
               : shouldShowPointCoords(role, this.options.coordLabelMode);
+            const displayZ = item.usedSlope ? item.designZ : item.sceneCoord[2] - (projectSurface ? lift : 0);
             const subtitle = showCoords
               ? formatVectorPointCoords(
-                  [item.sceneCoord[0], item.sceneCoord[1], item.sceneCoord[2] - (projectSurface ? lift : 0)],
+                  [item.sceneCoord[0], item.sceneCoord[1], displayZ],
                   this.base,
                   this.options.coordFormat,
                 )
@@ -651,6 +807,7 @@ export class VectorLayer {
             if (title || subtitle) {
               labelPlacements.push({
                 pos: item.v,
+                designZ: item.designZ,
                 spec: {
                   title,
                   subtitle,
@@ -659,6 +816,7 @@ export class VectorLayer {
                 },
                 hasIcon: Boolean(shape.icon),
                 iconScale: shape.iconScale,
+                isSub: Boolean(shape.isFrameChild),
                 labelStyle: !shape.isFrameChild ? override?.labelStyle : undefined,
                 labelOffset: !shape.isFrameChild ? override?.labelOffset : undefined,
               });
@@ -733,21 +891,46 @@ export class VectorLayer {
 
     this.buildLabelAtlas(dedupedLabels.map((p) => p.spec));
 
-    const labelBatches = new Map<number, { positions: number[]; uvs: number[]; offsets: number[]; indices: number[] }>();
-    const leaderPositions: number[] = [];
-    const leaderOffsets: number[] = [];
-    const leaderIndices: number[] = [];
+    const labelBatches = new Map<string, { pageIndex: number; isSub: boolean; positions: number[]; uvs: number[]; offsets: number[]; indices: number[] }>();
+    const leaderGroups: Record<'main' | 'sub', { isSub: boolean; positions: number[]; offsets: number[]; indices: number[] }> = {
+      main: { isSub: false, positions: [], offsets: [], indices: [] },
+      sub: { isSub: true, positions: [], offsets: [], indices: [] },
+    };
 
     for (const item of dedupedLabels) {
       const glyph = this.labelGlyphs.get(renderLabelKey(item.spec));
       if (!glyph) continue;
-      let lb = labelBatches.get(glyph.page);
-      if (!lb) { lb = { positions: [], uvs: [], offsets: [], indices: [] }; labelBatches.set(glyph.page, lb); }
+      const isSub = Boolean(item.isSub);
+      const batchKey = `${glyph.page}:${isSub ? 'sub' : 'main'}`;
+      let lb = labelBatches.get(batchKey);
+      if (!lb) { lb = { pageIndex: glyph.page, isSub, positions: [], uvs: [], offsets: [], indices: [] }; labelBatches.set(batchKey, lb); }
 
       let x0: number, x1: number, y0: number, y1: number;
-      const useSideLabel =
-        item.labelStyle === 'side' ? true : item.labelStyle === 'above' ? false : this.options.sideLabel;
-      if (useSideLabel) {
+      const globalMode = this.options.labelLeaderMode ?? (this.options.sideLabel ? 'side' : 'above');
+      const effectiveMode =
+        item.labelStyle === 'side' || item.labelStyle === 'pole' || item.labelStyle === 'above'
+          ? item.labelStyle
+          : globalMode;
+      let anchorX = item.pos.x;
+      let anchorY = item.pos.y;
+      let anchorZ = item.pos.z;
+
+      if (effectiveMode === 'pole' && !item.isLine) {
+        const basePole = Math.min(Math.max(Number(this.options.poleHeight ?? 1.5) || 1.5, 0.2), 30);
+        const poleH = isSub ? basePole * 0.6 : basePole;
+        const topZ = Math.max((item.designZ ?? anchorZ) + poleH, anchorZ + 0.6);
+        const lg = isSub ? leaderGroups.sub : leaderGroups.main;
+        const baseIdx = lg.positions.length / 3;
+        lg.positions.push(anchorX, anchorY, anchorZ, anchorX, anchorY, topZ);
+        lg.offsets.push(0, 0, 0, 0);
+        lg.indices.push(baseIdx, baseIdx + 1);
+
+        anchorZ = topZ;
+        x0 = -glyph.width / 2;
+        x1 = glyph.width / 2;
+        y0 = 0;
+        y1 = glyph.height;
+      } else if (effectiveMode === 'side') {
         const rawOffset = item.labelOffset ?? this.options.sideLabelOffset;
         const baseOffset = Math.min(Math.max(Number(rawOffset) || 64, 8), 240);
         const factor = item.spec.subtitle ? 1 : item.isLine ? 0.35 : 0.4;
@@ -760,23 +943,27 @@ export class VectorLayer {
 
         // Crisp single-pixel screen-space leader line from anchor (0, 0) to bottom-left of label box (x0, y0)
         if (Math.hypot(x0, y0) > 1) {
-          const baseIdx = leaderPositions.length / 3;
-          const v = item.pos;
-          leaderPositions.push(v.x, v.y, v.z, v.x, v.y, v.z);
-          leaderOffsets.push(0, 0, x0, y0);
-          leaderIndices.push(baseIdx, baseIdx + 1);
+          const lg = isSub ? leaderGroups.sub : leaderGroups.main;
+          const baseIdx = lg.positions.length / 3;
+          lg.positions.push(anchorX, anchorY, anchorZ, anchorX, anchorY, anchorZ);
+          lg.offsets.push(0, 0, x0, y0);
+          lg.indices.push(baseIdx, baseIdx + 1);
         }
       } else {
         x0 = -glyph.width / 2;
         x1 = glyph.width / 2;
-        const markerGap = item.iconScale === 0 ? -glyph.height / 2 : (item.hasIcon ? 12 : 4) + Math.round(5 * this.labelDpr);
+        const markerGap = item.iconScale === 0 ? -glyph.height / 2 : Math.round(((item.hasIcon ? 12 : 4) + 5) * this.labelDpr);
         y0 = markerGap;
         y1 = markerGap + glyph.height;
       }
 
-      const v = item.pos;
       const base = lb.positions.length / 3;
-      lb.positions.push(v.x, v.y, v.z, v.x, v.y, v.z, v.x, v.y, v.z, v.x, v.y, v.z);
+      lb.positions.push(
+        anchorX, anchorY, anchorZ,
+        anchorX, anchorY, anchorZ,
+        anchorX, anchorY, anchorZ,
+        anchorX, anchorY, anchorZ,
+      );
       lb.uvs.push(glyph.u0, glyph.v1, glyph.u1, glyph.v1, glyph.u1, glyph.v0, glyph.u0, glyph.v0);
       lb.offsets.push(x0, y0, x1, y0, x1, y1, x0, y1);
       lb.indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
@@ -785,8 +972,18 @@ export class VectorLayer {
     this.draw?.destroy();
     this.materials.forEach((m) => m.destroy());
     this.materials = [];
+    this.distanceMaterials = [];
+    this.depthAwareMaterials = [];
     this.draw = new pc.Entity();
     this.root.addChild(this.draw);
+
+    const occDecl =
+      '#include "floatAsUintPS"\n' +
+      'uniform sampler2D uGsplatDepthMap; uniform float uUseDepthMap; uniform float uOccBias; uniform vec4 camera_params; uniform vec4 screen_size; ';
+    const occDiscardAt = (uvExpr: string) =>
+      `if(uUseDepthMap>0.5){vec2 _uv=${uvExpr}; if(_uv.x>=0.0&&_uv.x<=1.0&&_uv.y>=0.0&&_uv.y<=1.0){vec4 rawD=texture2D(uGsplatDepthMap,_uv); if(rawD.r<0.999||rawD.g<0.999||rawD.b<0.999||rawD.a<0.999){float linD=uint2float(rawD); if(camera_params.w>0.5){if(gl_FragCoord.z>linD+0.0005)discard;}else{float sceneDist=camera_params.z+linD*(camera_params.y-camera_params.z); if(vDist>sceneDist+uOccBias)discard;}}}} `;
+    const occFragDiscard = occDiscardAt('gl_FragCoord.xy*screen_size.zw');
+    const occAnchorDiscard = occDiscardAt('vAnchorUv');
 
     for (const g of groups.values()) {
       const mesh = new pc.Mesh(this.app.graphicsDevice);
@@ -794,19 +991,20 @@ export class VectorLayer {
       mesh.setIndices(g.indices);
       mesh.update(g.type);
       const mat = new pc.ShaderMaterial({
-        uniqueName: 'VectorOverlay' + (g.texture ? 'Icon' : 'Color'),
+        uniqueName: 'VectorOverlayOcc2' + (g.texture ? 'Icon' : 'Color'),
         attributes: { aPosition: pc.SEMANTIC_POSITION },
-        vertexGLSL: 'attribute vec3 aPosition; uniform mat4 matrix_model; uniform mat4 matrix_viewProjection; uniform float markerSize; void main(){gl_Position=matrix_viewProjection*matrix_model*vec4(aPosition,1.0); gl_Position.z-=0.000002*gl_Position.w; gl_PointSize=markerSize;}',
-        fragmentGLSL: 'precision highp float; uniform vec4 tint; ' + (g.texture ? 'uniform sampler2D icon;' : '') + 'void main(){gl_FragColor=tint' + (g.texture ? '*texture2D(icon,gl_PointCoord)' : '') + '; if(gl_FragColor.a<0.01)discard;}',
+        vertexGLSL: 'attribute vec3 aPosition; uniform mat4 matrix_model; uniform mat4 matrix_viewProjection; uniform float markerSize; varying float vDist; void main(){vec4 clip=matrix_viewProjection*matrix_model*vec4(aPosition,1.0); vDist=clip.w; clip.z-=0.000002*clip.w; gl_Position=clip; gl_PointSize=markerSize;}',
+        fragmentGLSL: 'precision highp float; ' + occDecl + 'uniform vec4 tint; varying float vDist; ' + (g.texture ? 'uniform sampler2D icon;' : '') + 'void main(){vec4 c=tint' + (g.texture ? '*texture2D(icon,gl_PointCoord)' : '') + '; if(c.a<0.01)discard; ' + occFragDiscard + 'gl_FragColor=c;}',
       });
       mat.cull = pc.CULLFACE_NONE;
       mat.depthWrite = false;
       mat.blendType = pc.BLEND_NORMAL;
       mat.depthTest = this.depthTestEnabled;
       mat.setParameter('tint', new Float32Array([1, 3, 5, 7].map((i) => parseInt(g.color.slice(i, i + 2), 16) / 255)));
-      mat.setParameter('markerSize', g.texture ? 24 : 8);
+      mat.setParameter('markerSize', Math.round((g.texture ? 24 : 8) * this.labelDpr));
       if (g.texture) mat.setParameter('icon', g.texture);
       this.materials.push(mat);
+      this.depthAwareMaterials.push({ mat, occBias: 0.12 });
       const child = new pc.Entity();
       const mi = new pc.MeshInstance(mesh, mat);
       mi.pick = false;
@@ -815,23 +1013,28 @@ export class VectorLayer {
       this.draw.addChild(child);
     }
 
-    if (leaderIndices.length) {
+    for (const lg of [leaderGroups.main, leaderGroups.sub]) {
+      if (!lg.indices.length) continue;
       const mesh = new pc.Mesh(this.app.graphicsDevice);
-      mesh.setPositions(leaderPositions);
-      mesh.setUvs(0, leaderOffsets);
-      mesh.setIndices(leaderIndices);
+      mesh.setPositions(lg.positions);
+      mesh.setUvs(0, lg.offsets);
+      mesh.setIndices(lg.indices);
       mesh.update(pc.PRIMITIVE_LINES);
       const mat = new pc.ShaderMaterial({
-        uniqueName: 'VectorOverlayLeader',
+        uniqueName: 'VectorOverlayLeaderOcc2',
         attributes: { aPosition: pc.SEMANTIC_POSITION, aOffset: pc.SEMANTIC_TEXCOORD0 },
-        vertexGLSL: 'attribute vec3 aPosition; attribute vec2 aOffset; uniform mat4 matrix_model; uniform mat4 matrix_viewProjection; uniform vec4 screen_size; void main(){vec4 clip=matrix_viewProjection*matrix_model*vec4(aPosition,1.0); if(clip.w>0.0){clip.z-=0.000003*clip.w; vec2 ndc=clip.xy/clip.w; vec2 snapped=(floor(ndc*0.5*screen_size.xy+0.5)*2.0)/screen_size.xy; clip.xy=(snapped+aOffset*2.0/screen_size.xy)*clip.w;} gl_Position=clip;}',
-        fragmentGLSL: 'precision highp float; void main(){gl_FragColor=vec4(0.68,0.88,1.0,0.88);}',
+        vertexGLSL: 'attribute vec3 aPosition; attribute vec2 aOffset; uniform mat4 matrix_model; uniform mat4 matrix_viewProjection; uniform vec4 screen_size; varying float vDist; void main(){vec4 clip=matrix_viewProjection*matrix_model*vec4(aPosition,1.0); vDist=clip.w; if(clip.w>0.0){clip.z-=0.000003*clip.w; vec2 ndc=clip.xy/clip.w; vec2 snapped=(floor(ndc*0.5*screen_size.xy+0.5)*2.0)/screen_size.xy; clip.xy=(snapped+aOffset*2.0/screen_size.xy)*clip.w;} gl_Position=clip;}',
+        fragmentGLSL: 'precision highp float; ' + occDecl + 'uniform float uMaxDist; uniform float uDashPeriod; varying float vDist; void main(){if(mod(gl_FragCoord.x+gl_FragCoord.y,uDashPeriod)>uDashPeriod*0.56)discard; ' + occFragDiscard + 'float a=0.85; if(uMaxDist>0.0){float f=1.0-smoothstep(uMaxDist*0.8,uMaxDist,vDist); if(f<0.02)discard; a*=f;} gl_FragColor=vec4(0.86,0.88,0.91,a);}',
       });
       mat.cull = pc.CULLFACE_NONE;
       mat.depthWrite = false;
       mat.blendType = pc.BLEND_NORMAL;
       mat.depthTest = this.depthTestEnabled;
+      mat.setParameter('uMaxDist', this.effectiveMaxDist(lg.isSub));
+      mat.setParameter('uDashPeriod', Math.max(6, Math.round(9 * this.labelDpr)));
       this.materials.push(mat);
+      this.distanceMaterials.push({ mat, isSub: lg.isSub });
+      this.depthAwareMaterials.push({ mat, occBias: 0.12 });
       const child = new pc.Entity();
       const mi = new pc.MeshInstance(mesh, mat);
       mi.pick = false;
@@ -840,8 +1043,8 @@ export class VectorLayer {
       this.draw.addChild(child);
     }
 
-    for (const [pageIndex, lb] of labelBatches) {
-      const texture = this.labelTextures[pageIndex];
+    for (const lb of labelBatches.values()) {
+      const texture = this.labelTextures[lb.pageIndex];
       if (!texture || !lb.indices.length) continue;
       const mesh = new pc.Mesh(this.app.graphicsDevice);
       mesh.setPositions(lb.positions);
@@ -849,18 +1052,28 @@ export class VectorLayer {
       mesh.setUvs(1, lb.offsets);
       mesh.setIndices(lb.indices);
       mesh.update(pc.PRIMITIVE_TRIANGLES);
-      const mat = new pc.ShaderMaterial({
-        uniqueName: 'VectorOverlayLabel',
-        attributes: { aPosition: pc.SEMANTIC_POSITION, aUv0: pc.SEMANTIC_TEXCOORD0, aOffset: pc.SEMANTIC_TEXCOORD1 },
-        vertexGLSL: 'attribute vec3 aPosition; attribute vec2 aUv0; attribute vec2 aOffset; uniform mat4 matrix_model; uniform mat4 matrix_viewProjection; uniform vec4 screen_size; varying vec2 vUv; void main(){vUv=aUv0; vec4 clip=matrix_viewProjection*matrix_model*vec4(aPosition,1.0); if(clip.w>0.0){clip.z-=0.000004*clip.w; vec2 ndc=clip.xy/clip.w; vec2 snapped=(floor(ndc*0.5*screen_size.xy+0.5)*2.0)/screen_size.xy; clip.xy=(snapped+aOffset*2.0/screen_size.xy)*clip.w;} gl_Position=clip;}',
-        fragmentGLSL: 'precision highp float; uniform sampler2D labelAtlas; varying vec2 vUv; void main(){vec4 c=texture2D(labelAtlas,vUv); if(c.a<0.01)discard; gl_FragColor=c;}',
-      });
+      const mat = lb.isSub
+        ? new pc.ShaderMaterial({
+            uniqueName: 'VectorOverlayLabelOcc2',
+            attributes: { aPosition: pc.SEMANTIC_POSITION, aUv0: pc.SEMANTIC_TEXCOORD0, aOffset: pc.SEMANTIC_TEXCOORD1 },
+            vertexGLSL: 'attribute vec3 aPosition; attribute vec2 aUv0; attribute vec2 aOffset; uniform mat4 matrix_model; uniform mat4 matrix_viewProjection; uniform vec4 screen_size; varying vec2 vUv; varying float vDist; varying vec2 vAnchorUv; void main(){vUv=aUv0; vec4 clip=matrix_viewProjection*matrix_model*vec4(aPosition,1.0); vDist=clip.w; vAnchorUv=vec2(-1.0); if(clip.w>0.0){clip.z-=0.000004*clip.w; vec2 ndc=clip.xy/clip.w; vec2 snapped=(floor(ndc*0.5*screen_size.xy+0.5)*2.0)/screen_size.xy; vAnchorUv=snapped*0.5+0.5; clip.xy=(snapped+aOffset*2.0/screen_size.xy)*clip.w;} gl_Position=clip;}',
+            fragmentGLSL: 'precision highp float; ' + occDecl + 'uniform sampler2D labelAtlas; uniform float uMaxDist; varying vec2 vUv; varying float vDist; varying vec2 vAnchorUv; void main(){vec4 c=texture2D(labelAtlas,vUv); if(c.a<0.01)discard; ' + occAnchorDiscard + 'if(uMaxDist>0.0){float f=1.0-smoothstep(uMaxDist*0.8,uMaxDist,vDist); if(f<0.02)discard; c.a*=f;} gl_FragColor=c;}',
+          })
+        : new pc.ShaderMaterial({
+            uniqueName: 'VectorOverlayLabelDist',
+            attributes: { aPosition: pc.SEMANTIC_POSITION, aUv0: pc.SEMANTIC_TEXCOORD0, aOffset: pc.SEMANTIC_TEXCOORD1 },
+            vertexGLSL: 'attribute vec3 aPosition; attribute vec2 aUv0; attribute vec2 aOffset; uniform mat4 matrix_model; uniform mat4 matrix_viewProjection; uniform vec4 screen_size; varying vec2 vUv; varying float vDist; void main(){vUv=aUv0; vec4 clip=matrix_viewProjection*matrix_model*vec4(aPosition,1.0); vDist=clip.w; if(clip.w>0.0){clip.z-=0.000004*clip.w; vec2 ndc=clip.xy/clip.w; vec2 snapped=(floor(ndc*0.5*screen_size.xy+0.5)*2.0)/screen_size.xy; clip.xy=(snapped+aOffset*2.0/screen_size.xy)*clip.w;} gl_Position=clip;}',
+            fragmentGLSL: 'precision highp float; uniform sampler2D labelAtlas; uniform float uMaxDist; varying vec2 vUv; varying float vDist; void main(){vec4 c=texture2D(labelAtlas,vUv); if(c.a<0.01)discard; if(uMaxDist>0.0){float f=1.0-smoothstep(uMaxDist*0.8,uMaxDist,vDist); if(f<0.02)discard; c.a*=f;} gl_FragColor=c;}',
+          });
       mat.cull = pc.CULLFACE_NONE;
       mat.depthWrite = false;
       mat.blendType = pc.BLEND_NORMAL;
-      mat.depthTest = this.depthTestEnabled;
+      mat.depthTest = lb.isSub ? this.depthTestEnabled : false;
       mat.setParameter('labelAtlas', texture);
+      mat.setParameter('uMaxDist', this.effectiveMaxDist(lb.isSub));
       this.materials.push(mat);
+      this.distanceMaterials.push({ mat, isSub: lb.isSub });
+      if (lb.isSub) this.depthAwareMaterials.push({ mat, occBias: 1.5 });
       const child = new pc.Entity();
       const mi = new pc.MeshInstance(mesh, mat);
       mi.pick = false;
@@ -868,6 +1081,8 @@ export class VectorLayer {
       child.addComponent('render', { layers: [this.renderLayerId], meshInstances: [mi] });
       this.draw.addChild(child);
     }
+
+    this.applyDepthMapUniforms();
 
     if (Number.isFinite(min.x)) this.bounds.setMinMax(min, max);
   }
@@ -876,6 +1091,8 @@ export class VectorLayer {
     this.root.destroy();
     this.materials.forEach((m) => m.destroy());
     this.textures.forEach((t) => t.destroy());
+    this.dummyDepthTex?.destroy();
+    this.dummyDepthTex = undefined;
     this.clearLabelAtlas();
   }
 }

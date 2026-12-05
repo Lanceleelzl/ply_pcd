@@ -13,6 +13,7 @@ const paths = {
   hidden: 'm3 3 18 18 M10 5c7-1 12 7 12 7l-3 4 M6 7l-4 5s5 8 13 7',
   close: 'm6 6 12 12 M18 6 6 18',
   down: 'm6 9 6 6 6-6',
+  ruler: 'M3 17 17 3l4 4L7 21H3v-4z M13 7l2 2 M10 10l2 2 M7 13l2 2',
 };
 defineProps<{ name: keyof typeof paths | 'locate' }>();
 </script>

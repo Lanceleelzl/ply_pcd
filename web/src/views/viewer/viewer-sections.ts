@@ -59,11 +59,25 @@ export function clipProgram(groups: ViewerSection[][]) {
   return { matrices, glsl: source(false), wgsl: source(true) };
 }
 
+export interface SemanticHighlightSpec {
+  matrices: Float32Array[];
+  mode: 'highlight' | 'isolate';
+}
+
 const signatures = new WeakMap<pc.GSplatComponent | pc.ShaderMaterial | pc.StandardMaterial,string>();
 const pointShaders = new WeakMap<pc.ShaderMaterial,NonNullable<pc.ShaderMaterial['shaderDesc']>>();
-export function applySections(target: pc.GSplatComponent | pc.ShaderMaterial | pc.StandardMaterial, groups: ViewerSection[][]) {
+export function applySections(
+  target: pc.GSplatComponent | pc.ShaderMaterial | pc.StandardMaterial,
+  groups: ViewerSection[][],
+  semanticHighlight?: SemanticHighlightSpec,
+) {
   const program = clipProgram(groups);
-  if (signatures.get(target) !== program.glsl) {
+  const semMats = semanticHighlight?.matrices.slice(0, 16) ?? [];
+  const semMode = semMats.length ? semanticHighlight!.mode : 'none';
+  const semSig = semMode === 'none' ? '' : `|sem:${semMode}:${semMats.length}`;
+  const fullSig = program.glsl + semSig;
+
+  if (signatures.get(target) !== fullSig) {
     if (target instanceof pc.StandardMaterial) {
       const chunks = target.getShaderChunks(pc.SHADERLANGUAGE_GLSL);
       if (program.matrices.length) {
@@ -80,12 +94,43 @@ export function applySections(target: pc.GSplatComponent | pc.ShaderMaterial | p
       target.shaderDesc = {...base,
         fragmentGLSL: base.fragmentGLSL!.replace('void main(void) {', program.glsl + '\nvoid main(void) { if (!viewerInside(vWorldPosition)) discard;')};
     } else {
+      const buildSemFunc = (wgsl: boolean) => {
+        if (!semMats.length) return '';
+        const decls = semMats.map((_, i) => wgsl ? `uniform vSem${i}: mat4x4f;` : `uniform mat4 vSem${i};`).join('\n');
+        const tests = semMats.map((_, i) => {
+          const pt = `(${wgsl ? 'uniform.' : ''}vSem${i} * ${wgsl ? 'vec4f' : 'vec4'}(p,1.0))`;
+          return wgsl ? `all(abs(${pt}.xyz) <= vec3f(0.5))` : `all(lessThanEqual(abs(${pt}.xyz),vec3(0.5)))`;
+        }).join(' || ');
+        return decls + '\n' + (wgsl ? `fn viewerSemantic(p:vec3f) -> bool { return ${tests}; }` : `bool viewerSemantic(vec3 p) { return ${tests}; }`);
+      };
+      const glslSem = buildSemFunc(false);
+      const wgslSem = buildSemFunc(true);
+      const glslColor = semMode === 'highlight'
+        ? 'if (!viewerInside(p)) { c.a=0.0; } else if (viewerSemantic(p)) { c.rgb = mix(c.rgb, vec3(0.08, 0.95, 1.0), 0.55); }'
+        : semMode === 'isolate'
+          ? 'if (!viewerInside(p) || !viewerSemantic(p)) c.a=0.0;'
+          : 'if (!viewerInside(p)) c.a=0.0;';
+      const glslScale = semMode === 'isolate'
+        ? 'if (!viewerInside(p) || !viewerSemantic(p)) s=vec3(0.0);'
+        : 'if (!viewerInside(p)) s=vec3(0.0);';
+      const wgslColor = semMode === 'highlight'
+        ? 'if (!viewerInside(p)) { (*c).a=0.0; } else if (viewerSemantic(p)) { (*c) = vec4f(mix((*c).rgb, vec3f(0.08, 0.95, 1.0), 0.55), (*c).a); }'
+        : semMode === 'isolate'
+          ? 'if (!viewerInside(p) || !viewerSemantic(p)) { (*c).a=0.0; }'
+          : 'if (!viewerInside(p)) { (*c).a=0.0; }';
+      const wgslScale = semMode === 'isolate'
+        ? 'if (!viewerInside(p) || !viewerSemantic(p)) { *s=vec3f(0.0); }'
+        : 'if (!viewerInside(p)) { *s=vec3f(0.0); }';
+
       target.setWorkBufferModifier({
-        glsl: program.glsl + '\nvoid modifySplatCenter(inout vec3 p) {}\nvoid modifySplatColor(vec3 p,inout vec4 c) { if (!viewerInside(p)) c.a=0.0; }\nvoid modifySplatRotationScale(vec3 a,vec3 p,inout vec4 r,inout vec3 s) { if (!viewerInside(p)) s=vec3(0.0); }',
-        wgsl: program.wgsl + '\nfn modifySplatCenter(p:ptr<function,vec3f>) {}\nfn modifySplatColor(p:vec3f,c:ptr<function,vec4f>) { if (!viewerInside(p)) { (*c).a=0.0; } }\nfn modifySplatRotationScale(a:vec3f,p:vec3f,r:ptr<function,vec4f>,s:ptr<function,vec3f>) { if (!viewerInside(p)) { *s=vec3f(0.0); } }'
+        glsl: program.glsl + '\n' + glslSem + `\nvoid modifySplatCenter(inout vec3 p) {}\nvoid modifySplatColor(vec3 p,inout vec4 c) { ${glslColor} }\nvoid modifySplatRotationScale(vec3 a,vec3 p,inout vec4 r,inout vec3 s) { ${glslScale} }`,
+        wgsl: program.wgsl + '\n' + wgslSem + `\nfn modifySplatCenter(p:ptr<function,vec3f>) {}\nfn modifySplatColor(p:vec3f,c:ptr<function,vec4f>) { ${wgslColor} }\nfn modifySplatRotationScale(a:vec3f,p:vec3f,r:ptr<function,vec4f>,s:ptr<function,vec3f>) { ${wgslScale} }`,
       });
     }
-    signatures.set(target, program.glsl);
+    signatures.set(target, fullSig);
   }
   program.matrices.forEach((data,i) => target.setParameter('vClip'+i,data));
+  if (target instanceof pc.GSplatComponent) {
+    semMats.forEach((data, i) => target.setParameter('vSem' + i, data));
+  }
 }

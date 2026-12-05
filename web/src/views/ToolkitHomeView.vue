@@ -20,7 +20,7 @@ const workspace = useWorkspaceStore();
           <strong>进入工具 <span aria-hidden="true">→</span></strong>
         </RouterLink>
         <RouterLink v-if="isModuleEnabled('gim')" class="toolkit-card" to="/gim">
-          <h2>GIM 模型浏览</h2>
+          <h2>高斯·GIM</h2>
           <p>查看设备装配、构件几何与工程属性，和高斯图层共同定位。</p>
           <strong>进入工具 <span aria-hidden="true">→</span></strong>
         </RouterLink>
