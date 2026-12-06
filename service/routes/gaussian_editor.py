@@ -32,9 +32,21 @@ from service.gaussian_merge import read_layout
 from service.ply_coordinates import read_model_coordinates, read_ply_coordinates, write_streamed_origin
 from service.routes.streaming import StreamingTasks
 from service.schemas import TransformParameters
+from service.source_registry import SourceAccessError, SourceRegistry, link_or_copy_source_file
 from service.storage import read_status, workspace_id as parse_workspace_id, write_status
 from service.streaming_zip import directory_zip_metadata, stream_directory_zip
+from service.boundary_recipe import apply_editor_recipe_to_status, export_editor_recipe
 from service.streaming_tasks import GAUSSIAN_FORMATS
+from service.task_archive import (
+    build_release_plan,
+    collect_effective_release_targets,
+    compute_editor_capabilities,
+    ensure_editor_archive,
+    execute_task_release,
+    find_downstream_merge_references,
+    inventory_runtime_tasks,
+    read_editor_archive,
+)
 from service.transform_math import transform_matrix
 from service.uploads import save_upload_directory_with_sha256, save_upload_with_sha256
 from service.validation import validate_transform
@@ -360,15 +372,32 @@ def streamed_editor_coordinate_manifest(directory: Path, group: dict[str, Any],
 
 
 class EditorTasks(StreamingTasks):
-    def __init__(self, runtime_root: Path, converter: list[str], worker: str, retention_hours: int) -> None:
-        super().__init__(runtime_root, converter, worker, retention_hours)
+    def __init__(
+        self,
+        runtime_root: Path,
+        converter: list[str],
+        worker: str,
+        retention_hours: int,
+        source_registry: SourceRegistry | None = None,
+    ) -> None:
+        super().__init__(runtime_root, converter, worker, retention_hours, source_registry=source_registry)
         self.root = runtime_root / "gaussian-editor-tasks"
+        self._task_locks: dict[str, asyncio.Lock] = {}
+
+    def task_lock(self, task_id: str) -> asyncio.Lock:
+        lock = self._task_locks.get(task_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._task_locks[task_id] = lock
+        return lock
 
     def present(self, status: dict[str, Any]) -> dict[str, Any]:
         result = dict(status)
         task_id, token = status["task_id"], status["resource_token"]
+        directory = self.directory(task_id)
+        archive = read_editor_archive(directory)
         if status.get("format") in {"lcc", "lcc2"} and status.get("dataset_entrypoint"):
-            entrypoint = self.directory(task_id) / status["dataset_entrypoint"]
+            entrypoint = directory / status["dataset_entrypoint"]
             if entrypoint.is_file():
                 result["coordinate_metadata"] = read_model_coordinates(entrypoint)
                 metadata = json.loads(entrypoint.read_text(encoding="utf-8-sig"))
@@ -376,16 +405,74 @@ class EditorTasks(StreamingTasks):
                 if isinstance(counts, list) and all(type(value) is int and value >= 0 for value in counts):
                     result["level_counts"] = counts
         if status.get("format") == "streamed_sog" and status.get("dataset_entrypoint"):
-            entrypoint = self.directory(task_id) / status["dataset_entrypoint"]
+            entrypoint = directory / status["dataset_entrypoint"]
             if entrypoint.is_file():
                 result["level_counts"] = read_streamed_sog_level_counts(entrypoint)
+        if archive:
+            if not result.get("coordinate_metadata") and archive.get("coordinate_metadata"):
+                result["coordinate_metadata"] = archive["coordinate_metadata"]
+            if result.get("level_counts") is None and archive.get("level_counts") is not None:
+                result["level_counts"] = archive["level_counts"]
         prefix = f"/gaussian-editor-resources/{task_id}/{token}/"
-        result["preview_url"] = f"/api/v2/gaussian-editor-tasks/{task_id}/preview" if status.get("status") == "ready" else None
-        result["gaussian_url"] = prefix + status["gaussian_path"] if status.get("gaussian_path") else None
-        result["lods"] = [dict(item, gaussian_url=prefix + item["path"]) for item in status.get("lods", [])]
-        result["derived_lods"] = [dict(item, gaussian_url=prefix + item["path"])
-                                  for item in status.get("derived_lods", [])]
-        result["available_levels"] = self.levels(status, self.directory(task_id))
+        preview_file = directory / "preview" / "model-points.bin"
+        result["preview_url"] = (
+            f"/api/v2/gaussian-editor-tasks/{task_id}/preview"
+            if status.get("status") == "ready" and preview_file.is_file()
+            else None
+        )
+        gaussian_file = directory / status["gaussian_path"] if status.get("gaussian_path") else None
+        result["gaussian_url"] = (
+            prefix + status["gaussian_path"]
+            if gaussian_file is not None and gaussian_file.is_file()
+            else None
+        )
+        result["lods"] = [
+            dict(
+                item,
+                gaussian_url=prefix + item["path"],
+                file_available=(directory / item["path"]).is_file(),
+            )
+            for item in status.get("lods", [])
+        ]
+        result["derived_lods"] = [
+            dict(
+                item,
+                gaussian_url=prefix + item["path"],
+                file_available=(directory / item["path"]).is_file(),
+            )
+            for item in status.get("derived_lods", [])
+        ]
+        result["versions"] = [
+            {
+                **group,
+                "levels": [
+                    {
+                        **item,
+                        "file_available": isinstance(item.get("path"), str) and (directory / item["path"]).is_file(),
+                    }
+                    for item in group.get("levels", [])
+                ],
+            }
+            for group in status.get("versions", [])
+        ]
+        if "exports" in status:
+            result["exports"] = [
+                {
+                    **item,
+                    "file_available": isinstance(item.get("path"), str) and (directory / item["path"]).is_file(),
+                }
+                for item in status.get("exports", [])
+            ]
+        if "streamed_exports" in status:
+            result["streamed_exports"] = [
+                {
+                    **item,
+                    "file_available": isinstance(item.get("path"), str) and (directory / item["path"]).is_file(),
+                }
+                for item in status.get("streamed_exports", [])
+            ]
+        result["available_levels"] = self.levels(status, directory)
+        result["capabilities"] = compute_editor_capabilities(directory, status)
         return result
 
     def recover(self) -> None:
@@ -411,12 +498,17 @@ class EditorTasks(StreamingTasks):
             return [item["level"] for item in status.get("lods", [])]
         if status.get("format") in {"lcc", "lcc2", "streamed_sog"}:
             relative = status.get("dataset_entrypoint")
-            if not relative:
-                return []
-            metadata = json.loads((directory / relative).read_text(encoding="utf-8-sig"))
-            key = {"lcc": "totalLevel", "lcc2": "totalLevels", "streamed_sog": "lodLevels"}[status["format"]]
-            count = metadata.get(key)
-            return list(range(count)) if isinstance(count, int) and 0 < count <= 128 else []
+            if relative and (directory / relative).is_file():
+                metadata = json.loads((directory / relative).read_text(encoding="utf-8-sig"))
+                key = {"lcc": "totalLevel", "lcc2": "totalLevels", "streamed_sog": "lodLevels"}[status["format"]]
+                count = metadata.get(key)
+                return list(range(count)) if isinstance(count, int) and 0 < count <= 128 else []
+            archive = read_editor_archive(directory)
+            if archive and isinstance(archive.get("available_levels"), list):
+                return [int(v) for v in archive["available_levels"] if isinstance(v, int)]
+            if isinstance(status.get("available_levels"), list):
+                return [int(v) for v in status["available_levels"] if isinstance(v, int)]
+            return []
         return [0]
 
     def source_for_level(self, directory: Path, status: dict[str, Any], level: int, workspace: Path) -> Path:
@@ -696,7 +788,7 @@ class EditorTasks(StreamingTasks):
                 write_status(directory, status)
 
 
-def create_editor_router(tasks: EditorTasks) -> APIRouter:
+def create_editor_router(tasks: EditorTasks, *, resolve_merge_lod=None) -> APIRouter:
     router = APIRouter(prefix="/api/v2/gaussian-editor-tasks")
 
     @router.post("", status_code=202)
@@ -811,6 +903,109 @@ def create_editor_router(tasks: EditorTasks) -> APIRouter:
         tasks.start(task_id, "prepare")
         return tasks.present(status)
 
+    @router.post("/from-sources", status_code=202)
+    async def create_task_from_sources(payload: dict[str, Any]):
+        if not tasks.source_registry.enabled:
+            raise HTTPException(status_code=403, detail="服务端未配置数据目录")
+        input_kind = str(payload.get("input_kind") or "")
+        if input_kind not in {"single", "dataset", "lod_group"}:
+            raise HTTPException(status_code=400, detail="input_kind must be single, dataset, or lod_group")
+        raw_files = payload.get("files")
+        if not isinstance(raw_files, list) or not raw_files:
+            raise HTTPException(status_code=400, detail="请选择至少一个数据目录文件")
+        if input_kind == "lod_group" and len(raw_files) < 2:
+            raise HTTPException(status_code=400, detail="LOD group requires at least two ordered PLY files")
+        if input_kind in {"single", "dataset"} and len(raw_files) != 1:
+            raise HTTPException(status_code=400, detail="该输入方式需要选择单个文件")
+        workspace = parse_workspace_id(str(payload.get("workspace_id") or ""))
+        task_id = str(uuid.uuid4())
+        directory = tasks.directory(task_id)
+        input_dir = directory / "input"
+        input_dir.mkdir(parents=True)
+        now = time.time()
+        initial_state = EditState().model_dump()
+        status: dict[str, Any] = {
+            "task_id": task_id, "workspace_id": workspace, "owner_id": current_principal().key_id,
+            "resource_token": secrets.token_urlsafe(32), "input_kind": input_kind,
+            "status": "queued", "created_at_unix": now,
+            "source_available": True, "source_expires_at_unix": now + tasks.retention_hours * 3600,
+            "history": [{"label": "导入模型", "state": initial_state, "at": now}],
+            "history_cursor": 0, "versions": [], "process_status": "not_requested",
+            "decimate_status": "not_requested", "export_status": "not_requested",
+            "streamed_export_status": "not_requested", "exports": [], "streamed_exports": [],
+        }
+        try:
+            if input_kind == "lod_group":
+                lods = []
+                seen: set[str] = set()
+                for level, item in enumerate(raw_files):
+                    if not isinstance(item, dict):
+                        raise HTTPException(status_code=400, detail="文件条目格式无效")
+                    ref, src_path = tasks.source_registry.build_source_ref(
+                        str(item.get("root_id") or ""), str(item.get("relative_path") or ""),
+                    )
+                    if src_path.suffix.lower() != ".ply":
+                        raise HTTPException(status_code=400, detail="LOD group currently requires Gaussian PLY files")
+                    dst = input_dir / f"lod-{level}.ply"
+                    size, digest = await asyncio.to_thread(link_or_copy_source_file, src_path, dst)
+                    probe = probe_dataset(dst)
+                    if not size or digest in seen or probe.format not in {"gaussian_ply", "compressed_ply"}:
+                        raise HTTPException(status_code=400, detail="LOD files must be non-empty distinct Gaussian PLYs")
+                    seen.add(digest)
+                    lods.append({
+                        "level": level, "name": src_path.name, "path": dst.relative_to(directory).as_posix(),
+                        "source_ref": ref, "bytes": size, "sha256": digest, "format": probe.format,
+                        "count": _ply_vertex_count(dst),
+                    })
+                status.update(lods=lods, format="lod_group", filename=lods[0]["name"])
+                await asyncio.to_thread(validate_lod_frames, {item["level"]: directory / item["path"] for item in lods})
+            else:
+                item = raw_files[0]
+                if not isinstance(item, dict):
+                    raise HTTPException(status_code=400, detail="文件条目格式无效")
+                ref, src_path = tasks.source_registry.build_source_ref(
+                    str(item.get("root_id") or ""), str(item.get("relative_path") or ""),
+                )
+                suffix = src_path.suffix.lower()
+                if input_kind == "dataset" and suffix != ".zip":
+                    raise HTTPException(status_code=400, detail="数据集文件必须为 ZIP")
+                if suffix not in {".ply", ".sog", ".spz", ".zip"}:
+                    raise HTTPException(status_code=400, detail="Unsupported Gaussian file extension")
+                dst = input_dir / f"source{suffix}"
+                size, digest = await asyncio.to_thread(link_or_copy_source_file, src_path, dst)
+                probe = probe_dataset(dst)
+                if not size or probe.format not in GAUSSIAN_FORMATS:
+                    raise HTTPException(status_code=400, detail="Only supported Gaussian datasets can be edited")
+                status.update(
+                    source_path=dst.relative_to(directory).as_posix(), source_ref=ref,
+                    source_bytes=size, source_sha256=digest, format=probe.format, filename=src_path.name,
+                )
+                if probe.format == "streamed_sog" and probe.container == "zip":
+                    geography = None
+                    try:
+                        geography = await asyncio.to_thread(geography_from_streamed_archive, dst, probe.entrypoint)
+                    except ValueError as error:
+                        status["coordinate_manifest_error"] = str(error)
+                    else:
+                        status["coordinate_manifest_error"] = None
+                    if geography is not None:
+                        initial_state["geography"] = geography
+                        status["history"][0].update(label="导入流式模型及坐标说明", state=initial_state)
+            write_status(directory, status)
+        except SourceAccessError as error:
+            shutil.rmtree(directory, ignore_errors=True)
+            raise HTTPException(status_code=403, detail=str(error)) from error
+        except (DatasetFormatError, HTTPException) as error:
+            shutil.rmtree(directory, ignore_errors=True)
+            if isinstance(error, HTTPException):
+                raise
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        except Exception:
+            shutil.rmtree(directory, ignore_errors=True)
+            raise
+        tasks.start(task_id, "prepare")
+        return tasks.present(status)
+
     @router.get("")
     def list_tasks(workspace_id: str):
         workspace = parse_workspace_id(workspace_id)
@@ -828,10 +1023,176 @@ def create_editor_router(tasks: EditorTasks) -> APIRouter:
                 continue
         return sorted(result, key=lambda item: item["created_at_unix"], reverse=True)
 
+    @router.get("/inventory")
+    def get_inventory():
+        principal = current_principal()
+        return inventory_runtime_tasks(
+            tasks.root.parent,
+            resolve_merge_lod=resolve_merge_lod,
+            principal_key_id=principal.key_id,
+            is_admin=principal.is_admin,
+        )
+
     @router.get("/{task_id}")
     def get_task(task_id: str):
         _, status = tasks.read(task_id)
         return tasks.present(status)
+
+    def _editor_busy_reason(status: dict[str, Any]) -> str | None:
+        if status.get("status") in {"queued", "preparing"}:
+            return "任务正在准备中，暂时无法释放文件"
+        for op, label in (
+            ("process", "裁剪处理"),
+            ("decimate", "抽稀处理"),
+            ("export", "格式导出"),
+            ("streamed_export", "流式导出"),
+        ):
+            if status.get(f"{op}_status") in {"queued", "running"}:
+                return f"{label}正在进行中，暂时无法释放文件"
+        return None
+
+    @router.get("/{task_id}/recipe")
+    def get_editor_recipe(task_id: str, version: str | None = None):
+        _, status = tasks.read(task_id)
+        presented = tasks.present(status)
+        try:
+            return export_editor_recipe(presented, version=version)
+        except ValueError as error:
+            raise HTTPException(status_code=404, detail=str(error)) from error
+
+    @router.post("/{task_id}/apply-recipe")
+    def apply_editor_recipe(task_id: str, payload: dict[str, Any]):
+        directory, status = tasks.read(task_id)
+        busy_reason = _editor_busy_reason(status)
+        if busy_reason:
+            raise HTTPException(status_code=409, detail=busy_reason)
+        recipe = payload.get("recipe")
+        if not isinstance(recipe, dict):
+            raise HTTPException(status_code=422, detail="请提供有效的 recipe")
+        allow_unverified = payload.get("allow_unverified", False)
+        committed = payload.get("commit", True)
+        if type(allow_unverified) is not bool or type(committed) is not bool:
+            raise HTTPException(status_code=422, detail="allow_unverified 与 commit 必须为布尔值")
+        presented = tasks.present(status)
+        try:
+            mapped = apply_editor_recipe_to_status(
+                recipe,
+                presented,
+                check_points=payload.get("check_points"),
+                max_residual_m=payload.get("max_residual_m", 0.5),
+                allow_unverified=allow_unverified,
+            )
+            if committed and not mapped["alignment"]["crs_mapped"]:
+                raise ValueError("未核验坐标系对齐的配方仅允许预览（commit=false），禁止直接写入任务")
+            validate_rules(mapped["state"].get("rules", []))
+        except (ValueError, CRSError) as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        if committed:
+            cursor = status.get("history_cursor", len(status.get("history", [])) - 1)
+            history = list(status.get("history", []))[: cursor + 1] if cursor >= 0 else []
+            history.append({
+                "label": str(payload.get("label") or "套用历史边界配方"),
+                "state": mapped["state"],
+                "at": time.time(),
+            })
+            status["history"] = history
+            status["history_cursor"] = len(history) - 1
+            write_status(directory, status)
+        return {
+            "task_id": task_id,
+            "committed": committed,
+            **mapped,
+        }
+
+    @router.post("/{task_id}/archive")
+    def archive_task(task_id: str):
+        directory, status = tasks.read(task_id)
+        presented = tasks.present(status)
+        archive = ensure_editor_archive(
+            directory,
+            status,
+            available_levels=presented.get("available_levels", []),
+            level_counts=presented.get("level_counts"),
+            coordinate_metadata=presented.get("coordinate_metadata"),
+        )
+        return {
+            "task_id": task_id,
+            "archive": archive,
+            "capabilities": compute_editor_capabilities(directory, status),
+        }
+
+    @router.get("/{task_id}/release-plan")
+    def editor_release_plan(task_id: str):
+        directory, status = tasks.read(task_id)
+        caps = compute_editor_capabilities(directory, status)
+        busy_reason = _editor_busy_reason(status)
+        plan = build_release_plan(
+            directory, "gaussian_editor", caps, busy=bool(busy_reason), busy_reason=busy_reason, status=status,
+        )
+        downstream = find_downstream_merge_references(tasks.root.parent, task_id)
+        if downstream:
+            plan["downstream_merge_references"] = downstream
+            for scope in plan["scopes"]:
+                if scope["key"] == "results":
+                    ids = "、".join(item["merge_task_id"] for item in downstream[:3])
+                    scope["warning"] = f"已被下游合并任务引用（{ids}），当前禁止释放正式成果。"
+        return plan
+
+    @router.post("/{task_id}/release")
+    async def release_editor_task(task_id: str, payload: dict[str, Any]):
+        scopes = payload.get("scopes")
+        if not isinstance(scopes, list) or not all(isinstance(s, str) for s in scopes):
+            raise HTTPException(status_code=422, detail="请指定要释放的 scopes 列表")
+        confirm_discard = payload.get("confirm_discard_results", False)
+        if type(confirm_discard) is not bool:
+            raise HTTPException(status_code=422, detail="confirm_discard_results 必须为布尔值")
+        async with tasks.task_lock(task_id):
+            directory, status = tasks.read(task_id)
+            busy_reason = _editor_busy_reason(status)
+            if busy_reason:
+                raise HTTPException(status_code=409, detail=busy_reason)
+            try:
+                effective = collect_effective_release_targets(directory, "gaussian_editor", scopes, status=status)
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
+            if effective["touches_results"]:
+                downstream = find_downstream_merge_references(tasks.root.parent, task_id)
+                if downstream:
+                    ids = "、".join(item["merge_task_id"] for item in downstream[:3])
+                    raise HTTPException(
+                        status_code=409,
+                        detail=f"该编辑任务的成果正被下游合并任务引用（{ids}），为防止破坏下游任务，当前禁止释放正式成果",
+                    )
+            caps = compute_editor_capabilities(directory, status)
+            if not caps["archive_ready"] or effective["touches_results"]:
+                presented = tasks.present(status)
+                ensure_editor_archive(
+                    directory,
+                    status,
+                    available_levels=presented.get("available_levels", []),
+                    level_counts=presented.get("level_counts"),
+                    coordinate_metadata=presented.get("coordinate_metadata"),
+                )
+            try:
+                report = await asyncio.to_thread(
+                    execute_task_release,
+                    directory,
+                    "gaussian_editor",
+                    scopes,
+                    confirm_discard_results=confirm_discard,
+                    external_verifications=payload.get("external_verifications"),
+                    status=status,
+                )
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
+            _, status = tasks.read(task_id)
+            status["last_release_at_unix"] = time.time()
+            write_status(directory, status)
+            return {
+                "task_id": task_id,
+                **report,
+                "capabilities": compute_editor_capabilities(directory, status),
+            }
 
     @router.post("/{task_id}/edits")
     def record_edit(task_id: str, change: EditChange):
@@ -1062,25 +1423,53 @@ def create_editor_router(tasks: EditorTasks) -> APIRouter:
         }[coordinate_mode]
         if format_name != "ply":
             coordinate_note += " 转换格式可能不保留坐标注释，请以本说明中的坐标框架为准。"
+        archive = read_editor_archive(directory)
+        archived_manifest = (
+            archive.get("version_manifests", {}).get(f"{version}:{level}:{format_name}")
+            if archive
+            else None
+        )
+        result_path = directory / result["path"]
+        if not result_path.is_file():
+            if archived_manifest:
+                return JSONResponse(
+                    archived_manifest,
+                    headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(f'lod-{level}-edited-{format_name}-manifest.json')}"},
+                )
+            raise HTTPException(status_code=404, detail="Editor result is missing and no archived manifest exists")
         source_lod = (next((item for item in status.get("lods", []) if item["level"] == level), None)
                       if status["input_kind"] == "lod_group" else None)
         if status["input_kind"] == "lod_group" and source_lod is None:
             raise HTTPException(status_code=404, detail="Editor source LOD is unavailable")
         source_name = source_lod["name"] if source_lod else status["filename"]
         source_format = source_lod["format"] if source_lod else status["format"]
-        source_hints = (read_model_coordinates(directory / source_lod["path"]) if source_lod
-                        else tasks.present(status).get("coordinate_metadata"))
+        if source_lod:
+            lod_path = directory / source_lod["path"]
+            source_hints = (
+                read_model_coordinates(lod_path)
+                if lod_path.is_file()
+                else (archived_manifest.get("source_coordinate_hints") if archived_manifest else None)
+            )
+        else:
+            source_hints = tasks.present(status).get("coordinate_metadata")
         response = {"task_id": task_id, "version": version, "source_name": source_name,
                              "source_format": source_format, "source_coordinate_hints": source_hints,
                              "level": level, "source_gaussians": result["source_count"],
                              "result_gaussians": result["count"], "result_format": format_name,
                              "edit_state": snapshot, "coordinate_mode": coordinate_mode,
-                             "result_ply_coordinate_hints": read_ply_coordinates(directory / result["path"]),
+                             "result_ply_coordinate_hints": read_ply_coordinates(result_path),
                              "coordinate_note": coordinate_note}
         if format_name != "ply":
             export = next(item for item in status["exports"] if item["version"] == version
                           and item["level"] == level and item["format"] == format_name)
             export_path = directory / export["path"]
+            if not export_path.is_file():
+                if archived_manifest:
+                    return JSONResponse(
+                        archived_manifest,
+                        headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(f'lod-{level}-edited-{format_name}-manifest.json')}"},
+                    )
+                raise HTTPException(status_code=404, detail="Editor export is missing")
             with export_path.open("rb") as stream:
                 response["result_file_sha256"] = file_digest(stream, "sha256").hexdigest()
             response["result_file_bytes"] = export_path.stat().st_size

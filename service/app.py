@@ -29,7 +29,10 @@ from service.config import (
     WORKER_PATH,
     WORKER_TIMEOUT_SECONDS,
     load_ui_config,
+    resolve_config_dir,
 )
+from service.source_registry import SourceRegistry, load_source_roots_from_env_and_config
+from service.routes.sources import create_source_router
 from service.schemas import (
     TransformParameters,
 )
@@ -95,9 +98,12 @@ _background_tasks = BackgroundTasks()
 _preview_tasks: dict[str, asyncio.Task[None]] = {}
 _running_processes: dict[str, asyncio.subprocess.Process] = {}
 _object_storage = create_object_storage(OBJECT_STORAGE_SETTINGS)
-_streaming_tasks = StreamingTasks(RUNTIME_ROOT, [NODE_PATH, SPLAT_TRANSFORM_PATH], WORKER_PATH, SOURCE_RETENTION_HOURS)
-_merge_tasks = MergeTasks(RUNTIME_ROOT, [NODE_PATH, SPLAT_TRANSFORM_PATH])
-_editor_tasks = EditorTasks(RUNTIME_ROOT, [NODE_PATH, SPLAT_TRANSFORM_PATH], WORKER_PATH, SOURCE_RETENTION_HOURS)
+_config_dir = resolve_config_dir()
+_source_registry = SourceRegistry(load_source_roots_from_env_and_config(_config_dir))
+app.include_router(create_source_router(_source_registry, config_dir=_config_dir))
+_streaming_tasks = StreamingTasks(RUNTIME_ROOT, [NODE_PATH, SPLAT_TRANSFORM_PATH], WORKER_PATH, SOURCE_RETENTION_HOURS, source_registry=_source_registry)
+_merge_tasks = MergeTasks(RUNTIME_ROOT, [NODE_PATH, SPLAT_TRANSFORM_PATH], source_registry=_source_registry)
+_editor_tasks = EditorTasks(RUNTIME_ROOT, [NODE_PATH, SPLAT_TRANSFORM_PATH], WORKER_PATH, SOURCE_RETENTION_HOURS, source_registry=_source_registry)
 
 
 def _start_model_preview(session_id: str, command: list[str]) -> asyncio.Task[None]:
@@ -168,7 +174,7 @@ if "merge" in ENABLED_MODULES:
     app.include_router(create_merge_router(_merge_tasks))
 if "editor" in ENABLED_MODULES:
     app.include_router(create_editor_resource_router(_editor_tasks))
-    app.include_router(create_editor_router(_editor_tasks))
+    app.include_router(create_editor_router(_editor_tasks, resolve_merge_lod=_merge_tasks.resolve_lod_path))
 
 
 def _write_v2_history(session_directory: Path, session_status: dict[str, Any]) -> dict[str, Any] | None:
@@ -266,6 +272,7 @@ if "registration" in ENABLED_MODULES:
         _manual_session_directory, _write_status, WORKER_PATH, SOURCE_RETENTION_HOURS,
         lambda directory, status: archive_session_sources(_object_storage, directory, status),
         _start_model_preview,
+        source_registry=_source_registry,
     ))
 
 

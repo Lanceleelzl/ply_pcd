@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from service.auth import authorize_resource, current_principal
 from service.dataset_formats import DatasetFormatError, probe_dataset, validate_streamed_sog_directory
 from service.schemas import TransformParameters
+from service.source_registry import SourceAccessError, SourceRegistry, link_or_copy_source_file
 from service.storage import read_status, workspace_id as parse_workspace_id, write_status
 from service.streaming_tasks import GAUSSIAN_FORMATS, generate_streaming_cache, prepare_streaming_task, preserve_streaming_cache
 from service.streaming_zip import directory_zip_metadata, stream_directory_zip
@@ -48,11 +49,19 @@ class _TaskStreamingResponse(_ProtectedTaskResponse, StreamingResponse):
 
 
 class StreamingTasks:
-    def __init__(self, runtime_root: Path, converter: list[str], worker: str, retention_hours: int) -> None:
+    def __init__(
+        self,
+        runtime_root: Path,
+        converter: list[str],
+        worker: str,
+        retention_hours: int,
+        source_registry: SourceRegistry | None = None,
+    ) -> None:
         self.root = runtime_root / "streaming-tasks"
         self.converter = converter
         self.worker = worker
         self.retention_hours = retention_hours
+        self.source_registry = source_registry or SourceRegistry([])
         self.semaphore = asyncio.Semaphore(1)
         self.running: dict[str, asyncio.Task[None]] = {}
         self.readers: dict[str, int] = {}
@@ -304,6 +313,110 @@ def create_streaming_router(tasks: StreamingTasks) -> APIRouter:
                               source_sha256=digest, format=probe.format,
                               filename=Path(upload.filename or path.name).name if upload else "数据集目录")
             write_status(directory, status)
+        except (DatasetFormatError, HTTPException) as error:
+            shutil.rmtree(directory, ignore_errors=True)
+            if isinstance(error, HTTPException):
+                raise
+            raise HTTPException(status_code=400, detail=str(error)) from error
+        except Exception:
+            shutil.rmtree(directory, ignore_errors=True)
+            raise
+        tasks.start(task_id, "prepare")
+        return tasks.present(status)
+
+    @router.post("/from-sources", status_code=202)
+    async def create_task_from_sources(payload: dict[str, Any]) -> dict[str, Any]:
+        if not tasks.source_registry.enabled:
+            raise HTTPException(status_code=403, detail="服务端未配置数据目录")
+        input_kind = str(payload.get("input_kind") or "")
+        if input_kind not in {"single", "dataset", "lod_group"}:
+            raise HTTPException(status_code=400, detail="input_kind must be single, dataset, or lod_group")
+        raw_files = payload.get("files")
+        if not isinstance(raw_files, list) or not raw_files:
+            raise HTTPException(status_code=400, detail="请选择至少一个数据目录文件")
+        if input_kind == "lod_group" and len(raw_files) < 2:
+            raise HTTPException(status_code=400, detail="LOD group requires at least two ordered files")
+        if input_kind in {"single", "dataset"} and len(raw_files) != 1:
+            raise HTTPException(status_code=400, detail="该输入方式需要选择单个文件")
+        workspace = parse_workspace_id(str(payload.get("workspace_id") or ""))
+        raw_transform = payload.get("business_transform")
+        try:
+            transform = (
+                TransformParameters.model_validate(raw_transform)
+                if isinstance(raw_transform, dict)
+                else TransformParameters.model_validate_json(raw_transform)
+                if isinstance(raw_transform, str) and raw_transform.strip()
+                else TransformParameters()
+            )
+        except Exception as error:
+            raise HTTPException(status_code=400, detail=f"Invalid business transform: {error}") from error
+        validate_transform(transform)
+        viewer = bool(payload.get("viewer", False))
+        task_id = str(uuid.uuid4())
+        directory = tasks.directory(task_id)
+        input_directory = directory / "input"
+        input_directory.mkdir(parents=True)
+        now = time.time()
+        status: dict[str, Any] = {
+            "task_id": task_id, "workspace_id": workspace, "owner_id": current_principal().key_id,
+            "resource_token": secrets.token_urlsafe(32), "input_kind": input_kind, "viewer": viewer,
+            "business_transform": transform.model_dump(), "status": "queued",
+            "cache_status": "not_requested", "cache_progress": None,
+            "created_at_unix": now, "source_available": True,
+            "source_expires_at_unix": now + tasks.retention_hours * 3600,
+        }
+        try:
+            if input_kind == "lod_group":
+                seen: set[str] = set()
+                lods = []
+                for index, item in enumerate(raw_files):
+                    if not isinstance(item, dict):
+                        raise HTTPException(status_code=400, detail="文件条目格式无效")
+                    ref, src_path = tasks.source_registry.build_source_ref(
+                        str(item.get("root_id") or ""), str(item.get("relative_path") or ""),
+                    )
+                    if src_path.suffix.lower() != ".ply":
+                        raise HTTPException(status_code=400, detail="LOD files must be Gaussian PLY")
+                    dst = input_directory / f"lod-{index}.ply"
+                    size, digest = await asyncio.to_thread(link_or_copy_source_file, src_path, dst)
+                    if size == 0 or digest in seen:
+                        raise HTTPException(status_code=400, detail="LOD files must be non-empty and distinct")
+                    seen.add(digest)
+                    probe = probe_dataset(dst)
+                    if probe.format not in {"gaussian_ply", "compressed_ply"}:
+                        raise HTTPException(status_code=400, detail="LOD files require supported Gaussian properties")
+                    lods.append({
+                        "level": index, "name": src_path.name, "path": dst.relative_to(directory).as_posix(),
+                        "source_ref": ref, "bytes": size, "sha256": digest, "format": probe.format,
+                    })
+                status.update(lods=lods, format="lod_group", filename=lods[0]["name"])
+            else:
+                item = raw_files[0]
+                if not isinstance(item, dict):
+                    raise HTTPException(status_code=400, detail="文件条目格式无效")
+                ref, src_path = tasks.source_registry.build_source_ref(
+                    str(item.get("root_id") or ""), str(item.get("relative_path") or ""),
+                )
+                suffix = src_path.suffix.lower()
+                if input_kind == "dataset" and suffix != ".zip":
+                    raise HTTPException(status_code=400, detail="Dataset file must be a ZIP")
+                if suffix not in {".ply", ".spz", ".sog", ".zip"}:
+                    raise HTTPException(status_code=400, detail="Unsupported Gaussian input extension")
+                dst = input_directory / f"source{suffix}"
+                size, digest = await asyncio.to_thread(link_or_copy_source_file, src_path, dst)
+                if size == 0:
+                    raise HTTPException(status_code=400, detail="Selected dataset is empty")
+                probe = probe_dataset(dst)
+                if probe.format not in GAUSSIAN_FORMATS:
+                    raise HTTPException(status_code=400, detail="Only supported Gaussian datasets can be streamed")
+                status.update(
+                    source_path=dst.relative_to(directory).as_posix(), source_ref=ref,
+                    source_bytes=size, source_sha256=digest, format=probe.format, filename=src_path.name,
+                )
+            write_status(directory, status)
+        except SourceAccessError as error:
+            shutil.rmtree(directory, ignore_errors=True)
+            raise HTTPException(status_code=403, detail=str(error)) from error
         except (DatasetFormatError, HTTPException) as error:
             shutil.rmtree(directory, ignore_errors=True)
             if isinstance(error, HTTPException):

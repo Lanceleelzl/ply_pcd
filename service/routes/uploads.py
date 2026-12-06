@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
 import secrets
 import time
@@ -14,10 +15,13 @@ from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from service.schemas import TransformParameters
 from service.auth import current_principal
 from service.dataset_formats import DatasetFormatError, probe_dataset as _probe_dataset
+from service.source_registry import SourceAccessError, SourceRegistry, link_or_copy_source_file
 from service.storage import workspace_id as _workspace_id
 from service.uploads import save_upload_with_sha256 as _save_upload_with_sha256
 from service.uploads import save_upload_directory_with_sha256 as _save_upload_directory_with_sha256
 from service.validation import model_extension as _model_extension, validate_transform as _validate_transform
+
+_ALLOWED_HOST_EXTENSIONS = {".ply", ".pcd", ".las", ".laz", ".sog", ".spz", ".zip"}
 
 
 def create_upload_router(
@@ -27,8 +31,33 @@ def create_upload_router(
     source_retention_hours: int,
     archive_sources: Callable[[Path, dict[str, Any]], None],
     start_preview: Callable[[str, list[str]], Any],
+    source_registry: SourceRegistry | None = None,
 ) -> APIRouter:
     router = APIRouter()
+    registry = source_registry or SourceRegistry([])
+
+    def _parse_host_ref(raw: str, label: str) -> tuple[dict[str, Any], Path, str] | None:
+        text = (raw or "").strip()
+        if not text:
+            return None
+        if not registry.enabled:
+            raise HTTPException(status_code=403, detail="服务端未配置数据目录")
+        try:
+            data = json.loads(text)
+            if not isinstance(data, dict):
+                raise ValueError
+            root_id = str(data.get("root_id") or "")
+            relative_path = str(data.get("relative_path") or "")
+        except ValueError as error:
+            raise HTTPException(status_code=400, detail=f"模型 {label} 数据目录引用无效") from error
+        try:
+            ref, src_path = registry.build_source_ref(root_id, relative_path)
+        except SourceAccessError as error:
+            raise HTTPException(status_code=403, detail=str(error)) from error
+        ext = src_path.suffix.lower()
+        if ext not in _ALLOWED_HOST_EXTENSIONS:
+            raise HTTPException(status_code=400, detail=f"模型 {label} 不支持该文件扩展名：{ext}")
+        return ref, src_path, ext
 
     @router.post("/api/v2/registration-sessions", status_code=202)
     async def create_model_registration_session(
@@ -36,6 +65,8 @@ def create_upload_router(
         model_b: Annotated[UploadFile | None, File(description="Model B single file")] = None,
         model_a_files: Annotated[list[UploadFile] | None, File(description="Model A dataset directory files")] = None,
         model_b_files: Annotated[list[UploadFile] | None, File(description="Model B dataset directory files")] = None,
+        model_a_source_ref: Annotated[str, Form()] = "",
+        model_b_source_ref: Annotated[str, Form()] = "",
         output_direction: Annotated[str, Form()] = "a_to_b",
         moving_model: Annotated[str, Form()] = "auto",
         model_a_stream_cache: Annotated[bool, Form()] = False,
@@ -44,11 +75,15 @@ def create_upload_router(
         model_a_transform: Annotated[str, Form()] = "",
         model_b_transform: Annotated[str, Form()] = "",
     ) -> dict[str, Any]:
-        selections = ((model_a, model_a_files, "a"), (model_b, model_b_files, "b"))
-        if any((single is None) == (not files) for single, files, _ in selections):
-            raise HTTPException(status_code=400, detail="Each model must provide exactly one single file or one dataset directory")
-        extension_a = _model_extension(model_a) if model_a else ".zip"
-        extension_b = _model_extension(model_b) if model_b else ".zip"
+        host_a = _parse_host_ref(model_a_source_ref, "A")
+        host_b = _parse_host_ref(model_b_source_ref, "B")
+        selections = ((model_a, model_a_files, host_a, "a"), (model_b, model_b_files, host_b, "b"))
+        for single, files, host_item, _ in selections:
+            provided = int(single is not None) + int(bool(files)) + int(host_item is not None)
+            if provided != 1:
+                raise HTTPException(status_code=400, detail="Each model must provide exactly one single file, dataset directory, or data directory source")
+        extension_a = host_a[2] if host_a else (_model_extension(model_a) if model_a else ".zip")
+        extension_b = host_b[2] if host_b else (_model_extension(model_b) if model_b else ".zip")
         if output_direction not in {"a_to_b", "b_to_a"}:
             raise HTTPException(status_code=400, detail="output_direction must be a_to_b or b_to_a")
         if moving_model not in {"auto", "a", "b"}:
@@ -71,8 +106,12 @@ def create_upload_router(
         path_b = input_directory / f"model-b{extension_b}"
         try:
             (bytes_a, sha256_a), (bytes_b, sha256_b) = await asyncio.gather(
-                _save_upload_with_sha256(model_a, path_a) if model_a else _save_upload_directory_with_sha256(model_a_files or [], path_a),
-                _save_upload_with_sha256(model_b, path_b) if model_b else _save_upload_directory_with_sha256(model_b_files or [], path_b),
+                asyncio.to_thread(link_or_copy_source_file, host_a[1], path_a) if host_a else (
+                    _save_upload_with_sha256(model_a, path_a) if model_a else _save_upload_directory_with_sha256(model_a_files or [], path_a)
+                ),
+                asyncio.to_thread(link_or_copy_source_file, host_b[1], path_b) if host_b else (
+                    _save_upload_with_sha256(model_b, path_b) if model_b else _save_upload_directory_with_sha256(model_b_files or [], path_b)
+                ),
             )
             if bytes_a == 0 or bytes_b == 0:
                 raise HTTPException(status_code=400, detail="Uploaded files must not be empty")
@@ -106,10 +145,10 @@ def create_upload_router(
                 "model_a_bytes": bytes_a, "model_b_bytes": bytes_b,
                 "model_a_format": dataset_a.format, "model_b_format": dataset_b.format,
                 "model_a_upload_extension": extension_a[1:], "model_b_upload_extension": extension_b[1:],
-                "model_a_original_filename": Path(model_a.filename or path_a.name).name if model_a else Path((model_a_files or [])[0].filename or "dataset").parts[0],
-                "model_b_original_filename": Path(model_b.filename or path_b.name).name if model_b else Path((model_b_files or [])[0].filename or "dataset").parts[0],
-                "model_a_upload_shape": "file" if model_a else "directory",
-                "model_b_upload_shape": "file" if model_b else "directory",
+                "model_a_original_filename": host_a[1].name if host_a else (Path(model_a.filename or path_a.name).name if model_a else Path((model_a_files or [])[0].filename or "dataset").parts[0]),
+                "model_b_original_filename": host_b[1].name if host_b else (Path(model_b.filename or path_b.name).name if model_b else Path((model_b_files or [])[0].filename or "dataset").parts[0]),
+                "model_a_upload_shape": "file" if (host_a or model_a) else "directory",
+                "model_b_upload_shape": "file" if (host_b or model_b) else "directory",
                 "model_a_sha256": sha256_a, "model_b_sha256": sha256_b,
                 "model_a_dataset": {
                     **dataset_a.to_dict(), "xyz_status": "pending",
