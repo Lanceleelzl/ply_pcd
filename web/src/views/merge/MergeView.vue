@@ -2,12 +2,14 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { useWorkspaceStore } from '../../stores/workspace-store';
-import { addMergeModel, createMerge, downloadMerge, listMerges, loadMerge, loadMergeOrigin, previewMergeCoordinates, convertMergeCoordinates, saveMergeOrigin, resetMergeOrigin, loadMergePreview,
-  loadMergedPreview, mergeLodUrl, mergedLodUrl, saveMergeRegions, startMerge, cancelMerge, type MergeTask, type Region,
+import { addMergeModel, createMerge, createMergeFromSources, downloadMerge, listMerges, listSourceRoots, loadMerge, loadMergeOrigin, previewMergeCoordinates, probeSourcePlyHeader, convertMergeCoordinates, saveMergeOrigin, resetMergeOrigin, loadMergePreview,
+  loadMergedPreview, mergeLodUrl, mergedLodUrl, reattachMergeModelFromHost, reattachMergeModelFromUpload, saveMergeRegions, startMerge, cancelMerge, type MergeTask, type Region,
   type LegacyRegion, type RegionAction, type MergeModelSetting } from '../../api/merge-api';
 import { readPlyHeader, type PlyHeader } from './ply-header';
 import MergeViewport from './MergeViewport.vue';
 import ModuleTopbar from '../../components/ModuleTopbar.vue';
+import TaskStorageReleaseModal from '../../components/TaskStorageReleaseModal.vue';
+import HostSourcePickerModal, { type PickedHostFile } from '../../components/HostSourcePickerModal.vue';
 import '../../styles/module-entry.css';
 import { formatTaskTime } from '../../shared/task-time';
 import { parseRegistrationMatrix, registrationComponents, multiplyQuaternions } from './registration-matrix';
@@ -17,7 +19,284 @@ import type { ModelCoordinates } from '../../api/merge-api';
 const route = useRoute();
 const router = useRouter();
 const workspace = useWorkspaceStore();
+const releaseTarget = ref<{ taskId: string; label: string } | null>(null);
+function formatStorageBytes(bytes?: number): string {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+  return `${(bytes / 1024).toFixed(1)} KiB`;
+}
+const hostSourcesEnabled = ref(false);
+const hostPickerModel = ref<number | null>(null);
+const hostInputs = ref<PickedHostFile[][]>([[], []]);
 const inputs = ref<File[][]>([[], []]);
+const reattachModalModel = ref<number | null>(null);
+const reattachHostTarget = ref<{ modelIndex: number; level: number | null } | null>(null);
+const reattachHostFiles = ref<Record<number, PickedHostFile>>({});
+const reattachUploadFiles = ref<Record<number, File>>({});
+const reattachBusy = ref(false);
+const reattachPhase = ref<'idle' | 'precheck' | 'uploading' | 'processing'>('idle');
+const reattachLoaded = ref(0);
+const reattachTotal = ref<number | null>(null);
+const reattachError = ref('');
+let reattachAbort: AbortController | null = null;
+
+function assignReattachBatchToLevels<T extends { name: string }>(
+  lods: MergeTask['models'][number]['lods'],
+  picked: T[],
+  getSize: (item: T) => number | null,
+): Map<number, T> {
+  const assigned = new Map<number, T>();
+  const remaining = [...picked];
+  const takeAt = (idx: number) => remaining.splice(idx, 1)[0];
+
+  // 1. Exact original byte size match (handles point_cloud.ply / renamed files cleanly)
+  lods.forEach((lod, level) => {
+    const expected = lod.source_bytes ?? lod.bytes;
+    if (!expected) return;
+    const hit = remaining.findIndex(item => getSize(item) === expected);
+    if (hit >= 0) assigned.set(level, takeAt(hit));
+  });
+
+  // 2. Exact filename match for any unassigned levels
+  lods.forEach((lod, level) => {
+    if (assigned.has(level)) return;
+    const expectedName = lod.name.toLowerCase();
+    const hit = remaining.findIndex(item => item.name.toLowerCase() === expectedName);
+    if (hit >= 0) assigned.set(level, takeAt(hit));
+  });
+
+  // 3. Fallback: sort remaining by file size descending (LOD 0 is largest -> coarsest is smallest)
+  remaining.sort((a, b) => (getSize(b) ?? -1) - (getSize(a) ?? -1));
+  lods.forEach((_, level) => {
+    if (!assigned.has(level) && remaining.length) {
+      assigned.set(level, remaining.shift()!);
+    }
+  });
+  return assigned;
+}
+function modelMissingLevels(model: MergeTask['models'][number]): number[] {
+  return model.lods
+    .map((lod, idx) => (lod.file_available === false ? idx : -1))
+    .filter(idx => idx >= 0);
+}
+const selectedLevelsRunnable = computed(() => {
+  if (!task.value || !selectedLevels.value.length) return false;
+  const runnable = task.value.capabilities?.runnable_levels;
+  if (Array.isArray(runnable)) return selectedLevels.value.every(level => runnable.includes(level));
+  return task.value.capabilities?.can_rerun !== false;
+});
+function openReattachModal(modelIndex: number) {
+  reattachModalModel.value = modelIndex;
+  reattachHostTarget.value = null;
+  reattachHostFiles.value = {};
+  reattachUploadFiles.value = {};
+  reattachError.value = '';
+}
+function closeReattachModal() {
+  if (reattachAbort) {
+    reattachAbort.abort();
+    reattachAbort = null;
+  }
+  const wasBusy = reattachBusy.value;
+  reattachBusy.value = false;
+  reattachPhase.value = 'idle';
+  reattachLoaded.value = 0;
+  reattachTotal.value = null;
+  reattachModalModel.value = null;
+  reattachHostTarget.value = null;
+  reattachHostFiles.value = {};
+  reattachUploadFiles.value = {};
+  reattachError.value = '';
+  if (wasBusy) message.value = '已取消重新挂载';
+}
+function onReattachUploadChange(level: number, event: Event) {
+  const input = event.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  const nextHost = { ...reattachHostFiles.value };
+  delete nextHost[level];
+  reattachHostFiles.value = nextHost;
+  reattachUploadFiles.value = { ...reattachUploadFiles.value, [level]: file };
+  reattachError.value = '';
+}
+function onReattachBatchUploadChange(event: Event) {
+  const input = event.target as HTMLInputElement;
+  const picked = Array.from(input.files ?? []).filter(file => /\.ply$/i.test(file.name));
+  input.value = '';
+  if (!picked.length || !task.value || reattachModalModel.value === null) return;
+  const model = task.value.models[reattachModalModel.value];
+  const mapped = assignReattachBatchToLevels(model.lods, picked, file => file.size);
+  const nextHost = { ...reattachHostFiles.value };
+  const nextUpload = { ...reattachUploadFiles.value };
+  mapped.forEach((file, level) => {
+    delete nextHost[level];
+    nextUpload[level] = file;
+  });
+  reattachHostFiles.value = nextHost;
+  reattachUploadFiles.value = nextUpload;
+  reattachError.value = picked.length > model.lods.length
+    ? `所选目录包含 ${picked.length} 个 PLY，已按原文件大小优先匹配填入 ${mapped.size} 层，请核对或微调顺序`
+    : '';
+}
+function applyReattachHostSelection(picked: PickedHostFile[]) {
+  const target = reattachHostTarget.value;
+  reattachHostTarget.value = null;
+  if (!target || !picked.length || !task.value) return;
+  if (target.level === null) {
+    const model = task.value.models[target.modelIndex];
+    const mapped = assignReattachBatchToLevels(model.lods, picked, file => file.bytes ?? null);
+    const nextHost = { ...reattachHostFiles.value };
+    const nextUpload = { ...reattachUploadFiles.value };
+    mapped.forEach((file, level) => {
+      delete nextUpload[level];
+      nextHost[level] = file;
+    });
+    reattachHostFiles.value = nextHost;
+    reattachUploadFiles.value = nextUpload;
+    reattachError.value = picked.length > model.lods.length
+      ? `已选 ${picked.length} 个主机 PLY，已按原文件大小优先匹配填入 ${mapped.size} 层，请核对或微调顺序`
+      : '';
+    return;
+  }
+  const nextUpload = { ...reattachUploadFiles.value };
+  delete nextUpload[target.level];
+  reattachUploadFiles.value = nextUpload;
+  reattachHostFiles.value = { ...reattachHostFiles.value, [target.level]: picked[0] };
+  reattachError.value = '';
+}
+function moveReattachSlot(level: number, delta: number) {
+  if (!task.value || reattachModalModel.value === null) return;
+  const totalLevels = task.value.models[reattachModalModel.value].lods.length;
+  const nextLevel = level + delta;
+  if (nextLevel < 0 || nextLevel >= totalLevels) return;
+  const nextHost = { ...reattachHostFiles.value };
+  const nextUpload = { ...reattachUploadFiles.value };
+  const curH = nextHost[level];
+  const curU = nextUpload[level];
+  const dstH = nextHost[nextLevel];
+  const dstU = nextUpload[nextLevel];
+  delete nextHost[level];
+  delete nextUpload[level];
+  delete nextHost[nextLevel];
+  delete nextUpload[nextLevel];
+  if (dstH) nextHost[level] = dstH;
+  else if (dstU) nextUpload[level] = dstU;
+  if (curH) nextHost[nextLevel] = curH;
+  else if (curU) nextUpload[nextLevel] = curU;
+  reattachHostFiles.value = nextHost;
+  reattachUploadFiles.value = nextUpload;
+  reattachError.value = '';
+}
+function clearReattachSlot(level: number) {
+  const nextHost = { ...reattachHostFiles.value };
+  const nextUpload = { ...reattachUploadFiles.value };
+  delete nextHost[level];
+  delete nextUpload[level];
+  reattachHostFiles.value = nextHost;
+  reattachUploadFiles.value = nextUpload;
+}
+function reattachPickedSize(level: number): number | null {
+  if (reattachHostFiles.value[level]) return reattachHostFiles.value[level].bytes ?? null;
+  if (reattachUploadFiles.value[level]) return reattachUploadFiles.value[level].size;
+  return null;
+}
+function reattachSizeMatch(lod: MergeTask['models'][number]['lods'][number], level: number): 'match' | 'mismatch' | null {
+  const pickedSize = reattachPickedSize(level);
+  const expected = lod.source_bytes ?? lod.bytes;
+  if (pickedSize === null || !expected) return null;
+  return pickedSize === expected ? 'match' : 'mismatch';
+}
+const reattachPendingCount = computed(() =>
+  Object.keys(reattachHostFiles.value).length + Object.keys(reattachUploadFiles.value).length,
+);
+async function submitReattach() {
+  if (!task.value || reattachModalModel.value === null || reattachBusy.value || !reattachPendingCount.value) return;
+  const modelIndex = reattachModalModel.value;
+  const taskId = task.value.task_id;
+  const model = task.value.models[modelIndex];
+  const controller = new AbortController();
+  reattachAbort = controller;
+  reattachBusy.value = true;
+  reattachPhase.value = 'precheck';
+  reattachLoaded.value = 0;
+  reattachTotal.value = null;
+  reattachError.value = '';
+  try {
+    const uploadEntries = Object.entries(reattachUploadFiles.value)
+      .map(([lvl, file]) => ({ level: Number(lvl), file }))
+      .sort((a, b) => a.level - b.level);
+
+    // Client-side fast pre-check before uploading gigabytes of data
+    for (const { level, file } of uploadEntries) {
+      if (controller.signal.aborted) return;
+      const lod = model.lods[level];
+      const expectedBytes = lod.source_bytes ?? (!model.source_geography ? lod.bytes : undefined);
+      if (expectedBytes && file.size !== expectedBytes) {
+        throw new Error(
+          `传前预拦截：LOD ${level} 文件大小不符（期望 ${formatStorageBytes(expectedBytes)}，所选 ${file.name} 为 ${formatStorageBytes(file.size)}），未开始上传`,
+        );
+      }
+      const header = await readPlyHeader(file);
+      if (controller.signal.aborted) return;
+      if (header.error) {
+        throw new Error(`传前预拦截：LOD ${level} 文件头无效（${header.error}），未开始上传`);
+      }
+      if (lod.count > 0 && header.count !== lod.count) {
+        throw new Error(
+          `传前预拦截：LOD ${level} 高斯点数不符（期望 ${lod.count.toLocaleString()}，所选 ${file.name} 为 ${header.count.toLocaleString()}），未开始上传`,
+        );
+      }
+    }
+
+    let updated = task.value;
+    const hostEntries = Object.entries(reattachHostFiles.value)
+      .map(([lvl, file]) => ({ level: Number(lvl), root_id: file.root_id, relative_path: file.relative_path }))
+      .sort((a, b) => a.level - b.level);
+    if (hostEntries.length) {
+      reattachPhase.value = 'processing';
+      updated = await reattachMergeModelFromHost(taskId, modelIndex, hostEntries, controller.signal);
+    }
+    if (uploadEntries.length) {
+      reattachPhase.value = 'uploading';
+      updated = await reattachMergeModelFromUpload(
+        taskId,
+        modelIndex,
+        uploadEntries.map(e => e.level),
+        uploadEntries.map(e => e.file),
+        progress => {
+          if (controller.signal.aborted) return;
+          if (progress.phase === 'upload') {
+            reattachPhase.value = 'uploading';
+            reattachLoaded.value = progress.loaded;
+            reattachTotal.value = progress.total;
+          } else {
+            reattachPhase.value = 'processing';
+          }
+        },
+        controller.signal,
+      );
+    }
+    if (controller.signal.aborted) return;
+    task.value = updated;
+    reattachModalModel.value = null;
+    reattachHostFiles.value = {};
+    reattachUploadFiles.value = {};
+    message.value = `模型 ${modelIndex + 1} 源模型已校验并重新挂载`;
+  } catch (error) {
+    if (controller.signal.aborted || (error instanceof DOMException && error.name === 'AbortError')) return;
+    reattachError.value = error instanceof Error ? error.message : String(error);
+  } finally {
+    if (reattachAbort === controller) {
+      reattachAbort = null;
+      reattachBusy.value = false;
+      reattachPhase.value = 'idle';
+      reattachLoaded.value = 0;
+      reattachTotal.value = null;
+    }
+  }
+}
 const headers = ref<PlyHeader[][]>([[], []]);
 const coordinates = ref<ModelCoordinates[]>([
   { epsg: '', offset: ['', '', ''], confirmed: false },
@@ -334,9 +613,19 @@ const canGenerate = computed(() => {
   return task.value?.merge_status === 'ready' && levels.length > 0 &&
     levels.every((level, index) => index === 0 || level === levels[index - 1] + 1);
 });
+const allModelsLinked = computed(() =>
+  inputs.value.length >= 2 &&
+  inputs.value.every((list, idx) => list.length === 0 && (hostInputs.value[idx]?.length ?? 0) > 0),
+);
 const preflightError = computed(() => {
-  if (inputs.value.some((files, index) => !files.length || files.length !== inputs.value[0].length ||
-    headers.value[index]?.length !== files.length)) return '请为每个模型选择数量相同的 LOD PLY，并等待坐标预读完成';
+  const counts = inputs.value.map((files, index) =>
+    hostInputs.value[index]?.length ? hostInputs.value[index].length : files.length,
+  );
+  const anyLinked = inputs.value.some((_, idx) => (hostInputs.value[idx]?.length ?? 0) > 0);
+  const anyUpload = inputs.value.some((files) => files.length > 0);
+  if (anyLinked && anyUpload) return '请统一使用「从数据目录选择」或「上传文件」方式提供各模型';
+  if (counts.some((count, index) => !count || count !== counts[0] || headers.value[index]?.length !== count))
+    return '请为每个模型选择数量相同的 LOD PLY，并等待坐标预读完成';
   const all = headers.value.flat();
   if (all.some(header => header.error)) return '请检查标出的 PLY 文件头问题';
   if (coordinates.value.some(item => (item.epsg !== '' || item.offset.some(value => value !== '')) && !coordinateComplete(item)))
@@ -650,6 +939,7 @@ async function refresh() {
       message.value = task.value.cache_error || '流式生成失败';
     if (previous !== id) {
       downloadState.value = null;
+      samples.value = [];
       persistedRegions.value = task.value.regions.map(region => cloneRegion(normalizeRegion(region, task.value!.models.length)));
       regions.value = persistedRegions.value.map(cloneRegion);
       targetModel.value = task.value.target_model ?? 0;
@@ -672,7 +962,10 @@ async function refresh() {
       registrationErrors.value = task.value.models.map(() => '');
       selectedLevels.value = task.value.selected_levels ?? task.value.models[0].lods.map((_, level) => level);
       await refreshOrigin();
-      samples.value = (await loadMergePreview(id)).models;
+      const loadedPreview = await loadMergePreview(id);
+      if (route.params.taskId === id) {
+        samples.value = loadedPreview.models;
+      }
     }
     if (task.value.merge_status === 'ready' && task.value.merged_lods?.length &&
         (previous !== id || previousMergeStatus !== 'ready' ||
@@ -680,14 +973,68 @@ async function refresh() {
       previewLevel.value = task.value.merged_lods[task.value.merged_lods.length - 1].level;
   } catch (error) { message.value = String(error); }
 }
+async function applyHostSelection(model: number, picked: PickedHostFile[]) {
+  hostPickerModel.value = null;
+  inputs.value[model] = [];
+  hostInputs.value[model] = picked;
+  headers.value[model] = [];
+  const probed: PlyHeader[] = [];
+  for (const item of picked) {
+    try {
+      const info = await probeSourcePlyHeader(item.root_id, item.relative_path);
+      probed.push({
+        count: info.count,
+        format: 'binary_little_endian',
+        source: info.source || '主机直读',
+        epsg: info.epsg || '',
+        offset: [
+          info.offset[0] !== null ? String(info.offset[0]) : '',
+          info.offset[1] !== null ? String(info.offset[1]) : '',
+          info.offset[2] !== null ? String(info.offset[2]) : '',
+        ],
+      });
+    } catch (err) {
+      probed.push({
+        count: 0,
+        format: 'unknown',
+        source: '读取失败',
+        epsg: '',
+        offset: ['', '', ''],
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+  headers.value[model] = probed;
+  if (probed.length) {
+    const first = probed[0];
+    const consistent = Boolean(first.epsg && first.offset.every(Boolean)) && probed.every((h) => h.epsg === first.epsg && h.offset.every((v, axis) => Number(v) === Number(first.offset[axis])));
+    coordinates.value[model] = consistent
+      ? { epsg: first.epsg, offset: [...first.offset] as [string, string, string], confirmed: true }
+      : { epsg: '', offset: ['', '', ''], confirmed: false };
+  }
+}
+
 async function create() {
   if (busy.value) return;
   busy.value = true; message.value = ''; createError.value = '';
   createPhase.value = 'preparing'; uploadLoaded.value = 0; uploadTotal.value = null;
   try {
-    const created = await createMerge(workspace.workspaceId, inputs.value,
-      targetModel.value, coordinates.value.map((item, index) => ({ ...item, confirmed: coordinateComplete(item),
-        convert_to: mismatch(index) && approved.value[index] === approvalKey(index) ? coordinates.value[targetModel.value].epsg : undefined })), progress => {
+    const coordsPayload = coordinates.value.map((item, index) => ({ ...item, confirmed: coordinateComplete(item),
+      convert_to: mismatch(index) && approved.value[index] === approvalKey(index) ? coordinates.value[targetModel.value].epsg : undefined }));
+    const created = allModelsLinked.value
+      ? await createMergeFromSources({
+        workspace: workspace.workspaceId,
+        target_model: targetModel.value,
+        models: inputs.value.map((_, idx) => {
+          const lods = hostInputs.value[idx] ?? [];
+          return {
+            name: lods[0]?.name,
+            lods: lods.map((f) => ({ root_id: f.root_id, relative_path: f.relative_path })),
+            coordinates: coordsPayload[idx],
+          };
+        }),
+      })
+      : await createMerge(workspace.workspaceId, inputs.value, targetModel.value, coordsPayload, progress => {
         if (progress.phase === 'processing') createPhase.value = 'processing';
         else {
           createPhase.value = 'uploading';
@@ -861,7 +1208,7 @@ function save(includeRegions = false): Promise<void> {
 }
 async function run(operation: 'merge' | 'generate') {
   if (!task.value) return;
-  if (operation === 'merge' && task.value.merge_path &&
+  if (operation === 'merge' && task.value.merge_path && task.value.capabilities?.can_download_result !== false &&
       !window.confirm('此任务已有合并记录。再次执行会创建新一轮成果；若模型位置与边界未变化，结果也不会变化。中途终止时，设置一致的旧成果可恢复下载。确定继续吗？')) return;
   busy.value = true; message.value = ''; submittingOperation.value = operation;
   try { task.value = await saveMergeRegions(task.value.task_id, operation === 'merge' ? regions.value : persistedRegions.value, corrections.value, rotations.value,
@@ -925,11 +1272,19 @@ async function swapDirection() {
 }
 watch(targetModel, () => { approved.value = {}; selectedModel.value = -1; });
 watch(() => route.params.taskId, () => { void refresh(); });
-onMounted(() => { window.addEventListener('keydown', onDrawingKey); void refresh(); timer = setInterval(() => {
+function refreshSourceRootsFlag() {
+  void listSourceRoots().then((res) => { hostSourcesEnabled.value = Boolean(res.enabled); }).catch(() => { hostSourcesEnabled.value = false; });
+}
+onMounted(() => {
+  window.addEventListener('keydown', onDrawingKey);
+  window.addEventListener('geosv:source-roots-updated', refreshSourceRootsFlag);
+  void refresh();
+  refreshSourceRootsFlag();
+  timer = setInterval(() => {
   if (task.value && (['queued', 'running', 'cancelling'].includes(task.value.merge_status) ||
     ['queued', 'running'].includes(task.value.cache_status))) void refresh();
 }, 3000); });
-onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); if (timer) clearInterval(timer);
+onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); window.removeEventListener('geosv:source-roots-updated', refreshSourceRootsFlag); if (timer) clearInterval(timer);
   if (messageTimer) clearTimeout(messageTimer); if (coordinatePreviewTimer) clearTimeout(coordinatePreviewTimer); });
 </script>
 
@@ -949,8 +1304,23 @@ onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); if (tim
         :style="{ '--entry-accent': colors[model % colors.length] }">
         <h3><span class="merge-model-mark">{{ model + 1 }}</span>模型 {{ model + 1 }}（{{ model === targetModel ? '目标模型' : '待合入模型' }}）</h3>
         <div class="model-input-content"><div class="model-files">
-          <input type="file" accept=".ply" multiple @change="choose(model, $event)">
-          <ol><li v-for="(file, index) in files" :key="file.name + index">LOD {{ index }}：{{ file.name }}
+          <div class="entry-action-bar">
+            <button v-if="hostSourcesEnabled" type="button" class="entry-primary-btn" title="直接读取本机数据目录" @click="hostPickerModel = model">从数据目录选择</button>
+            <label class="entry-file-btn" title="会复制上传到项目目录">
+              <span>选择本地文件</span>
+              <input type="file" accept=".ply" multiple @change="hostInputs[model] = []; choose(model, $event)">
+            </label>
+            <span class="entry-action-status">
+              <template v-if="hostInputs[model]?.length">已从数据目录选择 {{ hostInputs[model].length }} 个文件</template>
+              <template v-else-if="files.length">已选择 {{ files.length }} 个本地文件</template>
+              <template v-else>未选择文件</template>
+            </span>
+          </div>
+          <ol v-if="hostInputs[model]?.length"><li v-for="(hfile, index) in hostInputs[model]" :key="hfile.relative_path">LOD {{ index }}：{{ hfile.name }}（数据目录）
+            <span v-if="headers[model]?.[index]">；{{ headers[model][index].count.toLocaleString() }} 点；{{ (hfile.bytes / 1024 / 1024).toFixed(1) }} MB
+              <strong v-if="headers[model][index].error">；{{ headers[model][index].error }}</strong></span>
+          </li></ol>
+          <ol v-else><li v-for="(file, index) in files" :key="file.name + index">LOD {{ index }}：{{ file.name }}
             <span v-if="headers[model]?.[index]">；{{ headers[model][index].count.toLocaleString() }} 点；{{ (file.size / 1024 / 1024).toFixed(1) }} MB
               <strong v-if="headers[model][index].error">；{{ headers[model][index].error }}</strong></span>
             <button type="button" :disabled="index === 0" @click="move(model, index, -1)">上移</button>
@@ -986,10 +1356,10 @@ onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); if (tim
         </div></div>
       </div></div>
       <div class="merge-create-footer"><div class="merge-model-controls">
-        <button type="button" :disabled="inputs.length >= 32" @click="inputs.push([]); headers.push([]); coordinates.push({ epsg: '', offset: ['', '', ''], confirmed: false })">增加模型</button>
-        <button type="button" :disabled="inputs.length <= 2" @click="inputs.pop(); headers.pop(); coordinates.pop(); targetModel = Math.min(targetModel, inputs.length - 1)">移除末尾模型</button>
+        <button type="button" :disabled="inputs.length >= 32" @click="inputs.push([]); hostInputs.push([]); headers.push([]); coordinates.push({ epsg: '', offset: ['', '', ''], confirmed: false })">增加模型</button>
+        <button type="button" :disabled="inputs.length <= 2" @click="inputs.pop(); hostInputs.pop(); headers.pop(); coordinates.pop(); targetModel = Math.min(targetModel, inputs.length - 1)">移除末尾模型</button>
       </div><div class="merge-create-submit"><p v-if="preflightError">{{ preflightError }}</p>
-        <button type="button" :disabled="busy || !!preflightError" @click="create">{{ busy && createPhase !== 'idle' ? '正在创建合并任务…' : '上传并创建合并任务' }}</button></div></div>
+        <button type="button" :disabled="busy || !!preflightError" @click="create">{{ busy && createPhase !== 'idle' ? '正在创建合并任务…' : allModelsLinked ? '创建合并任务' : '上传并创建合并任务' }}</button></div></div>
       <div v-if="createStatus || createError" class="create-progress" role="status" aria-live="polite">
         <span v-if="createStatus">{{ createStatus }}</span>
         <span v-if="createError" class="create-error">{{ createError }}</span>
@@ -999,10 +1369,36 @@ onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); if (tim
       <p>上传与合并结果会同时占用磁盘；合并前服务会检查至少具有输入 PLY 总大小的可用空间。</p>
       </section>
       <section class="module-entry-card merge-history-card"><h2>历史任务</h2><ul class="merge-history-list module-entry-history-list"><li v-for="item in history" :key="item.task_id">
-        <RouterLink :to="`/merge/${item.task_id}`">{{ item.task_id }}</RouterLink>
-        <span>PLY 合并：{{ item.merge_status === 'ready' ? '已完成' : statusLabel(item.merge_status) }}；流式缓存：{{ statusLabel(item.cache_status) }}</span>
-        <small>创建时间：<time>{{ formatTaskTime(item.created_at_unix) }}</time>　最近更新：<time>{{ formatTaskTime(item.updated_at_unix) }}</time></small>
+        <div class="history-item-main">
+          <RouterLink :to="`/merge/${item.task_id}`">{{ item.task_id }}</RouterLink>
+          <span>PLY 合并：{{ item.merge_status === 'ready' ? '已完成' : statusLabel(item.merge_status) }}；流式缓存：{{ statusLabel(item.cache_status) }}</span>
+          <small>创建时间：<time>{{ formatTaskTime(item.created_at_unix) }}</time>　最近更新：<time>{{ formatTaskTime(item.updated_at_unix) }}</time></small>
+        </div>
+        <div class="history-storage-row">
+          <span v-if="item.capabilities?.storage_state === 'released'" class="storage-badge released">已释放</span>
+          <template v-else>
+            <span v-if="item.capabilities?.storage_state === 'partial'" class="storage-badge partial">已部分释放</span>
+            <button type="button" class="merge-release-btn" @click="releaseTarget = { taskId: item.task_id, label: `合并任务 ${item.task_id}` }">
+              {{ item.capabilities?.storage_state === 'partial' ? '继续释放' : '释放空间' }}<template v-if="formatStorageBytes(item.capabilities?.reclaimable_bytes)">（{{ formatStorageBytes(item.capabilities?.reclaimable_bytes) }}）</template>
+            </button>
+          </template>
+        </div>
       </li></ul></section>
+      <TaskStorageReleaseModal
+        :open="Boolean(releaseTarget)"
+        kind="gaussian_merge"
+        :task-id="releaseTarget?.taskId ?? ''"
+        :task-label="releaseTarget?.label ?? ''"
+        @close="releaseTarget = null"
+        @released="void refresh()"
+      />
+      <HostSourcePickerModal
+        :open="hostPickerModel !== null"
+        title="从数据目录选择模型文件"
+        ext=".ply"
+        @close="hostPickerModel = null"
+        @confirm="hostPickerModel !== null && applyHostSelection(hostPickerModel, $event)"
+      />
     </div>
     <div v-else class="merge-workspace">
       <section class="merge-panel controls">
@@ -1011,7 +1407,24 @@ onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); if (tim
           @click="openAddModelModal">＋ 添加合并模型</button>
         <div v-for="(model, index) in task.models" :key="index" class="model-input"
           :class="{ selected: selectedModel === index }" @click.capture="selectModelCard(index)">
-          <h3><span class="model-card-color" :style="{ backgroundColor: colors[index % colors.length] }"></span>模型 {{ index + 1 }}（{{ index === targetModel ? '目标模型' : '待合入模型' }}）</h3>
+          <h3 class="model-card-heading">
+            <span><span class="model-card-color" :style="{ backgroundColor: colors[index % colors.length] }"></span>模型 {{ index + 1 }}（{{ index === targetModel ? '目标模型' : '待合入模型' }}）</span>
+            <span v-if="modelMissingLevels(model).length === 0" class="model-source-badge ready">源就绪</span>
+            <span v-else class="model-source-badge missing">{{ modelMissingLevels(model).length === model.lods.length ? '源已释放' : `缺 ${modelMissingLevels(model).length}/${model.lods.length} 层` }}</span>
+          </h3>
+          <div v-if="modelMissingLevels(model).length > 0" class="model-reattach-bar" @click.stop>
+            <div class="model-reattach-info">
+              <strong>原始 PLY 已释放，请按原文件对应挂载：</strong>
+              <ul class="model-reattach-lods">
+                <li v-for="lvl in modelMissingLevels(model)" :key="lvl">
+                  LOD {{ lvl }}：{{ model.lods[lvl]?.name }}<template v-if="formatStorageBytes(model.lods[lvl]?.source_bytes ?? model.lods[lvl]?.bytes)"> · {{ formatStorageBytes(model.lods[lvl]?.source_bytes ?? model.lods[lvl]?.bytes) }}</template> · {{ model.lods[lvl]?.count?.toLocaleString() }} 高斯
+                </li>
+              </ul>
+            </div>
+            <button type="button" class="model-reattach-btn"
+              :disabled="busy || ['queued', 'running', 'cancelling'].includes(task.merge_status) || ['queued', 'running'].includes(task.cache_status)"
+              @click="openReattachModal(index)">重新挂载此模型</button>
+          </div>
           <div class="model-coordinate-rules" @click.stop>
             <label>文件单位<select v-model="modelSettings[index].unit" @change="changeModelRule(index)"><option value="m">米</option><option value="cm">厘米</option><option value="mm">毫米</option></select></label>
             <label>放缩比例<input v-model.number="modelSettings[index].scale" type="number" min="0.000001" step="any" @wheel="preventNumberWheel" @change="changeModelRule(index)"></label>
@@ -1049,8 +1462,8 @@ onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); if (tim
           <div v-for="(lod, level) in task.models[0].lods" :key="level" class="merge-level">
             <label><input v-model="selectedLevels" type="checkbox" :value="level" :disabled="['queued', 'running', 'cancelling'].includes(task.merge_status)">LOD {{ level }}：{{ lod.name }}</label>
             <div class="merge-level-status"><span>{{ statusLabel(task.level_progress?.[level]?.status) }}<template v-if="task.level_progress?.[level]?.status === 'running' && task.level_progress[level].total">：{{ Math.floor(task.level_progress[level].processed / task.level_progress[level].total * 100) }}%</template></span>
-              <button v-if="task.level_progress?.[level]?.status === 'ready' ||
-                (task.merge_status === 'ready' && task.merged_lods?.some(item => item.level === level))"
+              <button v-if="task.capabilities?.can_download_result !== false && (task.level_progress?.[level]?.status === 'ready' ||
+                (task.merge_status === 'ready' && task.merged_lods?.some(item => item.level === level)))"
                 type="button" :disabled="busy || (task.merge_status !== 'ready' && !task.partial_lod_downloads)"
                 :title="task.merge_status !== 'ready' && !task.partial_lod_downloads ? '当前服务待合并任务结束后更新，避免中断处理' : ''"
                 @click="download('ply', level)">{{ task.merge_status !== 'ready' && !task.partial_lod_downloads ? '下载 PLY（待服务更新）' : '下载 PLY' }}</button></div>
@@ -1063,7 +1476,7 @@ onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); if (tim
             <progress v-if="task.level_progress?.[level]?.status === 'running'" :value="task.level_progress[level].processed" :max="task.level_progress[level].total || 1"></progress>
             <span v-if="task.merged_lods?.some(item => item.level === level)">{{ task.merged_lods.find(item => item.level === level)?.count.toLocaleString() }} 个高斯</span>
           </div>
-          <button type="button" class="merge-workflow-action" :disabled="busy || ['queued', 'running', 'cancelling'].includes(task.merge_status) || !selectedLevels.length || !unitsConfirmed" @click="run('merge')">{{ mergeActive ? mergePercent === null ? '正在准备合并…' : `合并中 ${mergePercent}%` : '合并选中层级' }}</button>
+          <button type="button" class="merge-workflow-action" :disabled="busy || ['queued', 'running', 'cancelling'].includes(task.merge_status) || !selectedLevels.length || !unitsConfirmed || !selectedLevelsRunnable" :title="!selectedLevelsRunnable ? '所选层级存在已释放的源模型，请先在对应模型卡片重新挂载' : ''" @click="run('merge')">{{ mergeActive ? mergePercent === null ? '正在准备合并…' : `合并中 ${mergePercent}%` : '合并选中层级' }}</button>
           <div v-if="mergeActive" class="merge-action-progress" role="status" aria-live="polite">
             <span>{{ mergePercent === null ? '正在提交或等待合并任务…' : `选中层级已处理 ${mergePercent}%` }}</span>
             <progress :value="mergePercent ?? undefined" max="100"></progress>
@@ -1071,7 +1484,7 @@ onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); if (tim
           <button v-if="['queued', 'running', 'cancelling'].includes(task.merge_status)" type="button" class="merge-workflow-action" :disabled="busy || task.merge_status === 'cancelling'" @click="stopMerge">{{ task.merge_status === 'cancelling' ? '正在终止…' : '终止任务' }}</button>
           <p>PLY 合并：{{ statusLabel(task.merge_status) }}</p>
         </div>
-        <button type="button" class="merge-workflow-action" :disabled="busy || task.merge_status !== 'ready'" @click="download('ply')">下载合并成果集（zip）</button>
+        <button type="button" class="merge-workflow-action" :disabled="busy || task.merge_status !== 'ready' || task.capabilities?.can_download_result === false" @click="download('ply')">下载合并成果集（zip）</button>
         <div v-if="downloadState?.key === downloadKey('ply')" class="merge-action-progress" role="status" aria-live="polite">
           <span>{{ downloadText(downloadState) }}</span>
           <progress v-if="downloadState.phase !== 'complete' && downloadState.phase !== 'error'"
@@ -1235,6 +1648,83 @@ onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); if (tim
           </footer>
         </section>
       </div>
+      <div v-if="reattachModalModel !== null && task.models[reattachModalModel]" class="merge-modal-backdrop" @click.self="closeReattachModal">
+        <section class="merge-modal" role="dialog" aria-modal="true" :aria-label="`重新挂载模型 ${reattachModalModel + 1}`">
+          <header class="merge-modal-header">
+            <h2>重新挂载源模型（模型 {{ reattachModalModel + 1 }}）</h2>
+            <button type="button" aria-label="关闭" @click="closeReattachModal">×</button>
+          </header>
+          <p class="merge-modal-desc">可一次性选择该模型目录或批量多选全部 LOD PLY（自动按原文件大小从大到小精准匹配填入，支持上移／下移调整层级），也可逐层单独选择；服务端将严格校验高斯数量与 SHA-256 指纹一致后挂回。</p>
+          <div v-if="task.models[reattachModalModel].lods.length > 1" class="reattach-batch-bar">
+            <button v-if="hostSourcesEnabled" type="button" :disabled="reattachBusy"
+              @click="reattachHostTarget = { modelIndex: reattachModalModel!, level: null }">从数据目录批量选择</button>
+            <label class="reattach-file-label">
+              <span>选择整个 LOD 目录</span>
+              <input type="file" webkitdirectory :disabled="reattachBusy" @change="onReattachBatchUploadChange">
+            </label>
+            <label class="reattach-file-label">
+              <span>本地多选 PLY 文件</span>
+              <input type="file" accept=".ply" multiple :disabled="reattachBusy" @change="onReattachBatchUploadChange">
+            </label>
+          </div>
+          <div class="reattach-lod-list">
+            <div v-for="(lod, level) in task.models[reattachModalModel].lods" :key="level" class="reattach-lod-row">
+              <div class="reattach-lod-meta">
+                <strong>LOD {{ level }}：{{ lod.name }}</strong>
+                <small><template v-if="formatStorageBytes(lod.source_bytes ?? lod.bytes)">{{ formatStorageBytes(lod.source_bytes ?? lod.bytes) }} · </template>{{ lod.count.toLocaleString() }} 高斯 · {{ lod.file_available === false ? '待重新挂载' : '当前可用' }}</small>
+              </div>
+              <div class="reattach-lod-actions">
+                <button v-if="hostSourcesEnabled" type="button" :disabled="reattachBusy"
+                  @click="reattachHostTarget = { modelIndex: reattachModalModel!, level }">从数据目录选择</button>
+                <label class="reattach-file-label">
+                  <span>本地选择 PLY</span>
+                  <input type="file" accept=".ply" :disabled="reattachBusy" @change="onReattachUploadChange(level, $event)">
+                </label>
+                <template v-if="task.models[reattachModalModel].lods.length > 1 && (reattachHostFiles[level] || reattachUploadFiles[level])">
+                  <button type="button" :disabled="reattachBusy || level === 0" @click="moveReattachSlot(level, -1)">上移</button>
+                  <button type="button" :disabled="reattachBusy || level === task.models[reattachModalModel].lods.length - 1" @click="moveReattachSlot(level, 1)">下移</button>
+                  <button type="button" :disabled="reattachBusy" @click="clearReattachSlot(level)">清除</button>
+                </template>
+              </div>
+              <p v-if="reattachHostFiles[level]" class="reattach-picked">
+                已选主机文件：{{ reattachHostFiles[level].name }}（零拷贝）
+                <span v-if="reattachSizeMatch(lod, level) === 'match'" class="reattach-size-tag match">大小一致</span>
+                <span v-else-if="reattachSizeMatch(lod, level) === 'mismatch'" class="reattach-size-tag mismatch">大小不符</span>
+              </p>
+              <p v-else-if="reattachUploadFiles[level]" class="reattach-picked">
+                已选本地文件：{{ reattachUploadFiles[level].name }}（{{ formatStorageBytes(reattachUploadFiles[level].size) }}）
+                <span v-if="reattachSizeMatch(lod, level) === 'match'" class="reattach-size-tag match">大小一致</span>
+                <span v-else-if="reattachSizeMatch(lod, level) === 'mismatch'" class="reattach-size-tag mismatch">大小不符</span>
+              </p>
+            </div>
+          </div>
+          <div v-if="reattachBusy" class="create-progress" role="status" aria-live="polite">
+            <span>
+              <template v-if="reattachPhase === 'precheck'">正在浏览器预检文件大小与高斯点数…</template>
+              <template v-else-if="reattachPhase === 'uploading'">
+                正在上传<template v-if="reattachTotal">：{{ Math.round(reattachLoaded * 100 / reattachTotal) }}%（{{ formatStorageBytes(reattachLoaded) || '0 KiB' }}／{{ formatStorageBytes(reattachTotal) }}）</template><template v-else>…</template>
+              </template>
+              <template v-else>服务端正在校验 SHA-256 指纹并挂载…</template>
+            </span>
+            <progress v-if="reattachPhase === 'uploading' && reattachTotal" :value="reattachLoaded" :max="reattachTotal"></progress>
+            <progress v-else></progress>
+          </div>
+          <p v-if="reattachError" class="create-error" role="alert">{{ reattachError }}</p>
+          <footer class="merge-modal-footer">
+            <button type="button" @click="closeReattachModal">{{ reattachBusy ? '取消挂载' : '取消' }}</button>
+            <button type="button" class="merge-modal-submit" :disabled="reattachBusy || !reattachPendingCount" @click="submitReattach">
+              {{ reattachBusy ? '正在校验并挂载…' : `校验并挂载（${reattachPendingCount} 层）` }}
+            </button>
+          </footer>
+        </section>
+      </div>
+      <HostSourcePickerModal
+        :open="reattachHostTarget !== null"
+        :title="reattachHostTarget ? (reattachHostTarget.level === null ? `为模型 ${reattachHostTarget.modelIndex + 1} 选择全部 LOD PLY` : `为模型 ${reattachHostTarget.modelIndex + 1} · LOD ${reattachHostTarget.level} 选择原始 PLY`) : '选择原始 PLY'"
+        ext=".ply"
+        @close="reattachHostTarget = null"
+        @confirm="applyReattachHostSelection($event)"
+      />
     </div>
   </main>
 </template>
@@ -1246,11 +1736,12 @@ onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); if (tim
 .merge-entry .merge-direction label { display: flex; align-items: center; gap: 6px; margin: 0; white-space: nowrap; }
 .merge-entry .merge-direction :is(select, button) { margin: 0; }
 .merge-model-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
-.merge-entry .model-input { margin: 0; }
+.merge-entry .model-input { margin: 0; box-shadow: none; }
 .merge-entry .model-input h3 { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; font-size: 16px; }
 .merge-model-mark { display: grid; place-items: center; width: 28px; height: 28px; flex: none; border-radius: 6px; color: #08111d; background: var(--entry-accent); font-weight: 700; }
 .merge-entry .model-input-content { grid-template-columns: minmax(0, 1fr); }
-.merge-entry .model-files input[type=file] { box-sizing: border-box; width: 100%; margin: 0; border-style: dashed; background: #091421; }
+.merge-entry .model-files { display: grid; gap: 10px; }
+.merge-entry .model-files input[type=file] { box-sizing: border-box; width: 100%; margin: 0; padding: 0; border: 0; background: transparent; }
 .merge-entry .model-files input[type=file]::file-selector-button { margin-right: 10px; padding: 7px 11px; border: 1px solid #385574; border-radius: 6px; color: #78d6b8; background: #122238; cursor: pointer; }
 .merge-create-footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 12px; margin-top: 12px; padding-top: 12px; border-top: 1px solid #29394e; }
 .merge-model-controls { display: flex; flex-wrap: wrap; align-items: start; gap: 6px; }
@@ -1335,7 +1826,7 @@ a { color: #78d6b8; } .merge-workspace { display: grid; grid-template-columns: m
 .merge-action-progress progress { width: 100%; accent-color: #65d9b4; }
 .merge-level-status { display: flex; align-items: center; gap: 8px; }
 .merge-level-status button { margin: 0; padding: 3px 8px; font-size: 13px; }
-.model-input label { display: inline-block; margin-right: 8px; } .model-input input[type=number] { width: 90px; appearance: textfield; -moz-appearance: textfield; }
+.model-input label:not(.entry-file-btn) { display: inline-block; margin-right: 8px; } .model-input input[type=number] { width: 90px; appearance: textfield; -moz-appearance: textfield; }
 .model-input input[type=number]::-webkit-inner-spin-button, .model-input input[type=number]::-webkit-outer-spin-button { margin: 0; -webkit-appearance: none; }
 .model-input .model-coordinate-rules label { display: grid; grid-template-columns: 80px minmax(0, 1fr); align-items: center; min-width: 0; margin: 0; white-space: nowrap; }
 .model-input .model-coordinate-rules select, .model-input .model-coordinate-rules input[type=number] { width: 100%; min-width: 0; box-sizing: border-box; margin: 2px 0; }
@@ -1397,4 +1888,31 @@ button { cursor: pointer; transition: border-color .16s ease, background-color .
 @media (max-width: 900px) {
   .merge-entry .merge-direction > span { flex-basis: 100%; }
 }
+.history-storage-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.merge-release-btn { margin: 0; }
+.storage-badge { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; height: 34px; padding: 0 12px; border-radius: 7px; font-size: 13px; font-weight: 500; line-height: 1; white-space: nowrap; }
+.storage-badge.released { background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(52, 211, 153, 0.35); color: #86efac; }
+.storage-badge.partial { background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(251, 191, 36, 0.38); color: #fde68a; }
+.model-card-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.model-source-badge { display: inline-flex; align-items: center; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 500; }
+.model-source-badge.ready { background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(52, 211, 153, 0.35); color: #86efac; }
+.model-source-badge.missing { background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(251, 191, 36, 0.38); color: #fde68a; }
+.model-reattach-bar { display: flex; flex-direction: column; align-items: stretch; gap: 6px; margin: 6px 0 8px; padding: 8px 10px; border: 1px solid rgba(251, 191, 36, 0.35); border-radius: 8px; background: rgba(245, 158, 11, 0.08); font-size: 12px; color: #fde68a; }
+.model-reattach-info { display: flex; flex-direction: column; gap: 4px; }
+.model-reattach-lods { margin: 0; padding-left: 16px; display: flex; flex-direction: column; gap: 2px; color: #fef3c7; }
+.model-reattach-btn { align-self: flex-start; margin: 0; padding: 4px 10px; border-color: rgba(251, 191, 36, 0.55); background: rgba(245, 158, 11, 0.18); color: #fef3c7; font-size: 12px; }
+.reattach-lod-list { display: flex; flex-direction: column; gap: 10px; margin: 10px 0 12px; max-height: 46vh; overflow-y: auto; }
+.reattach-lod-row { padding: 10px 12px; border: 1px solid #2e4963; border-radius: 8px; background: #091727; }
+.reattach-lod-meta { display: flex; flex-direction: column; gap: 2px; margin-bottom: 8px; font-size: 13px; }
+.reattach-lod-meta small { color: #9fb7ce; font-size: 12px; }
+.reattach-lod-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.reattach-lod-actions button { margin: 0; }
+.reattach-file-label { display: inline-flex; align-items: center; padding: 5px 10px; border: 1px solid #385574; border-radius: 6px; background: #122238; color: #d6e9ff; font-size: 13px; cursor: pointer; }
+.reattach-file-label input[type=file] { display: none; }
+.reattach-batch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; padding: 8px 10px; border: 1px dashed #385574; border-radius: 8px; background: #091727; }
+.reattach-batch-bar button { margin: 0; }
+.reattach-picked { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 6px 0 0; font-size: 12px; color: #86efac; }
+.reattach-size-tag { padding: 1px 6px; border-radius: 999px; font-size: 11px; }
+.reattach-size-tag.match { background: rgba(16, 185, 129, 0.16); border: 1px solid rgba(52, 211, 153, 0.4); color: #86efac; }
+.reattach-size-tag.mismatch { background: rgba(245, 158, 11, 0.16); border: 1px solid rgba(251, 191, 36, 0.45); color: #fde68a; }
 </style>

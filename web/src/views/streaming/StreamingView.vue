@@ -4,13 +4,15 @@ import { useRoute, useRouter } from 'vue-router';
 import { useWorkspaceStore } from '../../stores/workspace-store';
 import TransformEditor from '../../components/home/TransformEditor.vue';
 import ModuleTopbar from '../../components/ModuleTopbar.vue';
+import HostSourcePickerModal, { type PickedHostFile } from '../../components/HostSourcePickerModal.vue';
 import SingleModelViewport from './SingleModelViewport.vue';
 import './streaming-workbench.css';
 import '../../styles/module-entry.css';
 import type { TransformParameters } from '../../coordinate-math';
 import { pickDirectory } from '../../shared/directory-selection';
 import { formatTaskTime } from '../../shared/task-time';
-import { createStreamingTask, downloadStreamingCache, generateStreamedCache,
+import { listSourceRoots } from '../../api/merge-api';
+import { createStreamingTask, createStreamingTaskFromSources, downloadStreamingCache, generateStreamedCache,
   listStreamingTasks, loadStreamingTask, saveStreamingTransform, type StreamingInputKind,
   releaseStreamingSource, retainStreamingSource, type StreamingTask } from '../../api/streaming-api';
 
@@ -19,6 +21,9 @@ const router = useRouter();
 const workspace = useWorkspaceStore();
 const kind = ref<StreamingInputKind>('single');
 const selected = ref<File[]>([]);
+const hostSourcesEnabled = ref(false);
+const hostPickerOpen = ref(false);
+const hostFiles = ref<PickedHostFile[]>([]);
 const paths = ref<string[]>([]);
 const tasks = ref<StreamingTask[]>([]);
 const task = ref<StreamingTask | null>(null);
@@ -35,15 +40,36 @@ let timer: ReturnType<typeof setInterval> | undefined;
 let loadedTaskId = '';
 
 function choose(event: Event) {
+  hostFiles.value = [];
   const files = Array.from((event.target as HTMLInputElement).files ?? []);
   selected.value = files;
   paths.value = files.map(file => (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name);
   if (kind.value === 'lod_group') {
     const numbered = files.map((file, index) => ({ file, path: paths.value[index] }));
-    numbered.sort((a, b) => a.file.name.localeCompare(b.file.name, undefined, { numeric: true }));
+    numbered.sort((a, b) => b.file.size - a.file.size);
     selected.value = numbered.map(item => item.file);
     paths.value = numbered.map(item => item.path);
   }
+}
+function applyHostSelection(picked: PickedHostFile[]) {
+  hostPickerOpen.value = false;
+  if (!picked.length) return;
+  selected.value = [];
+  paths.value = [];
+  hostFiles.value = kind.value === 'lod_group'
+    ? [...picked].sort((a, b) => (b.bytes ?? 0) - (a.bytes ?? 0))
+    : [picked[0]];
+}
+function moveHost(index: number, direction: number) {
+  const target = index + direction;
+  if (target < 0 || target >= hostFiles.value.length) return;
+  const copy = [...hostFiles.value];
+  [copy[index], copy[target]] = [copy[target], copy[index]];
+  hostFiles.value = copy;
+}
+const hostPickerExt = computed(() => kind.value === 'lod_group' ? '.ply' : kind.value === 'dataset' ? '.zip' : '.ply,.spz,.sog');
+function refreshSourceRootsFlag() {
+  void listSourceRoots().then(res => { hostSourcesEnabled.value = Boolean(res.enabled); }).catch(() => { hostSourcesEnabled.value = false; });
 }
 async function chooseDirectory() {
   try {
@@ -94,13 +120,20 @@ async function refresh() {
   } catch (error) { fail(error); }
 }
 async function submit() {
-  if (!selected.value.length) { message.value = '请先选择文件'; return; }
+  if (!selected.value.length && !hostFiles.value.length) { message.value = '请先选择文件'; return; }
   busy.value = true; message.value = '';
   try {
-    const created = await createStreamingTask({ kind: kind.value, workspaceId: workspace.workspaceId,
-      file: kind.value === 'single' || (kind.value === 'dataset' && selected.value.length === 1 && selected.value[0].name.toLowerCase().endsWith('.zip')) ? selected.value[0] : undefined,
-      files: kind.value === 'lod_group' || (kind.value === 'dataset' && !selected.value[0].name.toLowerCase().endsWith('.zip')) ? selected.value : undefined,
-      paths: paths.value, transform: transform.value });
+    const created = hostFiles.value.length
+      ? await createStreamingTaskFromSources({
+        workspace_id: workspace.workspaceId,
+        input_kind: kind.value,
+        files: hostFiles.value.map(f => ({ root_id: f.root_id, relative_path: f.relative_path })),
+        business_transform: transform.value,
+      })
+      : await createStreamingTask({ kind: kind.value, workspaceId: workspace.workspaceId,
+        file: kind.value === 'single' || (kind.value === 'dataset' && selected.value.length === 1 && selected.value[0].name.toLowerCase().endsWith('.zip')) ? selected.value[0] : undefined,
+        files: kind.value === 'lod_group' || (kind.value === 'dataset' && !selected.value[0].name.toLowerCase().endsWith('.zip')) ? selected.value : undefined,
+        paths: paths.value, transform: transform.value });
     await router.push({ name: 'streaming-task', params: { taskId: created.task_id } });
     await refresh();
   } catch (error) { fail(error); }
@@ -151,18 +184,36 @@ async function download() {
 async function retain() {
   if (!task.value) return;
   busy.value = true; message.value = '';
-  try { task.value = await retainStreamingSource(task.value.task_id); message.value = '源数据已延长保留'; }
+  try { task.value = await retainStreamingSource(task.value.task_id); message.value = '已延长保留 24 小时'; }
+  catch (error) { fail(error); } finally { busy.value = false; }
+}
+async function releaseTask(targetId: string) {
+  if (!confirm('不会删除您本地的原始文件，仅清理任务内上传的模型副本与中间缓存，已生成的流式输出会保留。是否继续？')) return;
+  busy.value = true; message.value = '';
+  try {
+    const updated = await releaseStreamingSource(targetId);
+    if (task.value?.task_id === targetId) task.value = updated;
+    await refresh();
+    message.value = '已释放任务空间';
+  }
   catch (error) { fail(error); } finally { busy.value = false; }
 }
 async function release() {
-  if (!task.value || !confirm('将删除此流式任务的源文件、计算文件和预览，只保留已生成的流式输出。是否继续？')) return;
-  busy.value = true; message.value = '';
-  try { task.value = await releaseStreamingSource(task.value.task_id); message.value = '源数据已释放'; }
-  catch (error) { fail(error); } finally { busy.value = false; }
+  if (!task.value) return;
+  await releaseTask(task.value.task_id);
 }
 watch(() => route.params.taskId, refresh);
-onMounted(() => { void refresh(); timer = setInterval(() => { void refresh(); }, 2500); });
-onUnmounted(() => { if (timer) clearInterval(timer); if (toastTimer) clearTimeout(toastTimer); });
+onMounted(() => {
+  void refresh();
+  refreshSourceRootsFlag();
+  window.addEventListener('geosv:source-roots-updated', refreshSourceRootsFlag);
+  timer = setInterval(() => { void refresh(); }, 2500);
+});
+onUnmounted(() => {
+  window.removeEventListener('geosv:source-roots-updated', refreshSourceRootsFlag);
+  if (timer) clearInterval(timer);
+  if (toastTimer) clearTimeout(toastTimer);
+});
 </script>
 
 <template>
@@ -177,31 +228,63 @@ onUnmounted(() => { if (timer) clearInterval(timer); if (toastTimer) clearTimeou
     <section class="module-entry-card new-task-panel">
       <h2>新建任务</h2>
       <div class="module-entry-tile streaming-upload-tile">
-      <label>输入方式
-        <select v-model="kind" @change="selected = []; paths = []">
+      <label class="entry-kind-label"><span>输入方式</span>
+        <select v-model="kind" @change="selected = []; hostFiles = []; paths = []">
           <option value="single">单个高斯文件</option><option value="dataset">完整数据集目录或 ZIP</option>
           <option value="lod_group">已有 LOD 文件组</option>
         </select>
       </label>
-      <input v-if="kind === 'single'" type="file" accept=".ply,.spz,.sog" @change="choose">
-      <input v-else-if="kind === 'lod_group'" type="file" multiple accept=".ply" @change="choose">
-      <template v-else>
-        <label>ZIP 文件<input type="file" accept=".zip" @change="choose"></label>
-        <button type="button" @click="chooseDirectory">选择数据集目录</button>
-        <input ref="fallbackDirectoryInput" hidden type="file" webkitdirectory multiple @change="choose">
-      </template>
-      <ol v-if="kind === 'lod_group' && selected.length">
+      <div class="entry-action-bar">
+        <button v-if="hostSourcesEnabled" type="button" class="entry-primary-btn" title="直接读取本机数据目录" @click="hostPickerOpen = true">从数据目录选择</button>
+        <label v-if="kind === 'single'" class="entry-file-btn" title="会复制上传到项目目录">
+          <span>选择本地文件</span>
+          <input type="file" accept=".ply,.spz,.sog" @change="choose">
+        </label>
+        <label v-else-if="kind === 'lod_group'" class="entry-file-btn" title="会复制上传到项目目录">
+          <span>选择本地 PLY</span>
+          <input type="file" multiple accept=".ply" @change="choose">
+        </label>
+        <template v-else>
+          <label class="entry-file-btn" title="会复制上传到项目目录">
+            <span>选择 ZIP 文件</span>
+            <input type="file" accept=".zip" @change="choose">
+          </label>
+          <button type="button" title="会复制上传到项目目录" @click="hostFiles = []; chooseDirectory()">选择数据集目录</button>
+          <input ref="fallbackDirectoryInput" hidden type="file" webkitdirectory multiple @change="choose">
+        </template>
+        <span class="entry-action-status">
+          <template v-if="hostFiles.length">已选 {{ hostFiles.length }} 个文件：{{ hostFiles[0].name }}</template>
+          <template v-else-if="selected.length">已选 {{ selected.length }} 个文件</template>
+          <template v-else>未选择文件</template>
+        </span>
+      </div>
+      <ol v-if="kind === 'lod_group' && hostFiles.length">
+        <li v-for="(file, index) in hostFiles" :key="file.relative_path">
+          LOD {{ index }}：{{ file.name }}
+          <button type="button" :disabled="index === 0" @click="moveHost(index, -1)">上移</button>
+          <button type="button" :disabled="index === hostFiles.length - 1" @click="moveHost(index, 1)">下移</button>
+        </li>
+      </ol>
+      <ol v-else-if="kind === 'lod_group' && selected.length">
         <li v-for="(file, index) in selected" :key="file.name + index">
           LOD {{ index }}：{{ file.name }}
           <button type="button" :disabled="index === 0" @click="move(index, -1)">上移</button>
           <button type="button" :disabled="index === selected.length - 1" @click="move(index, 1)">下移</button>
         </li>
       </ol>
-      <p v-if="selected.length">已选择 {{ selected.length }} 个文件。<template v-if="kind === 'lod_group'">LOD 0 为最精细层，请确认顺序。</template></p>
+      <p v-if="hostFiles.length">已从数据目录选择 {{ hostFiles.length }} 个文件：{{ hostFiles[0].name }}<template v-if="hostFiles.length > 1"> 等</template>。<template v-if="kind === 'lod_group'">LOD 0 为最精细层，请确认顺序。</template></p>
+      <p v-else-if="selected.length">已选择 {{ selected.length }} 个文件。<template v-if="kind === 'lod_group'">LOD 0 为最精细层，请确认顺序。</template></p>
       </div>
       <TransformEditor model="a" v-model="transform" external-feedback @notify="notify" />
-      <button class="create-task-action" type="button" :disabled="busy || !selected.length" @click="submit">创建任务</button>
+      <button class="create-task-action" type="button" :disabled="busy || (!selected.length && !hostFiles.length)" @click="submit">{{ hostFiles.length ? '创建任务' : '上传并创建任务' }}</button>
     </section>
+    <HostSourcePickerModal
+      :open="hostPickerOpen"
+      title="从数据目录选择模型文件"
+      :ext="hostPickerExt"
+      @close="hostPickerOpen = false"
+      @confirm="applyHostSelection($event)"
+    />
     </div>
     <section v-else class="streaming-panel task-workspace">
       <aside class="task-sidebar">
@@ -222,14 +305,20 @@ onUnmounted(() => { if (timer) clearInterval(timer); if (toastTimer) clearTimeou
         :original-url="task.gaussian_url" :original-filename="task.gaussian_filename"
         :cache-url="task.cache_url" :lods="task.lods"><template #task-actions>
         <button type="button" :disabled="busy || task.status !== 'ready' || task.cache_status === 'queued' || task.cache_status === 'converting'" @click="generate">{{ task.cache_status === 'failed' ? '重试生成' : '生成流式数据' }}</button>
-        <button type="button" :disabled="busy || task.source_available === false" @click="retain">再保留 24 小时</button>
-        <button type="button" :disabled="busy || task.source_available === false" @click="release">{{ task.source_available === false ? '源数据已释放' : '释放源数据' }}</button>
+        <span v-if="task.source_available === false" class="storage-badge released">已释放</span>
+        <template v-else>
+          <button type="button" :disabled="busy" @click="retain">再保留 24 小时</button>
+          <button type="button" :disabled="busy" @click="release">释放空间</button>
+        </template>
       </template></SingleModelViewport>
       <div v-else class="scene-placeholder"><div class="task-actions-fallback">
         <button type="button" :disabled="busy || task.status !== 'ready' || task.cache_status === 'queued' || task.cache_status === 'converting'" @click="generate">{{ task.cache_status === 'failed' ? '重试生成' : '生成流式数据' }}</button>
-        <button type="button" :disabled="busy || task.source_available === false" @click="retain">再保留 24 小时</button>
-        <button type="button" :disabled="busy || task.source_available === false" @click="release">{{ task.source_available === false ? '源数据已释放' : '释放源数据' }}</button>
-      </div>{{ task.source_available === false ? '源数据已释放，仍可下载已生成的流式数据' : task.status === 'failed' ? '模型准备失败，请查看任务提示' : '正在准备三维模型……' }}</div>
+        <span v-if="task.source_available === false" class="storage-badge released">已释放</span>
+        <template v-else>
+          <button type="button" :disabled="busy" @click="retain">再保留 24 小时</button>
+          <button type="button" :disabled="busy" @click="release">释放空间</button>
+        </template>
+      </div>{{ task.source_available === false ? '任务内模型副本已释放，仍可下载已生成的流式数据' : task.status === 'failed' ? '模型准备失败，请查看任务提示' : '正在准备三维模型……' }}</div>
       <div class="scene-notifications">
         <p v-if="message" role="status">{{ message }}</p>
         <p v-if="task.error || task.cache_error" role="alert">{{ task.error || task.cache_error }}</p>
@@ -239,9 +328,15 @@ onUnmounted(() => { if (timer) clearInterval(timer); if (toastTimer) clearTimeou
     </section>
     <section v-if="!task || historyOpen" class="streaming-panel history-panel module-entry-card"><header><h2>历史任务</h2><button v-if="task" @click="historyOpen = false" aria-label="关闭历史任务">×</button></header><p v-if="!tasks.length">暂无任务</p>
       <ul class="streaming-history-list module-entry-history-list"><li v-for="item in tasks" :key="item.task_id">
-        <RouterLink :to="`/streaming/${item.task_id}`">{{ item.filename }}</RouterLink>
-        <span>模型：{{ taskStatusLabel(item.status) }}；流式缓存：{{ cacheStatusLabel(item.cache_status) }}<template v-if="cacheProgress(item.cache_progress) !== undefined && item.cache_status !== 'ready'">（{{ cacheProgress(item.cache_progress) }}%）</template></span>
-        <small>创建时间：<time>{{ formatTaskTime(item.created_at_unix) }}</time>　最近更新：<time>{{ formatTaskTime(item.updated_at_unix) }}</time></small>
+        <div class="history-item-main">
+          <RouterLink :to="`/streaming/${item.task_id}`">{{ item.filename }}</RouterLink>
+          <span>模型：{{ taskStatusLabel(item.status) }}；流式缓存：{{ cacheStatusLabel(item.cache_status) }}<template v-if="cacheProgress(item.cache_progress) !== undefined && item.cache_status !== 'ready'">（{{ cacheProgress(item.cache_progress) }}%）</template></span>
+          <small>创建时间：<time>{{ formatTaskTime(item.created_at_unix) }}</time>　最近更新：<time>{{ formatTaskTime(item.updated_at_unix) }}</time></small>
+        </div>
+        <div class="history-storage-row">
+          <span v-if="item.source_available === false" class="storage-badge released">已释放</span>
+          <button v-else type="button" class="history-release-btn" :disabled="busy" @click="releaseTask(item.task_id)">释放空间</button>
+        </div>
       </li></ul>
     </section>
   </main>
@@ -254,29 +349,27 @@ onUnmounted(() => { if (timer) clearInterval(timer); if (toastTimer) clearTimeou
 header a, a { color: #78d6b8; } h1 { margin: 14px 0; } h2 { margin-top: 0; }
 .streaming-panel { margin: 24px 0; padding: 24px; border: 1px solid #385574; border-radius: 14px; background: #17283d; }
 .streaming-entry .new-task-panel { margin: 0; }
-.streaming-entry .streaming-upload-tile { display: grid; gap: 10px; }
-.streaming-entry .streaming-upload-tile > label { margin: 0; }
-.streaming-entry .streaming-upload-tile input[type=file] { box-sizing: border-box; max-width: 100%; }
-.streaming-entry .streaming-upload-tile > p { margin: 0; }
-.streaming-entry .create-task-action { display: block; width: min(280px, 100%); margin: 12px 0 0 auto; }
-.streaming-page:not(.streaming-workbench) > .history-panel { padding: 16px; border-color: #29394e; border-radius: 8px; background: linear-gradient(145deg, #111e2ed9, #0b1725f2); }
-.streaming-page:not(.streaming-workbench) .history-panel h2 { margin-bottom: 12px; }
-.streaming-history-list li { margin: 10px 0; overflow-wrap: anywhere; }
+.streaming-entry .streaming-upload-tile { display: grid; gap: 12px; box-shadow: none; }
+.streaming-entry .streaming-upload-tile > p { margin: 0; color: #9ab2ca; font-size: 13px; }
+.streaming-entry .create-task-action { display: block; width: min(220px, 100%); margin: 14px 0 0 auto; }
+.streaming-page:not(.streaming-workbench) > .history-panel { padding: 18px 20px; border-color: #24374d; border-radius: 10px; background: linear-gradient(160deg, #101d2de6, #0b1624f5); }
+.streaming-page:not(.streaming-workbench) .history-panel h2 { margin-bottom: 14px; }
+.streaming-history-list li { margin: 0; overflow-wrap: anywhere; }
 .streaming-history-list li > span, .streaming-history-list li > small { display: block; }
-.streaming-history-list li > small { color: #adbed2; }
+.streaming-history-list li > small { color: #849bb3; }
 .streaming-page.streaming-workbench { padding: 0; }
 .streaming-workbench .task-workspace { margin: 0; padding: 0; border: 0; border-radius: 0; }
-label { display: block; margin: 12px 0; } input, select, button { margin: 6px; padding: 8px; }
+.streaming-workbench label { display: block; margin: 12px 0; }
+.streaming-workbench input, .streaming-workbench select, .streaming-workbench button { margin: 6px; padding: 8px; }
 button { cursor: pointer; } button:disabled { cursor: default; opacity: .5; }
-.new-task-panel select { min-height: 36px; padding: 0 12px; border: 1px solid #385574; border-radius: 8px; color: #edf5ff; background: #0a1623; font: inherit; cursor: pointer; transition: border-color .18s, background .18s, box-shadow .18s; }
-.new-task-panel button, .new-task-panel input[type="file"]::file-selector-button { min-height: 36px; padding: 7px 11px; border: 1px solid #385574; border-radius: 7px; color: #78d6b8; background: #122238; font: inherit; cursor: pointer; transition: border-color .18s, background .18s, box-shadow .18s; }
-.new-task-panel input[type="file"] { color: #adbed2; font: inherit; }
-.new-task-panel input[type="file"]::file-selector-button { margin-right: 10px; }
-.new-task-panel select:hover, .new-task-panel button:not(:disabled):hover, .new-task-panel input[type="file"]::file-selector-button:hover { border-color: #65d6b2; background: #17364a; box-shadow: 0 0 0 2px #45c39a24; }
-.new-task-panel button.create-task-action { color: #06140f; border-color: #6be0ba; background: linear-gradient(135deg, #65d9b4, #35b388); font-weight: 750; }
-.new-task-panel button.create-task-action:not(:disabled):hover { border-color: #a3f5d8; filter: brightness(1.1); }
-.new-task-panel button:disabled { border-color: #344354; color: #77879a; background: #1b2633; cursor: not-allowed; }
+.new-task-panel button.create-task-action { color: #06140f; border-color: #6be0ba; background: linear-gradient(135deg, #65d9b4, #35b388); font-weight: 700; }
+.new-task-panel button.create-task-action:not(:disabled):hover { border-color: #a3f5d8; filter: brightness(1.08); }
+.new-task-panel button:disabled { border-color: #2b3c4f; color: #6e8196; background: #141f2d; cursor: not-allowed; }
 .new-task-panel :is(select, button, input):focus-visible { outline: 2px solid #75d6b8; outline-offset: 2px; }
 li { margin: 8px 0; }
+.history-storage-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.history-release-btn { margin: 0; }
+.storage-badge { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; height: 34px; padding: 0 12px; border-radius: 7px; font-size: 13px; font-weight: 500; line-height: 1; white-space: nowrap; }
+.storage-badge.released { background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(52, 211, 153, 0.35); color: #86efac; }
 @media (max-width: 720px) { .streaming-page:not(.streaming-workbench) > .history-panel { width: calc(100% - 24px); } }
 </style>

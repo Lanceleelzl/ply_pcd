@@ -164,9 +164,10 @@ export interface CreateSessionInput {
 
 export interface ModelUploadSelection {
   files: File[];
-  shape: 'file' | 'directory';
+  shape: 'file' | 'directory' | 'host';
   label: string;
   bytes: number;
+  hostSource?: { root_id: string; relative_path: string };
   streamCache?: boolean;
   streamCacheEligible?: boolean;
   paths?: string[];

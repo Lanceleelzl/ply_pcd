@@ -94,6 +94,20 @@ export async function createStreamingTask(input: {
   return jsonResponse<StreamingTask>(await apiFetch(url, { method: 'POST', body: form, signal: input.signal }));
 }
 
+export async function createStreamingTaskFromSources(payload: {
+  workspace_id: string;
+  input_kind: 'single' | 'dataset' | 'lod_group';
+  files: { root_id: string; relative_path: string }[];
+  business_transform?: TransformParameters;
+  viewer?: boolean;
+}): Promise<StreamingTask> {
+  return jsonResponse<StreamingTask>(await apiFetch('/api/v2/streaming-tasks/from-sources', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  }));
+}
+
 export async function listStreamingTasks(workspaceId: string): Promise<StreamingTask[]> {
   return jsonResponse<StreamingTask[]>(await apiFetch(
     `/api/v2/streaming-tasks?workspace_id=${encodeURIComponent(workspaceId)}`));

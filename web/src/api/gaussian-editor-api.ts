@@ -17,7 +17,17 @@ export interface EditorState { rules: EditorRule[]; selected_lods: number[]; geo
   decimation?: { version: string; level: number; target_count: number; retain_percent?: number | null } | null }
 export interface EditorLod { level: number; name: string; bytes: number; format: string; gaussian_url: string; count?: number }
 export interface EditorResult { level: number; count: number; source_count: number; path: string; bytes: number;
-  coordinate_mode?: 'source' | 'embedded' | 'manifest' }
+  coordinate_mode?: 'source' | 'embedded' | 'manifest'; file_available?: boolean }
+export interface EditorTaskCapabilities {
+  can_view_bounds: boolean;
+  can_view_gaussian: boolean;
+  can_download_result: boolean;
+  can_rerun: boolean;
+  can_reattach_source: boolean;
+  archive_ready: boolean;
+  reclaimable_bytes?: number;
+  storage_state?: 'active' | 'partial' | 'released';
+}
 export interface EditorTask {
   task_id: string; filename: string; input_kind: EditorInputKind; format: string;
   source_bytes?: number;
@@ -40,11 +50,12 @@ export interface EditorTask {
   decimate_error?: string;
   export_status?: string; export_phase?: string; export_progress?: number | null; export_started_at_unix?: number;
   export_error?: string; export_request?: { version: string; level: number; format: 'compressed_ply' | 'sog' };
-  exports?: Array<{ version: string; level: number; format: 'compressed_ply' | 'sog'; path: string; bytes: number }>;
+  exports?: Array<{ version: string; level: number; format: 'compressed_ply' | 'sog'; path: string; bytes: number; file_available?: boolean }>;
   streamed_export_status?: string; streamed_export_phase?: string; streamed_export_progress?: number | null;
   streamed_export_started_at_unix?: number; streamed_export_error?: string; streamed_export_version?: string;
-  streamed_exports?: Array<{ version: string; path: string; levels: number[] }>;
+  streamed_exports?: Array<{ version: string; path: string; levels: number[]; file_available?: boolean }>;
   versions: Array<{ version: string; created_at_unix: number; history_cursor: number; state?: EditorState; levels: EditorResult[] }>;
+  capabilities?: EditorTaskCapabilities;
   created_at_unix: number; updated_at_unix?: number;
 }
 
@@ -152,5 +163,36 @@ export async function projectEditorOrigin(taskId: string, sourceEpsg: number,
   return jsonResponse(await apiFetch(`${base}/${encodeURIComponent(taskId)}/coordinate-origin`, {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ source_epsg: sourceEpsg, longitude, latitude }),
+  }));
+}
+
+export async function loadEditorReleasePlan(taskId: string): Promise<import('./merge-api').TaskReleasePlan> {
+  return jsonResponse(await apiFetch(`${base}/${encodeURIComponent(taskId)}/release-plan`));
+}
+
+export async function releaseEditorStorage(
+  taskId: string,
+  payload: {
+    scopes: import('./merge-api').ReleaseScopeKey[];
+    confirm_discard_results?: boolean;
+    external_verifications?: { relative_path: string; external_path: string }[];
+  },
+): Promise<import('./merge-api').TaskReleaseReport> {
+  return jsonResponse(await apiFetch(`${base}/${encodeURIComponent(taskId)}/release`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  }));
+}
+
+export async function createEditorTaskFromSources(payload: {
+  workspace_id: string;
+  input_kind: 'single' | 'dataset' | 'lod_group';
+  files: { root_id: string; relative_path: string }[];
+}): Promise<EditorTask> {
+  return jsonResponse(await apiFetch(`${base}/from-sources`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
   }));
 }

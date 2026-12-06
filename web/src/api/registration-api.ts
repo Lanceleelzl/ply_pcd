@@ -211,7 +211,9 @@ export function createSession(input: CreateSessionInput, onProgress: (percent: n
 
     const data = new FormData();
     for (const [model, selection] of [['a', input.modelA], ['b', input.modelB]] as const) {
-      if (selection.shape === 'file') {
+      if (selection.hostSource) {
+        data.append(`model_${model}_source_ref`, JSON.stringify(selection.hostSource));
+      } else if (selection.shape === 'file') {
         data.append(`model_${model}`, selection.files[0]);
       } else {
         for (const [index, file] of selection.files.entries()) {

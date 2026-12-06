@@ -2,12 +2,15 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { apiFetch } from '../../api/api-auth';
-import { createEditorTask, decimateEditorTask, editorDownloadUrl, editorExportUrl, editorManifestUrl, editorStreamedUrl,
+import { createEditorTask, createEditorTaskFromSources, decimateEditorTask, editorDownloadUrl, editorExportUrl, editorManifestUrl, editorStreamedUrl,
   exportEditorResult, exportEditorStreamed, jumpEditorHistory,
   listEditorTasks, loadEditorTask, processEditorTask, projectEditorOrigin, queryEditorCoordinates, recordEditorEdit,
   type EditorDisplayClip, type EditorGeography, type EditorInputKind, type EditorRule, type EditorState, type EditorTask,
   type EditorTransform } from '../../api/gaussian-editor-api';
+import { listSourceRoots } from '../../api/merge-api';
 import ModuleTopbar from '../../components/ModuleTopbar.vue';
+import TaskStorageReleaseModal from '../../components/TaskStorageReleaseModal.vue';
+import HostSourcePickerModal, { type PickedHostFile } from '../../components/HostSourcePickerModal.vue';
 import { useWorkspaceStore } from '../../stores/workspace-store';
 import { formatTaskTime } from '../../shared/task-time';
 import { pickDirectory } from '../../shared/directory-selection';
@@ -23,6 +26,13 @@ import '../../styles/module-entry.css';
 
 const route = useRoute();
 const router = useRouter();
+const releaseTarget = ref<{ taskId: string; label: string } | null>(null);
+function formatStorageBytes(bytes?: number): string {
+  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '';
+  if (bytes >= 1024 ** 3) return `${(bytes / 1024 ** 3).toFixed(2)} GiB`;
+  if (bytes >= 1024 ** 2) return `${(bytes / 1024 ** 2).toFixed(1)} MiB`;
+  return `${(bytes / 1024).toFixed(1)} KiB`;
+}
 const workspace = useWorkspaceStore();
 const task = ref<EditorTask | null>(null);
 const newestHistoryFirst = computed(() => (task.value?.history ?? []).map((step, index) => ({ step, index })).reverse());
@@ -32,6 +42,9 @@ function retryTask(): void { taskLoadError.value = ''; taskLoading.value = true;
 const history = ref<EditorTask[]>([]);
 const kind = ref<EditorInputKind>('single');
 const files = ref<File[]>([]);
+const hostSourcesEnabled = ref(false);
+const hostPickerOpen = ref(false);
+const hostFiles = ref<PickedHostFile[]>([]);
 const coordinateManifest = ref<File | null>(null);
 const paths = ref<string[]>([]);
 const datasetDirectory = ref(false);
@@ -60,9 +73,13 @@ function resultKey(version: string, level: number, format: ResultFormat) {
   return [version, format, format === 'streamed_sog' ? 'group' : level].join(':');
 }
 function hasResult(state: EditorTask, version: string, level: number, format: ResultFormat) {
-  if (format === 'ply') return true;
-  if (format === 'streamed_sog') return state.streamed_exports?.some(entry => entry.version === version);
-  return state.exports?.some(entry => entry.version === version && entry.level === level && entry.format === format);
+  if (format === 'ply') {
+    const group = state.versions?.find(v => v.version === version);
+    const entry = group?.levels.find(item => item.level === level);
+    return entry ? entry.file_available !== false : false;
+  }
+  if (format === 'streamed_sog') return state.streamed_exports?.some(entry => entry.version === version && entry.file_available !== false);
+  return state.exports?.some(entry => entry.version === version && entry.level === level && entry.format === format && entry.file_available !== false);
 }
 const taskOperationBusy = computed(() => historyBusy.value || !!submittingTask.value || [task.value?.process_status,
   task.value?.decimate_status, task.value?.export_status, task.value?.streamed_export_status].some(status => status === 'queued' || status === 'running'));
@@ -261,8 +278,35 @@ watch(() => route.params.taskId, id => {
   void refresh();
 }, { immediate: true });
 timer = setInterval(() => { clock.value = Date.now(); if (route.params.taskId && !taskLoadError.value && submittingTask.value !== 'export') void refresh(); }, 1500);
-onMounted(() => window.addEventListener('keydown', historyShortcut));
+function refreshSourceRootsFlag(): void {
+  void listSourceRoots().then(res => { hostSourcesEnabled.value = Boolean(res.enabled); }).catch(() => { hostSourcesEnabled.value = false; });
+}
+function applyHostSelection(picked: PickedHostFile[]): void {
+  hostPickerOpen.value = false;
+  if (!picked.length) return;
+  files.value = [];
+  paths.value = [];
+  datasetDirectory.value = false;
+  coordinateManifest.value = null;
+  hostFiles.value = kind.value === 'lod_group'
+    ? [...picked].sort((a, b) => (b.bytes ?? 0) - (a.bytes ?? 0))
+    : [picked[0]];
+}
+function reorderHostFile(index: number, delta: number): void {
+  const next = index + delta;
+  if (next < 0 || next >= hostFiles.value.length) return;
+  const copy = [...hostFiles.value];
+  [copy[index], copy[next]] = [copy[next], copy[index]];
+  hostFiles.value = copy;
+}
+const hostPickerExt = computed(() => kind.value === 'lod_group' ? '.ply' : kind.value === 'dataset' ? '.zip' : '.ply,.sog,.spz');
+onMounted(() => {
+  window.addEventListener('keydown', historyShortcut);
+  window.addEventListener('geosv:source-roots-updated', refreshSourceRootsFlag);
+  refreshSourceRootsFlag();
+});
 onUnmounted(() => { if (timer) clearInterval(timer); if (messageTimer) clearTimeout(messageTimer); window.removeEventListener('keydown', historyShortcut);
+  window.removeEventListener('geosv:source-roots-updated', refreshSourceRootsFlag);
   if (!downloadClosing.value) downloadController?.abort(); });
 
 function selectFiles(event: Event): void {
@@ -292,18 +336,24 @@ async function selectDirectory(): Promise<void> {
   } catch (error) { message.value = error instanceof Error ? error.message : String(error); }
 }
 async function create(): Promise<void> {
-  if (!files.value.length || busy.value) return;
+  if ((!files.value.length && !hostFiles.value.length) || busy.value) return;
   uploadStartedAt.value = Date.now();
-  busy.value = true; message.value = ''; phase.value = '上传中'; uploaded.value = 0; uploadTotal.value = 0;
+  busy.value = true; message.value = ''; uploaded.value = 0; uploadTotal.value = 0;
   try {
-    const created = await createEditorTask({ kind: kind.value, workspaceId: workspace.workspaceId,
-      file: kind.value === 'lod_group' || datasetDirectory.value ? undefined : files.value[0],
-      files: kind.value === 'lod_group' || datasetDirectory.value ? files.value : undefined,
-      coordinateManifest: kind.value === 'single' ? coordinateManifest.value ?? undefined : undefined,
-      paths: paths.value,
-      onProgress: (loaded, total) => { uploaded.value = loaded; uploadTotal.value = total; },
-      onUploaded: () => { phase.value = '服务端保存与数据校验'; },
-    });
+    const created = hostFiles.value.length
+      ? (phase.value = '服务端读取并校验数据', await createEditorTaskFromSources({
+        workspace_id: workspace.workspaceId,
+        input_kind: kind.value,
+        files: hostFiles.value.map(f => ({ root_id: f.root_id, relative_path: f.relative_path })),
+      }))
+      : (phase.value = '上传中', await createEditorTask({ kind: kind.value, workspaceId: workspace.workspaceId,
+        file: kind.value === 'lod_group' || datasetDirectory.value ? undefined : files.value[0],
+        files: kind.value === 'lod_group' || datasetDirectory.value ? files.value : undefined,
+        coordinateManifest: kind.value === 'single' ? coordinateManifest.value ?? undefined : undefined,
+        paths: paths.value,
+        onProgress: (loaded, total) => { uploaded.value = loaded; uploadTotal.value = total; },
+        onUploaded: () => { phase.value = '服务端保存与数据校验'; },
+      }));
     phase.value = '服务端预读与生成场景预览';
     await router.push(`/editor/${created.task_id}`);
   } catch (error) { message.value = error instanceof Error ? error.message : String(error); }
@@ -832,26 +882,82 @@ async function downloadManifest(version: string, level: number, format: 'ply' | 
         <div class="module-entry-intro"><h1>创建高斯编辑任务</h1><p>导入单个高斯模型或同一模型的 LOD 文件组；大层级可先抽稀后编辑。</p></div>
         <section class="module-entry-card"><h2>新建任务</h2>
           <div class="module-entry-tile editor-upload">
-            <label>输入方式<select v-model="kind" @change="files = []; paths = []; datasetDirectory = false; coordinateManifest = null"><option value="single">单个高斯文件</option><option value="lod_group">有序 LOD 文件组</option><option value="dataset">完整数据集 ZIP／目录</option></select></label>
-            <template v-if="kind === 'single'"><input type="file" accept=".ply,.sog,.spz" @change="selectFiles"><label>坐标说明（可选，仅限本模块导出的 Compressed PLY／SOG）<input type="file" accept=".json" @change="coordinateManifest = ($event.target as HTMLInputElement).files?.[0] ?? null"></label><p v-if="coordinateManifest">已选择坐标说明：{{ coordinateManifest.name }}；系统将校验模型文件后恢复坐标。</p></template>
-            <input v-else-if="kind === 'lod_group'" type="file" accept=".ply" multiple @change="selectFiles">
-            <template v-else><label>ZIP 文件<input type="file" accept=".zip" @change="selectFiles"></label><button type="button" @click="selectDirectory">选择数据集目录</button><input ref="fallbackDirectoryInput" hidden type="file" webkitdirectory multiple @change="selectFiles"><p>本模块导出的 Streamed SOG ZIP 可自动校验并恢复安全的投影坐标框架。</p></template>
-            <p v-if="kind === 'lod_group'">按精细到粗略排列同一模型的文件，首项为 LOD 0。上传后自动核对各层坐标头。</p>
-            <ol v-if="kind === 'lod_group'" class="editor-lod-files"><li v-for="(file, index) in files" :key="`${index}-${file.name}`">
+            <label class="entry-kind-label"><span>输入方式</span><select v-model="kind" @change="files = []; hostFiles = []; paths = []; datasetDirectory = false; coordinateManifest = null"><option value="single">单个高斯文件</option><option value="lod_group">有序 LOD 文件组</option><option value="dataset">完整数据集 ZIP／目录</option></select></label>
+            <div class="entry-action-bar">
+              <button v-if="hostSourcesEnabled" type="button" class="entry-primary-btn" title="直接读取本机数据目录" @click="hostPickerOpen = true">从数据目录选择</button>
+              <label v-if="kind === 'single'" class="entry-file-btn" title="会复制上传到项目目录">
+                <span>选择本地文件</span>
+                <input type="file" accept=".ply,.sog,.spz" @change="hostFiles = []; selectFiles($event)">
+              </label>
+              <label v-else-if="kind === 'lod_group'" class="entry-file-btn" title="会复制上传到项目目录">
+                <span>选择本地 PLY</span>
+                <input type="file" accept=".ply" multiple @change="hostFiles = []; selectFiles($event)">
+              </label>
+              <template v-else>
+                <label class="entry-file-btn" title="会复制上传到项目目录">
+                  <span>选择 ZIP 文件</span>
+                  <input type="file" accept=".zip" @change="hostFiles = []; selectFiles($event)">
+                </label>
+                <button type="button" title="会复制上传到项目目录" @click="hostFiles = []; selectDirectory()">选择数据集目录</button>
+                <input ref="fallbackDirectoryInput" hidden type="file" webkitdirectory multiple @change="hostFiles = []; selectFiles($event)">
+              </template>
+              <label v-if="kind === 'single'" class="entry-file-btn" title="可选，仅限本模块导出的 Compressed PLY／SOG">
+                <span>{{ coordinateManifest ? `坐标说明：${coordinateManifest.name}` : '附加坐标说明（可选）' }}</span>
+                <input type="file" accept=".json" @change="coordinateManifest = ($event.target as HTMLInputElement).files?.[0] ?? null">
+              </label>
+              <span class="entry-action-status">
+                <template v-if="hostFiles.length">已选 {{ hostFiles.length }} 个文件：{{ hostFiles[0].name }}</template>
+                <template v-else-if="files.length">已选 {{ files.length }} 个文件</template>
+                <template v-else>未选择文件</template>
+              </span>
+            </div>
+            <p v-if="kind === 'dataset'">本模块导出的 Streamed SOG ZIP 可自动校验并恢复安全的投影坐标框架。</p>
+            <p v-if="kind === 'lod_group'">按精细到粗略排列同一模型的文件，首项为 LOD 0。导入后自动核对各层坐标头。</p>
+            <ol v-if="kind === 'lod_group' && hostFiles.length" class="editor-lod-files"><li v-for="(file, index) in hostFiles" :key="file.relative_path">
+              <span>LOD {{ index }}：{{ file.name }}（{{ (file.bytes / 1048576).toFixed(1) }} MiB）</span>
+              <button type="button" :disabled="busy || index === 0" :aria-label="`上移 ${file.name}`" @click="reorderHostFile(index, -1)">上移</button>
+              <button type="button" :disabled="busy || index === hostFiles.length - 1" :aria-label="`下移 ${file.name}`" @click="reorderHostFile(index, 1)">下移</button>
+            </li></ol>
+            <ol v-else-if="kind === 'lod_group'" class="editor-lod-files"><li v-for="(file, index) in files" :key="`${index}-${file.name}`">
               <span>LOD {{ index }}：{{ file.name }}（{{ (file.size / 1048576).toFixed(1) }} MiB）</span>
               <button type="button" :disabled="busy || index === 0" :aria-label="`上移 ${file.name}`" @click="reorderFile(index, -1)">上移</button>
               <button type="button" :disabled="busy || index === files.length - 1" :aria-label="`下移 ${file.name}`" @click="reorderFile(index, 1)">下移</button>
             </li></ol>
-            <p v-if="files.length">已选择 {{ files.length }} 个文件</p>
+            <p v-if="hostFiles.length">已从数据目录选择 {{ hostFiles.length }} 个文件：{{ hostFiles[0].name }}<template v-if="hostFiles.length > 1"> 等</template></p>
+            <p v-else-if="files.length">已选择 {{ files.length }} 个文件</p>
           </div>
-          <button type="button" :disabled="busy || !files.length" @click="create">{{ busy ? '正在创建任务…' : '上传并创建任务' }}</button>
+          <button type="button" :disabled="busy || (!files.length && !hostFiles.length)" @click="create">{{ busy ? '正在创建任务…' : hostFiles.length ? '创建任务' : '上传并创建任务' }}</button>
           <p v-if="busy" role="status">{{ phase }}<template v-if="phase === '上传中' && uploadTotal">：{{ Math.round(uploaded * 100 / uploadTotal) }}%</template> · 已用 {{ uploadElapsed }} 秒</p>
           <progress v-if="busy && phase === '上传中' && uploadTotal" :value="uploaded" :max="uploadTotal"></progress>
         </section>
         <section class="module-entry-card"><h2>历史任务</h2><p v-if="!history.length">暂无任务</p>
-          <ul class="module-entry-history-list"><li v-for="item in history" :key="item.task_id"><RouterLink :to="`/editor/${item.task_id}`">{{ item.filename }}</RouterLink>
-            <small>创建：{{ formatTaskTime(item.created_at_unix) }} · 最近更新：{{ formatTaskTime(item.updated_at_unix) }}</small></li></ul>
+          <ul class="module-entry-history-list"><li v-for="item in history" :key="item.task_id"><div class="history-item-main"><RouterLink :to="`/editor/${item.task_id}`">{{ item.filename }}</RouterLink>
+            <small>创建：{{ formatTaskTime(item.created_at_unix) }} · 最近更新：{{ formatTaskTime(item.updated_at_unix) }}</small></div>
+            <div class="history-storage-row">
+              <span v-if="item.capabilities?.storage_state === 'released'" class="storage-badge released">已释放</span>
+              <template v-else>
+                <span v-if="item.capabilities?.storage_state === 'partial'" class="storage-badge partial">已部分释放</span>
+                <button type="button" @click="releaseTarget = { taskId: item.task_id, label: `${item.filename} (${item.task_id})` }">
+                  {{ item.capabilities?.storage_state === 'partial' ? '继续释放' : '释放空间' }}<template v-if="formatStorageBytes(item.capabilities?.reclaimable_bytes)">（{{ formatStorageBytes(item.capabilities?.reclaimable_bytes) }}）</template>
+                </button>
+              </template>
+            </div></li></ul>
         </section>
+        <TaskStorageReleaseModal
+          :open="Boolean(releaseTarget)"
+          kind="gaussian_editor"
+          :task-id="releaseTarget?.taskId ?? ''"
+          :task-label="releaseTarget?.label ?? ''"
+          @close="releaseTarget = null"
+          @released="void refresh()"
+        />
+        <HostSourcePickerModal
+          :open="hostPickerOpen"
+          title="从数据目录选择模型文件"
+          :ext="hostPickerExt"
+          @close="hostPickerOpen = false"
+          @confirm="applyHostSelection($event)"
+        />
       </div>
     </template>
     <div v-else class="editor-stage" :style="{ '--editor-toolbar-bottom': `${toolbarBottom}px` }">
@@ -1066,8 +1172,8 @@ async function downloadManifest(version: string, level: number, format: 'ply' | 
               <small v-else-if="item.coordinate_mode === 'embedded'">编辑后的 EPSG 与投影原点已写入 PLY 头文件。</small>
               <br v-if="item.coordinate_mode === 'manifest' || item.coordinate_mode === 'embedded'">
               <template v-for="format in resultFormats" :key="format">
-                <button type="button" :disabled="downloadBusy || (!hasResult(task, version.version, item.level, format) && taskOperationBusy)"
-                  :title="`${feedback[resultKey(version.version, item.level, format)]?.action || (hasResult(task, version.version, item.level, format) ? '保存' : '生成')} ${formats[format]}${format === 'streamed_sog' && version.levels.length > 1 ? '（整组）' : ''}`"
+                <button type="button" :disabled="downloadBusy || (format === 'ply' && !hasResult(task, version.version, item.level, format)) || (!hasResult(task, version.version, item.level, format) && (taskOperationBusy || task.capabilities?.can_rerun === false))"
+                  :title="format === 'ply' && !hasResult(task, version.version, item.level, format) ? '成果文件已释放，可下载坐标说明或恢复编辑配置' : `${feedback[resultKey(version.version, item.level, format)]?.action || (hasResult(task, version.version, item.level, format) ? '保存' : '生成')} ${formats[format]}${format === 'streamed_sog' && version.levels.length > 1 ? '（整组）' : ''}`"
                   @click="saveResult(version.version, item.level, format)">
                   {{ formats[format] }}
                 </button>
@@ -1100,7 +1206,11 @@ async function downloadManifest(version: string, level: number, format: 'ply' | 
 .editor-page button { cursor: pointer; }
 .editor-page button:disabled { cursor: default; opacity: .5; }
 .editor-page a { color: #78d6b8; }
-.editor-upload { display: grid; gap: 12px; margin-bottom: 14px; }.editor-upload p { margin: 0; color: #adbed2; }
+.editor-upload { display: grid; gap: 12px; margin-bottom: 14px; box-shadow: none; }
+.editor-upload > label { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; color: #c7daec; font-size: 13px; }
+.editor-upload p { margin: 0; color: #adbed2; font-size: 13px; }
+.editor-source-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+.editor-source-hint { color: #8ea6be; font-size: 12px; line-height: 1.4; }
 .module-entry-card > button { padding: 9px 14px; border: 1px solid #4a6a84; border-radius: 6px; color: #edf5ff; background: #15324b; }
 .module-entry-card progress { display: block; width: 100%; margin-top: 8px; }
 .module-entry-history-list small { display: block; color: #adbed2; }
@@ -1165,4 +1275,8 @@ async function downloadManifest(version: string, level: number, format: 'ply' | 
 .editor-edit-status { position: absolute; z-index: 6; left: 12px; bottom: 98px; margin: 0; padding: 7px 10px; border-radius: 6px; background: #102136e8; pointer-events: none; }
 .editor-download-progress { position: absolute; z-index: 6; right: 12px; bottom: 44px; margin: 0; padding: 7px 10px; border-radius: 6px; background: #102136e8; }
 .editor-entry-message { margin: 0 auto; width: min(1040px, calc(100% - 40px)); }
+.history-storage-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.storage-badge { box-sizing: border-box; display: inline-flex; align-items: center; justify-content: center; height: 34px; padding: 0 12px; border-radius: 7px; font-size: 13px; font-weight: 500; line-height: 1; white-space: nowrap; }
+.storage-badge.released { background: rgba(16, 185, 129, 0.14); border: 1px solid rgba(52, 211, 153, 0.35); color: #86efac; }
+.storage-badge.partial { background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(251, 191, 36, 0.38); color: #fde68a; }
 </style>
