@@ -253,24 +253,56 @@ export async function saveAnnotationMediaHandles(
   });
 }
 
-export async function getAnnotationMediaHandles(ids: string[]): Promise<Map<string, PickedFileHandle>> {
+export async function getAnnotationMediaHandles(
+  queries: (string | { id: string; name?: string })[],
+): Promise<Map<string, PickedFileHandle>> {
   const result = new Map<string, PickedFileHandle>();
-  if (!ids.length) return result;
+  if (!queries.length) return result;
+  const normalized = queries
+    .map((q) => (typeof q === 'string' ? { id: q } : q))
+    .filter((q) => Boolean(q.id));
+  if (!normalized.length) return result;
   try {
     const db = await openDb();
+    const missingWithNames: { id: string; nameKey: string }[] = [];
     await new Promise<void>((resolve) => {
       const tx = db.transaction(MEDIA_HANDLE_STORE, 'readonly');
       const store = tx.objectStore(MEDIA_HANDLE_STORE);
-      for (const id of ids) {
-        const req = store.get(id);
+      for (const q of normalized) {
+        const req = store.get(q.id);
         req.onsuccess = () => {
           const rec = req.result as StoredMediaHandleRecord | undefined;
-          if (rec?.handle) result.set(id, rec.handle);
+          if (rec?.handle) {
+            result.set(q.id, rec.handle);
+          } else if (q.name?.trim()) {
+            missingWithNames.push({ id: q.id, nameKey: q.name.trim().toLowerCase() });
+          }
         };
       }
       tx.oncomplete = () => resolve();
       tx.onerror = () => resolve();
     });
+    if (missingWithNames.length) {
+      const allRecs = await new Promise<StoredMediaHandleRecord[]>((resolve) => {
+        const tx = db.transaction(MEDIA_HANDLE_STORE, 'readonly');
+        const req = tx.objectStore(MEDIA_HANDLE_STORE).getAll();
+        req.onsuccess = () => resolve((req.result as StoredMediaHandleRecord[]) ?? []);
+        req.onerror = () => resolve([]);
+      });
+      const byName = new Map<string, StoredMediaHandleRecord>();
+      for (const rec of allRecs) {
+        if (!rec?.handle || !rec.name?.trim()) continue;
+        const key = rec.name.trim().toLowerCase();
+        const prev = byName.get(key);
+        if (!prev || (rec.updatedAt ?? 0) > (prev.updatedAt ?? 0)) {
+          byName.set(key, rec);
+        }
+      }
+      for (const miss of missingWithNames) {
+        const matched = byName.get(miss.nameKey);
+        if (matched?.handle) result.set(miss.id, matched.handle);
+      }
+    }
   } catch {
     // IndexedDB unavailable
   }

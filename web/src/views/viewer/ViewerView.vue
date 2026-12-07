@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { markRaw, computed, onMounted, onUnmounted, reactive, ref, shallowRef, toRaw, watch } from 'vue';
+import { markRaw, computed, nextTick, onMounted, onUnmounted, reactive, ref, shallowRef, toRaw, watch } from 'vue';
 import CoordinateAnnotations, { type AnnotationMarkData } from './CoordinateAnnotations.vue';
+import { pickLocalMediaFiles } from './annotation-media';
 import SceneMeasurements from './SceneMeasurements.vue';
 import type { MeasurementToolMode } from './measurement-math';
 import ViewportCube from '../../components/ViewportCube.vue';
@@ -59,6 +60,7 @@ import {
   sanitizeVectorDataForSave,
   saveAnnotationMediaHandles,
   saveSceneRecord,
+  type AnnotationMediaKind,
   type SavedAnnotationRecord,
   type SavedLayerRecord,
   type SavedSceneRecord,
@@ -1884,12 +1886,26 @@ type PendingLayerLink = {
   handle?: PickedHandle;
   ready: boolean;
 };
+type PendingMediaLink = {
+  mediaId: string;
+  kind: AnnotationMediaKind;
+  name: string;
+  annotationTitle: string;
+  handle?: PickedFileHandle;
+  file?: File;
+  ready: boolean;
+};
+function isLoadableLayerItem(item: PendingLayerLink): boolean {
+  if (item.files?.length) return true;
+  return item.record.kind === 'directory' && item.handle?.kind === 'directory';
+}
 const relinkDialog = reactive<{
   open: boolean;
   scene?: SavedSceneRecord;
   items: PendingLayerLink[];
+  mediaItems: PendingMediaLink[];
   busy: boolean;
-}>({ open: false, items: [], busy: false });
+}>({ open: false, items: [], mediaItems: [], busy: false });
 const activeSceneId = ref<string | undefined>();
 type LayerSource = { kind: 'gim' | 'file' | 'directory'; fileName: string; handle?: PickedHandle };
 const layers = reactive<
@@ -3301,16 +3317,30 @@ async function handleImportSceneConfig(event: Event) {
 async function resolveLayerFilesFromHandle(
   record: SavedLayerRecord,
 ): Promise<{ files: File[]; paths: string[]; handle: PickedHandle } | null> {
-  const handle = record.handle;
+  const handle = record.handle ? (toRaw(record.handle) as PickedHandle) : undefined;
   if (!handle) return null;
   const ok = await ensureHandlePermission(handle);
   if (!ok) return null;
   try {
     if (handle.kind === 'directory') {
-      return { files: [], paths: [], handle };
+      return { files: [], paths: [], handle: markRaw(handle) };
     }
     const file = await handle.getFile();
-    return { files: [file], paths: [file.name], handle };
+    return { files: [file], paths: [file.name], handle: markRaw(handle) };
+  } catch {
+    return null;
+  }
+}
+async function resolveMediaFileFromHandle(
+  handle?: PickedFileHandle,
+): Promise<{ file: File; handle: PickedFileHandle } | null> {
+  const rawHandle = handle ? (toRaw(handle) as PickedFileHandle) : undefined;
+  if (!rawHandle) return null;
+  const ok = await ensureHandlePermission(rawHandle);
+  if (!ok) return null;
+  try {
+    const file = await rawHandle.getFile();
+    return { file: markRaw(file), handle: markRaw(rawHandle) };
   } catch {
     return null;
   }
@@ -3335,13 +3365,82 @@ async function openSavedScene(record: SavedSceneRecord) {
       };
     }),
   );
-  if (items.every((item) => item.ready)) {
-    await loadSceneWithItems(record, items);
+  const localMediaRefs: { mediaId: string; kind: AnnotationMediaKind; name: string; annotationTitle: string }[] = [];
+  const seenMediaIds = new Set<string>();
+  for (let annIdx = 0; annIdx < (record.annotations?.length ?? 0); annIdx++) {
+    const ann = record.annotations![annIdx];
+    const annTitle = ann.title?.trim() || `标注 ${annIdx + 1}`;
+    for (const m of ann.media ?? []) {
+      if (m.sourceType !== 'local-handle' || !m.id || seenMediaIds.has(m.id)) continue;
+      seenMediaIds.add(m.id);
+      localMediaRefs.push({
+        mediaId: m.id,
+        kind: m.kind,
+        name: m.name,
+        annotationTitle: annTitle,
+      });
+    }
+  }
+  const storedMediaHandles = localMediaRefs.length
+    ? await getAnnotationMediaHandles(localMediaRefs.map((m) => ({ id: m.mediaId, name: m.name })))
+    : new Map<string, PickedFileHandle>();
+  const mediaItems: PendingMediaLink[] = await Promise.all(
+    localMediaRefs.map(async (refItem) => {
+      const handle = storedMediaHandles.get(refItem.mediaId);
+      const resolved = await resolveMediaFileFromHandle(handle);
+      return {
+        ...refItem,
+        handle: resolved?.handle ?? (handle ? markRaw(handle) : undefined),
+        file: resolved?.file,
+        ready: Boolean(resolved),
+      };
+    }),
+  );
+  if (items.every((item) => item.ready) && mediaItems.every((m) => m.ready)) {
+    await loadSceneWithItems(record, items, mediaItems);
   } else {
     modelLoading.value = null;
     relinkDialog.scene = record;
     relinkDialog.items = items;
+    relinkDialog.mediaItems = mediaItems;
     relinkDialog.open = true;
+  }
+}
+async function authorizeMissingMedia(index: number) {
+  const item = relinkDialog.mediaItems[index];
+  if (!item?.handle) return;
+  try {
+    const resolved = await resolveMediaFileFromHandle(toRaw(item.handle) as PickedFileHandle);
+    if (resolved) {
+      item.file = resolved.file;
+      item.handle = resolved.handle;
+      item.ready = true;
+    } else {
+      item.handle = undefined;
+      showNotice('未能授权读取原媒体文件（可能已移动或未允许），请点击重新选择');
+    }
+  } catch (error) {
+    message.value = String(error);
+  }
+}
+async function linkMissingMedia(index: number) {
+  const item = relinkDialog.mediaItems[index];
+  if (!item) return;
+  try {
+    const picked = await pickLocalMediaFiles(item.kind);
+    if (!picked.length) return;
+    const first = picked[0];
+    item.file = markRaw(first.file);
+    item.handle = first.handle ? markRaw(first.handle) : undefined;
+    item.name = first.file.name || item.name;
+    item.ready = true;
+    if (first.handle) {
+      void saveAnnotationMediaHandles([{ id: item.mediaId, handle: toRaw(first.handle), name: item.name }]).catch(() => {
+        // Ignore IndexedDB persistence failure
+      });
+    }
+  } catch (error) {
+    message.value = String(error);
   }
 }
 async function authorizeMissingLayer(index: number) {
@@ -3393,21 +3492,29 @@ async function linkMissingLayer(index: number) {
 }
 async function confirmRelinkAndLoad() {
   if (!relinkDialog.scene || relinkDialog.busy) return;
-  const readyItems = relinkDialog.items.filter((i) => i.ready && i.files?.length);
-  if (!readyItems.length) {
+  const readyItems = relinkDialog.items.filter((i) => i.ready && isLoadableLayerItem(i));
+  if (relinkDialog.items.length > 0 && !readyItems.length) {
     showNotice('请至少定位一个模型文件');
     return;
   }
   relinkDialog.busy = true;
   const scene = relinkDialog.scene;
+  const mediaItems = relinkDialog.mediaItems.map((m) => ({
+    ...m,
+    handle: m.handle ? (toRaw(m.handle) as PickedFileHandle) : undefined,
+  }));
   try {
     relinkDialog.open = false;
-    await loadSceneWithItems(scene, readyItems);
+    await loadSceneWithItems(scene, readyItems, mediaItems);
   } finally {
     relinkDialog.busy = false;
   }
 }
-async function loadSceneWithItems(record: SavedSceneRecord, items: PendingLayerLink[]) {
+async function loadSceneWithItems(
+  record: SavedSceneRecord,
+  items: PendingLayerLink[],
+  mediaItems: PendingMediaLink[] = [],
+) {
   stopAlignTool();
   stopMeasureTool();
   measurementsRef.value?.clearAll();
@@ -3437,7 +3544,7 @@ async function loadSceneWithItems(record: SavedSceneRecord, items: PendingLayerL
   activeSceneId.value = record.id;
   const indexToLayerId = new Map<number, number>();
   const nameToLayerId = new Map<string, number>();
-  const loadableItems = items.filter((it) => it.files?.length);
+  const loadableItems = items.filter((it) => isLoadableLayerItem(it));
   sceneLoadingTitle.value = `正在打开场景「${record.name}」`;
   try {
   for (let itemIdx = 0; itemIdx < loadableItems.length; itemIdx++) {
@@ -3461,7 +3568,7 @@ async function loadSceneWithItems(record: SavedSceneRecord, items: PendingLayerL
       preset: clonePlain({ ...item.record, handle: undefined }),
     });
     const created = layers.find((l) => !beforeIds.has(l.id));
-    if (created) {
+    if (created && viewer?.loaded(created.id)) {
       indexToLayerId.set(item.layerIndex, created.id);
       if (!nameToLayerId.has(item.record.name)) nameToLayerId.set(item.record.name, created.id);
     }
@@ -3582,11 +3689,27 @@ async function loadSceneWithItems(record: SavedSceneRecord, items: PendingLayerL
     });
     pendingUnboundAnnotations = unbound;
     if (restored.length) {
-      const localHandleIds = restored.flatMap((m) =>
-        m.media.filter((item) => item.sourceType === 'local-handle').map((item) => item.id),
+      await nextTick();
+      const preResolvedHandles = new Map<string, PickedFileHandle>();
+      const preResolvedFiles = new Map<string, File>();
+      for (const item of mediaItems) {
+        if (item.handle) preResolvedHandles.set(item.mediaId, item.handle);
+        if (item.file) preResolvedFiles.set(item.mediaId, item.file);
+      }
+      const missingQueries = restored.flatMap((m) =>
+        m.media
+          .filter((item) => item.sourceType === 'local-handle' && !preResolvedFiles.has(item.id) && !preResolvedHandles.has(item.id))
+          .map((item) => ({ id: item.id, name: item.name })),
       );
-      const mediaHandles = localHandleIds.length ? await getAnnotationMediaHandles(localHandleIds) : undefined;
-      annotationsRef.value?.restoreMarks(restored, mediaHandles);
+      if (missingQueries.length) {
+        const fetched = await getAnnotationMediaHandles(missingQueries);
+        for (const [id, handle] of fetched) preResolvedHandles.set(id, handle);
+      }
+      annotationsRef.value?.restoreMarks(
+        restored,
+        preResolvedHandles.size ? preResolvedHandles : undefined,
+        preResolvedFiles.size ? preResolvedFiles : undefined,
+      );
     }
   }
   if (record.settings) {
@@ -4624,7 +4747,7 @@ onUnmounted(() => {
       <strong>授权或定位场景模型文件</strong>
       <small>已有文件句柄的模型可直接点「授权读取」一键恢复，无需重新找文件；未关联或已移动的模型点「选择文件」定位一次后会自动记住：</small>
       <div class="relink-list">
-        <div v-for="(item, idx) in relinkDialog.items" :key="idx" class="relink-row">
+        <div v-for="(item, idx) in relinkDialog.items" :key="'layer-' + idx" class="relink-row">
           <div class="relink-meta">
             <span>{{ item.record.name }}</span>
             <small>{{ item.record.kind === 'gim' ? 'GIM 模型' : item.record.kind === 'directory' ? '数据集目录' : '模型文件' }} · {{ item.record.fileName }}</small>
@@ -4636,10 +4759,24 @@ onUnmounted(() => {
           </span>
           <button v-else type="button" @click="linkMissingLayer(idx)">{{ item.record.kind === 'directory' ? '选择目录' : '选择文件' }}</button>
         </div>
+        <template v-if="relinkDialog.mediaItems.length">
+          <div v-for="(m, idx) in relinkDialog.mediaItems" :key="'media-' + m.mediaId" class="relink-row">
+            <div class="relink-meta">
+              <span>{{ m.name }}</span>
+              <small>标注{{ m.kind === 'video' ? '视频' : '图片' }} · {{ m.annotationTitle }}</small>
+            </div>
+            <span v-if="m.ready" class="relink-ok">已就绪</span>
+            <span v-else-if="m.handle" class="relink-actions">
+              <button type="button" class="primary" @click="authorizeMissingMedia(idx)">授权读取</button>
+              <button type="button" @click="linkMissingMedia(idx)">重选</button>
+            </span>
+            <button v-else type="button" @click="linkMissingMedia(idx)">选择{{ m.kind === 'video' ? '视频' : '图片' }}</button>
+          </div>
+        </template>
       </div>
       <div class="scene-dialog-actions">
-        <button type="button" class="primary" :disabled="relinkDialog.busy || !relinkDialog.items.some(i => i.ready)" @click="confirmRelinkAndLoad">
-          开始加载场景（{{ relinkDialog.items.filter(i => i.ready).length }} / {{ relinkDialog.items.length }}）
+        <button type="button" class="primary" :disabled="relinkDialog.busy || (relinkDialog.items.length > 0 && !relinkDialog.items.some(i => i.ready))" @click="confirmRelinkAndLoad">
+          开始加载场景（模型 {{ relinkDialog.items.filter(i => i.ready).length }} / {{ relinkDialog.items.length }}{{ relinkDialog.mediaItems.length ? ` · 媒体 ${relinkDialog.mediaItems.filter(m => m.ready).length} / ${relinkDialog.mediaItems.length}` : '' }}）
         </button>
         <button type="button" @click="relinkDialog.open = false">取消</button>
       </div>

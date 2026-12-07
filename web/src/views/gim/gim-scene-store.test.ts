@@ -300,3 +300,63 @@ test('serialize and parse scene config preserves annotation media references and
     },
   ]);
 });
+
+test('serialize and parse scene config preserves directory layers with annotations and video media', () => {
+  const scene: SavedSceneRecord = {
+    schemaVersion: 1,
+    id: 'scene-dir-1',
+    name: '流式目录标注场景',
+    savedAt: 1700000005000,
+    sceneSections: [],
+    layers: [
+      {
+        layerId: 'layer-1',
+        kind: 'directory',
+        name: 'substation_lod',
+        fileName: 'substation_lod',
+        format: 'SOG LOD',
+        visible: true,
+        transform: {
+          translation: [0, 0, 0],
+          rotation_degrees: [0, 0, 0],
+          scale: [1, 1, 1],
+        },
+        sections: [],
+      },
+    ],
+    annotations: [
+      {
+        id: 'ann-dir-1',
+        layerId: 'layer-1',
+        layerIndex: 0,
+        layerName: 'substation_lod',
+        point: [1, 2, 3],
+        title: '主变视频点',
+        content: '含本地视频附件',
+        showTitle: true,
+        showCoords: false,
+        showContent: true,
+        showMedia: true,
+        visible: true,
+        color: '#057894',
+        media: [
+          {
+            id: 'med-video-1',
+            kind: 'video',
+            sourceType: 'local-handle',
+            name: 'inspection.mp4',
+            mimeType: 'video/mp4',
+          },
+        ],
+      },
+    ],
+  };
+
+  const parsed = parseSceneConfig(serializeSceneConfig(scene));
+  assert.equal(parsed.layers[0].kind, 'directory');
+  assert.equal(parsed.layers[0].layerId, 'layer-1');
+  assert.equal(parsed.annotations?.length, 1);
+  assert.equal(parsed.annotations?.[0].media?.[0].kind, 'video');
+  assert.equal(parsed.annotations?.[0].media?.[0].sourceType, 'local-handle');
+  assert.equal(parsed.annotations?.[0].media?.[0].name, 'inspection.mp4');
+});

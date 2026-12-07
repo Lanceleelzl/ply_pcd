@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, toRaw, watch } from 'vue';
+import { computed, markRaw, onMounted, onUnmounted, reactive, ref, toRaw, watch } from 'vue';
 import type { GaussianViewer } from '../../engine/modules/GaussianViewer';
 import type { XYZ } from '../../coordinate-math';
 import { ensureHandlePermission, type PickedFileHandle } from '../../shared/directory-selection';
@@ -8,6 +8,7 @@ import HostSourcePickerModal, { type PickedHostFile } from '../../components/Hos
 import {
   isValidAnnotationMediaUrl,
   sanitizeAnnotationMedia,
+  saveAnnotationMediaHandles,
   type AnnotationMediaKind,
   type SavedAnnotationMedia,
 } from '../gim/gim-scene-store';
@@ -242,8 +243,8 @@ async function resolveMediaRuntime(item: SavedAnnotationMedia, handle?: PickedFi
   const gen = mediaGeneration;
   const rt = getRuntime(item.id);
   const ver = ++rt.version;
-  if (handle) rt.handle = handle;
-  if (file) rt.file = file;
+  if (handle) rt.handle = markRaw(toRaw(handle));
+  if (file) rt.file = markRaw(toRaw(file));
 
   if (item.sourceType === 'url') {
     if (item.url && isValidAnnotationMediaUrl(item.url)) {
@@ -293,7 +294,7 @@ async function resolveMediaRuntime(item: SavedAnnotationMedia, handle?: PickedFi
       startVideoPosterCapture(item, rt.url, gen, ver);
       return;
     }
-    const h = rt.handle;
+    const h = rt.handle ? (toRaw(rt.handle) as PickedFileHandle) : undefined;
     if (!h) {
       rt.status = 'missing';
       rt.error = '未关联本地文件，请重新定位';
@@ -336,13 +337,14 @@ async function authorizeLocalMedia(mediaId: string) {
     if (item) await relinkLocalMedia(item);
     return;
   }
-  const ok = await ensureHandlePermission(rt.handle);
+  const rawHandle = toRaw(rt.handle) as PickedFileHandle;
+  const ok = await ensureHandlePermission(rawHandle);
   if (!ok) {
     rt.status = 'needs-permission';
     rt.error = '未获得文件读取权限';
     return;
   }
-  await resolveMediaRuntime(item, rt.handle);
+  await resolveMediaRuntime(item, rawHandle);
 }
 
 async function relinkLocalMedia(item: SavedAnnotationMedia) {
@@ -351,6 +353,11 @@ async function relinkLocalMedia(item: SavedAnnotationMedia) {
   const first = picked[0];
   item.name = first.file.name || item.name;
   item.mimeType = first.file.type || item.mimeType;
+  if (first.handle) {
+    void saveAnnotationMediaHandles([{ id: item.id, handle: toRaw(first.handle), name: item.name }]).catch(() => {
+      // Ignore IndexedDB persistence errors
+    });
+  }
   await resolveMediaRuntime(item, first.handle, first.file);
 }
 
@@ -939,7 +946,11 @@ function clearMarks() {
   syncHandle();
 }
 
-function restoreMarks(items: AnnotationMarkData[], handles?: Map<string, PickedFileHandle>) {
+function restoreMarks(
+  items: AnnotationMarkData[],
+  handles?: Map<string, PickedFileHandle>,
+  files?: Map<string, File>,
+) {
   setPicking(false);
   handleActive.value = false;
   creating.value = false;
@@ -964,7 +975,8 @@ function restoreMarks(items: AnnotationMarkData[], handles?: Map<string, PickedF
     });
     for (const m of media) {
       const h = m.sourceType === 'local-handle' ? handles?.get(m.id) : undefined;
-      void resolveMediaRuntime(m, h);
+      const f = m.sourceType === 'local-handle' ? files?.get(m.id) : undefined;
+      void resolveMediaRuntime(m, h, f);
     }
   }
   index.value = 0;
