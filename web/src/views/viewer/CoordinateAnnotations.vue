@@ -2,13 +2,15 @@
 import { computed, markRaw, onMounted, onUnmounted, reactive, ref, toRaw, watch } from 'vue';
 import type { GaussianViewer } from '../../engine/modules/GaussianViewer';
 import type { XYZ } from '../../coordinate-math';
-import { ensureHandlePermission, type PickedFileHandle } from '../../shared/directory-selection';
+import { ensureHandlePermission, type PickedDirectoryHandle, type PickedFileHandle } from '../../shared/directory-selection';
 import { issueHostMediaTicket } from '../../api/merge-api';
 import HostSourcePickerModal, { type PickedHostFile } from '../../components/HostSourcePickerModal.vue';
 import {
+  getHostRootDirectoryHandle,
   isValidAnnotationMediaUrl,
   sanitizeAnnotationMedia,
   saveAnnotationMediaHandles,
+  saveHostRootDirectoryHandle,
   type AnnotationMediaKind,
   type SavedAnnotationMedia,
 } from '../gim/gim-scene-store';
@@ -18,9 +20,16 @@ import {
   HOST_MEDIA_EXT_FILTER,
   captureVideoPoster,
   createMediaId,
+  extractHostSourceFromMediaUrl,
+  formatMediaErrorMessage,
   formatVideoDuration,
   inferMediaKind,
+  isTransientMediaFetchError,
+  normalizeRuntimeMediaUrl,
+  pickHostRootDirectory,
   pickLocalMediaFiles,
+  resolveFileFromDirectoryHandle,
+  supportsDirectoryPicker,
 } from './annotation-media';
 import AnnotationMediaLightbox, { type LightboxMediaEntry } from './AnnotationMediaLightbox.vue';
 
@@ -53,6 +62,7 @@ interface RuntimeMediaState {
   handle?: PickedFileHandle;
   file?: File;
   version: number;
+  retriedMediaError?: boolean;
 }
 
 interface Model {
@@ -230,20 +240,111 @@ function startVideoPosterCapture(item: SavedAnnotationMedia, url: string, gen: n
   });
 }
 
-async function resolveMediaRuntime(item: SavedAnnotationMedia, handle?: PickedFileHandle, file?: File) {
+const HOST_MEDIA_RETRY_DELAYS_MS = [1200, 2500];
+const canBindLocalDir = supportsDirectoryPicker();
+const hostRootHandles = new Map<string, PickedDirectoryHandle>();
+
+async function loadHostRootHandle(rootId: string): Promise<PickedDirectoryHandle | undefined> {
+  const cached = hostRootHandles.get(rootId);
+  if (cached) return cached;
+  const stored = await getHostRootDirectoryHandle(rootId);
+  if (stored) {
+    const raw = markRaw(stored);
+    hostRootHandles.set(rootId, raw);
+    return raw;
+  }
+  return undefined;
+}
+
+async function tryResolveHostMediaFromLocalDir(
+  item: SavedAnnotationMedia,
+  rt: RuntimeMediaState,
+  gen: number,
+  ver: number,
+): Promise<boolean> {
+  if (!item.rootId || !item.relativePath) return false;
+  const dirHandle = await loadHostRootHandle(item.rootId);
+  if (gen !== mediaGeneration || rt.version !== ver) return true;
+  if (!dirHandle) return false;
+
+  let granted = true;
+  if (typeof dirHandle.queryPermission === 'function') {
+    try {
+      const perm = await dirHandle.queryPermission({ mode: 'read' });
+      granted = perm === 'granted';
+    } catch {
+      granted = false;
+    }
+  }
+  if (gen !== mediaGeneration || rt.version !== ver) return true;
+  if (!granted) {
+    rt.status = 'needs-permission';
+    rt.error = '本地服务未启动，点击授权本地目录即可直接读取';
+    return true;
+  }
+
+  try {
+    const loadedFile = await resolveFileFromDirectoryHandle(dirHandle, item.relativePath);
+    if (gen !== mediaGeneration || rt.version !== ver) return true;
+    if (rt.isObjectUrl && rt.url) URL.revokeObjectURL(rt.url);
+    rt.file = markRaw(loadedFile);
+    rt.url = URL.createObjectURL(loadedFile);
+    rt.isObjectUrl = true;
+    rt.status = 'ready';
+    rt.error = undefined;
+    startVideoPosterCapture(item, rt.url, gen, ver);
+    return true;
+  } catch {
+    if (gen !== mediaGeneration || rt.version !== ver) return true;
+    rt.status = 'error';
+    rt.error = `本地目录中未找到 ${item.relativePath}，请重新选择对应根目录`;
+    return true;
+  }
+}
+
+async function issueHostTicketWithRetry(
+  rootId: string,
+  relativePath: string,
+  isStale: () => boolean,
+) {
+  let lastError: unknown;
+  for (let attempt = 0; attempt <= HOST_MEDIA_RETRY_DELAYS_MS.length; attempt++) {
+    try {
+      return await issueHostMediaTicket({ root_id: rootId, relative_path: relativePath });
+    } catch (err) {
+      lastError = err;
+      if (isStale() || !isTransientMediaFetchError(err) || attempt === HOST_MEDIA_RETRY_DELAYS_MS.length) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, HOST_MEDIA_RETRY_DELAYS_MS[attempt]));
+      if (isStale()) throw err;
+    }
+  }
+  throw lastError;
+}
+
+async function resolveMediaRuntime(
+  item: SavedAnnotationMedia,
+  handle?: PickedFileHandle,
+  file?: File,
+  preserveRetryFlag = false,
+  preferLocalDir = false,
+) {
   const gen = mediaGeneration;
   const rt = getRuntime(item.id);
   const ver = ++rt.version;
+  if (!preserveRetryFlag) rt.retriedMediaError = false;
   if (handle) rt.handle = markRaw(toRaw(handle));
   if (file) rt.file = markRaw(toRaw(file));
 
   if (item.sourceType === 'url') {
     if (item.url && isValidAnnotationMediaUrl(item.url)) {
-      rt.url = item.url;
+      const resolvedUrl = normalizeRuntimeMediaUrl(item.url);
+      rt.url = resolvedUrl;
       rt.isObjectUrl = false;
       rt.status = 'ready';
       rt.error = undefined;
-      startVideoPosterCapture(item, item.url, gen, ver);
+      startVideoPosterCapture(item, resolvedUrl, gen, ver);
     } else {
       rt.status = 'error';
       rt.error = '地址格式无效';
@@ -259,9 +360,18 @@ async function resolveMediaRuntime(item: SavedAnnotationMedia, handle?: PickedFi
     }
     rt.status = 'loading';
     rt.error = undefined;
+    if (preferLocalDir) {
+      const resolvedLocally = await tryResolveHostMediaFromLocalDir(item, rt, gen, ver);
+      if (resolvedLocally) return;
+    }
     try {
-      const ticket = await issueHostMediaTicket({ root_id: item.rootId, relative_path: item.relativePath });
+      const ticket = await issueHostTicketWithRetry(
+        item.rootId,
+        item.relativePath,
+        () => gen !== mediaGeneration || rt.version !== ver,
+      );
       if (gen !== mediaGeneration || rt.version !== ver) return;
+      if (rt.isObjectUrl && rt.url) URL.revokeObjectURL(rt.url);
       rt.url = ticket.url;
       rt.isObjectUrl = false;
       rt.status = 'ready';
@@ -269,8 +379,12 @@ async function resolveMediaRuntime(item: SavedAnnotationMedia, handle?: PickedFi
       startVideoPosterCapture(item, ticket.url, gen, ver);
     } catch (err) {
       if (gen !== mediaGeneration || rt.version !== ver) return;
+      if (isTransientMediaFetchError(err)) {
+        const resolvedLocally = await tryResolveHostMediaFromLocalDir(item, rt, gen, ver);
+        if (resolvedLocally) return;
+      }
       rt.status = 'error';
-      rt.error = err instanceof Error ? err.message : '主机媒体加载失败';
+      rt.error = formatMediaErrorMessage(err);
     }
     return;
   }
@@ -321,9 +435,59 @@ async function resolveMediaRuntime(item: SavedAnnotationMedia, handle?: PickedFi
   }
 }
 
+function resolveHostItemsForRoot(rootId: string, preferLocalDir: boolean) {
+  const seen = new Set<string>();
+  const allItems: SavedAnnotationMedia[] = [...draft.media];
+  for (const mark of marks) allItems.push(...mark.media);
+  for (const item of allItems) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    if (item.sourceType !== 'host-source' || item.rootId !== rootId) continue;
+    const rt = mediaRuntime[item.id];
+    if (!rt || rt.status === 'error' || rt.status === 'needs-permission' || rt.status === 'idle') {
+      void resolveMediaRuntime(item, undefined, undefined, false, preferLocalDir);
+    }
+  }
+}
+
+async function bindHostRootDirectory(item: SavedAnnotationMedia) {
+  if (!item.rootId) return;
+  try {
+    const picked = await pickHostRootDirectory();
+    if (!picked) return;
+    const raw = markRaw(picked);
+    hostRootHandles.set(item.rootId, raw);
+    void saveHostRootDirectoryHandle(item.rootId, picked).catch(() => {
+      // Ignore IndexedDB persistence errors
+    });
+    resolveHostItemsForRoot(item.rootId, true);
+  } catch (err) {
+    const rt = getRuntime(item.id);
+    rt.status = 'error';
+    rt.error = err instanceof Error && err.message ? err.message : '无法打开本地目录选择器';
+  }
+}
+
 async function authorizeLocalMedia(mediaId: string) {
   const item = findMediaById(mediaId);
   const rt = mediaRuntime[mediaId];
+  if (item?.sourceType === 'host-source' && item.rootId) {
+    const dirHandle = await loadHostRootHandle(item.rootId);
+    if (!dirHandle) {
+      await bindHostRootDirectory(item);
+      return;
+    }
+    const ok = await ensureHandlePermission(toRaw(dirHandle) as PickedDirectoryHandle);
+    if (!ok) {
+      if (rt) {
+        rt.status = 'needs-permission';
+        rt.error = '未获得本地目录读取权限';
+      }
+      return;
+    }
+    resolveHostItemsForRoot(item.rootId, true);
+    return;
+  }
   if (!item || !rt?.handle) {
     if (item) await relinkLocalMedia(item);
     return;
@@ -555,8 +719,61 @@ const lightboxEntries = computed<LightboxMediaEntry[]>(() => {
   });
 });
 
+function retryMediaItem(item: SavedAnnotationMedia) {
+  void resolveMediaRuntime(item);
+}
+
+function retryErroredHostMedia() {
+  const seen = new Set<string>();
+  const allItems: SavedAnnotationMedia[] = [...draft.media];
+  for (const mark of marks) allItems.push(...mark.media);
+  for (const item of allItems) {
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    if (item.sourceType !== 'host-source') continue;
+    const rt = mediaRuntime[item.id];
+    if (rt?.status === 'error') {
+      void resolveMediaRuntime(item);
+    }
+  }
+}
+
 function onMediaLoadError(item: SavedAnnotationMedia) {
   const rt = getRuntime(item.id);
+  if (item.sourceType === 'host-source' && !rt.retriedMediaError) {
+    rt.retriedMediaError = true;
+    void resolveMediaRuntime(item, undefined, undefined, true);
+    return;
+  }
+  if (item.sourceType === 'url' && item.url && !rt.retriedMediaError) {
+    const hostRef = extractHostSourceFromMediaUrl(item.url);
+    if (hostRef) {
+      rt.retriedMediaError = true;
+      const gen = mediaGeneration;
+      const ver = ++rt.version;
+      rt.status = 'loading';
+      rt.error = undefined;
+      void issueHostTicketWithRetry(
+        hostRef.rootId,
+        hostRef.relativePath,
+        () => gen !== mediaGeneration || rt.version !== ver,
+      )
+        .then((ticket) => {
+          if (gen !== mediaGeneration || rt.version !== ver) return;
+          rt.url = ticket.url;
+          rt.isObjectUrl = false;
+          rt.status = 'ready';
+          rt.error = undefined;
+          startVideoPosterCapture(item, ticket.url, gen, ver);
+        })
+        .catch((err) => {
+          if (gen !== mediaGeneration || rt.version !== ver) return;
+          rt.status = 'error';
+          rt.error = formatMediaErrorMessage(err);
+        });
+      return;
+    }
+  }
   rt.status = 'error';
   rt.error = item.kind === 'video' ? '视频无法加载或当前浏览器不支持该编码' : '图片加载失败，请检查地址或权限';
 }
@@ -1111,6 +1328,14 @@ onMounted(() => {
     opts,
   );
   syncHandle();
+  document.addEventListener(
+    'visibilitychange',
+    () => {
+      if (document.visibilityState === 'visible') retryErroredHostMedia();
+    },
+    { signal: events.signal },
+  );
+  window.addEventListener('online', () => retryErroredHostMedia(), { signal: events.signal });
 });
 
 onUnmounted(() => {
@@ -1181,8 +1406,10 @@ onUnmounted(() => {
             <div v-else class="marker-media-state">
               <span v-if="mediaRuntime[currentMedia.id]?.status === 'loading'">加载图片中…</span>
               <template v-else-if="mediaRuntime[currentMedia.id]?.status === 'needs-permission'">
-                <span>需授权读取：{{ currentMedia.name }}</span>
-                <button type="button" class="media-mini-btn" @click="authorizeLocalMedia(currentMedia.id)">授权读取</button>
+                <span>{{ currentMedia.sourceType === 'host-source' ? (mediaRuntime[currentMedia.id]?.error || '需授权本地目录') : `需授权读取：${currentMedia.name}` }}</span>
+                <button type="button" class="media-mini-btn" @click="authorizeLocalMedia(currentMedia.id)">
+                  {{ currentMedia.sourceType === 'host-source' ? '授权目录' : '授权读取' }}
+                </button>
               </template>
               <template v-else>
                 <span>{{ mediaRuntime[currentMedia.id]?.error || '图片暂不可用' }}</span>
@@ -1194,6 +1421,24 @@ onUnmounted(() => {
                 >
                   重新定位
                 </button>
+                <div v-else class="media-state-actions">
+                  <button
+                    type="button"
+                    class="media-mini-btn"
+                    @click="retryMediaItem(currentMedia)"
+                  >
+                    重试
+                  </button>
+                  <button
+                    v-if="currentMedia.sourceType === 'host-source' && canBindLocalDir"
+                    type="button"
+                    class="media-mini-btn"
+                    title="选择本机数据根目录直接读取，无需依赖后端服务"
+                    @click="bindHostRootDirectory(currentMedia)"
+                  >
+                    本地目录
+                  </button>
+                </div>
               </template>
             </div>
           </div>
@@ -1268,8 +1513,10 @@ onUnmounted(() => {
             <div v-else class="marker-media-state">
               <span v-if="mediaRuntime[currentMedia.id]?.status === 'loading'">加载视频中…</span>
               <template v-else-if="mediaRuntime[currentMedia.id]?.status === 'needs-permission'">
-                <span>需授权读取：{{ currentMedia.name }}</span>
-                <button type="button" class="media-mini-btn" @click="authorizeLocalMedia(currentMedia.id)">授权读取</button>
+                <span>{{ currentMedia.sourceType === 'host-source' ? (mediaRuntime[currentMedia.id]?.error || '需授权本地目录') : `需授权读取：${currentMedia.name}` }}</span>
+                <button type="button" class="media-mini-btn" @click="authorizeLocalMedia(currentMedia.id)">
+                  {{ currentMedia.sourceType === 'host-source' ? '授权目录' : '授权读取' }}
+                </button>
               </template>
               <template v-else>
                 <span>{{ mediaRuntime[currentMedia.id]?.error || '视频暂不可用' }}</span>
@@ -1281,6 +1528,24 @@ onUnmounted(() => {
                 >
                   重新定位
                 </button>
+                <div v-else class="media-state-actions">
+                  <button
+                    type="button"
+                    class="media-mini-btn"
+                    @click="retryMediaItem(currentMedia)"
+                  >
+                    重试
+                  </button>
+                  <button
+                    v-if="currentMedia.sourceType === 'host-source' && canBindLocalDir"
+                    type="button"
+                    class="media-mini-btn"
+                    title="选择本机数据根目录直接读取，无需依赖后端服务"
+                    @click="bindHostRootDirectory(currentMedia)"
+                  >
+                    本地目录
+                  </button>
+                </div>
               </template>
             </div>
           </div>
@@ -1475,6 +1740,24 @@ onUnmounted(() => {
                 >
                   定位
                 </button>
+                <template v-else-if="(item.sourceType === 'host-source' || item.sourceType === 'url') && mediaRuntime[item.id]?.status === 'error'">
+                  <button
+                    type="button"
+                    class="media-mini-btn"
+                    @click="retryMediaItem(item)"
+                  >
+                    重试
+                  </button>
+                  <button
+                    v-if="item.sourceType === 'host-source' && canBindLocalDir"
+                    type="button"
+                    class="media-mini-btn"
+                    title="选择本机数据根目录直接读取"
+                    @click="bindHostRootDirectory(item)"
+                  >
+                    目录
+                  </button>
+                </template>
                 <button v-else type="button" class="media-mini-btn" @click="openLightboxForForm(idx)">预览</button>
                 <button type="button" class="media-mini-btn danger" title="移除附件" @click="removeMediaItem(idx)">删</button>
               </div>
@@ -1621,7 +1904,6 @@ onUnmounted(() => {
   border-radius: 4px;
   background: linear-gradient(135deg, rgba(25, 45, 70, 0.95), rgba(18, 33, 52, 0.92));
   border: 1px solid rgba(125, 211, 252, 0.22);
-  border-left: 3px solid var(--mark-color, #057894);
 }
 .marker-card.has-media .marker-card-text:hover {
   background: linear-gradient(135deg, rgba(30, 54, 84, 0.96), rgba(22, 40, 64, 0.94));
@@ -1791,6 +2073,12 @@ onUnmounted(() => {
   text-align: center;
   font-size: 11px;
   color: #cbd5e1;
+}
+.media-state-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
 }
 .marker-media-pager {
   display: flex;
