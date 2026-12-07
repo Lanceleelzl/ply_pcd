@@ -1453,7 +1453,7 @@ interface VectorItem {
 }
 const vectors = reactive<VectorItem[]>([]);
 const currentVector = computed(() => vectors.find((v) => v.id === selectedId.value));
-const vectorSections = reactive({ display: true, elevation: true, label: true });
+const vectorSections = reactive({ display: false, elevation: true, label: false });
 function setVectorLeaderMode(v: VectorItem, mode: LabelLeaderMode) {
   if (v.labelLeaderMode === mode) return;
   v.labelLeaderMode = mode;
@@ -1734,6 +1734,7 @@ async function importVectors(files:File[],paths?:string[]){
         initialOptions.projectToGaussian = false;
       }
       await viewer.addVector(id, displayData, origin, initialOptions);
+      viewer.setVectorOverlay(id, true);
       if(!base)rememberBase(origin);
       const towerInfo = viewer.getVectorTowers(id);
       vectors.push({
@@ -1742,7 +1743,7 @@ async function importVectors(files:File[],paths?:string[]){
         format: displayData.format,
         crs: displayData.crs,
         visible: true,
-        overlay: false,
+        overlay: true,
         projectToGaussian: initialOptions.projectToGaussian,
         projectionMode: initialOptions.projectionMode,
         coordLabelMode: initialOptions.coordLabelMode,
@@ -1762,7 +1763,7 @@ async function importVectors(files:File[],paths?:string[]){
         towerOverrides: {},
         isTowerList: towerInfo.isTowerList,
         towers: towerInfo.items,
-        towersExpanded: false,
+        towersExpanded: true,
         towerSearch: '',
         projecting: false,
         heights: [...new Set(displayData.features.flatMap((f) => f.shapes.map((s) => s.mode)))].join('、'),
@@ -1893,7 +1894,7 @@ const layers = reactive<
   }[]
 >([]);
 const selectedId = ref(0);
-const layersOpen = ref(false);
+const layersOpen = ref(true);
 type Panel = 'properties' | 'clip' | 'settings' | 'map' | 'vector' | 'annotations';
 const panel = ref<Panel>();
 function togglePanel(next: Panel) {
@@ -2037,7 +2038,7 @@ function changeSource(provider: Provider) {
   if (profiles[provider]) void saveProfile();
 }
 catalog.value=[initial.imageLayer,initial.labelLayer].filter((v): v is RasterLayer=>!!v);
-const configured = ref(!!profiles[initial.provider]), expanded = ref(true), parentVisible = ref(false);
+const configured = ref(!!profiles[initial.provider]), expanded = ref(false), parentVisible = ref(false);
 const mapLayers = computed(()=> ([
   {key:'imagery', name:'影像'}, {key:'labels', name:'注记'}, {key:'dem', name:'地形'},
 ] as const).filter(l=>l.key!=='labels'||mapOptions.provider==='tianditu'||!!mapOptions.labelLayer));
@@ -3484,7 +3485,7 @@ async function loadSceneWithItems(record: SavedSceneRecord, items: PendingLayerL
           towerOverrides: {},
           isTowerList: towerInfo.isTowerList,
           towers: towerInfo.items,
-          towersExpanded: false,
+          towersExpanded: true,
           towerSearch: '',
           projecting: false,
           heights: [...new Set(data.features.flatMap((f) => f.shapes.map((s) => s.mode)))].join('、'),
