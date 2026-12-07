@@ -411,3 +411,29 @@ export function reattachMergeModelFromUpload(
     request.send(form);
   });
 }
+
+export type HostMediaTicketResult = {
+  root_id: string;
+  relative_path: string;
+  name: string;
+  kind: 'image' | 'video';
+  mime_type: string;
+  bytes: number;
+  ticket: string;
+  url: string;
+  expires_at: number;
+};
+
+export async function issueHostMediaTicket(
+  params: { root_id: string; relative_path: string } | { local_path: string },
+  signal?: AbortSignal,
+): Promise<HostMediaTicketResult> {
+  return json<HostMediaTicketResult>(
+    await apiFetch('/api/v2/sources/media-ticket', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params),
+      signal,
+    }),
+  );
+}

@@ -1,9 +1,29 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, onMounted, onUnmounted, reactive, ref, toRaw, watch } from 'vue';
 import type { GaussianViewer } from '../../engine/modules/GaussianViewer';
 import type { XYZ } from '../../coordinate-math';
+import { ensureHandlePermission, type PickedFileHandle } from '../../shared/directory-selection';
+import { issueHostMediaTicket } from '../../api/merge-api';
+import HostSourcePickerModal, { type PickedHostFile } from '../../components/HostSourcePickerModal.vue';
+import {
+  isValidAnnotationMediaUrl,
+  sanitizeAnnotationMedia,
+  type AnnotationMediaKind,
+  type SavedAnnotationMedia,
+} from '../gim/gim-scene-store';
 import { convertOrigin, definition, isGeographic, metricCode, type GeoOrigin } from './viewer-origin';
 import { annotationCoordinates } from './annotation-coordinates';
+import {
+  HOST_MEDIA_EXT_FILTER,
+  captureVideoPoster,
+  createMediaId,
+  extractMediaName,
+  formatVideoDuration,
+  inferMediaKind,
+  isLocalAbsolutePath,
+  pickLocalMediaFiles,
+} from './annotation-media';
+import AnnotationMediaLightbox, { type LightboxMediaEntry } from './AnnotationMediaLightbox.vue';
 
 export interface AnnotationMarkData {
   id: string;
@@ -14,11 +34,26 @@ export interface AnnotationMarkData {
   showTitle: boolean;
   showCoords: boolean;
   showContent: boolean;
+  showMedia: boolean;
+  visible: boolean;
   color: string;
+  media: SavedAnnotationMedia[];
 }
 
 interface AnnotationMark extends AnnotationMarkData {
   screen?: { x: number; y: number };
+}
+
+interface RuntimeMediaState {
+  url?: string;
+  posterUrl?: string;
+  duration?: number;
+  isObjectUrl?: boolean;
+  status: 'idle' | 'loading' | 'ready' | 'needs-permission' | 'missing' | 'error';
+  error?: string;
+  handle?: PickedFileHandle;
+  file?: File;
+  version: number;
 }
 
 interface Model {
@@ -38,17 +73,44 @@ const props = defineProps<{
   active: boolean;
   models: Model[];
   preferred: number;
+  teleportTarget?: string;
+  editorTarget?: string;
+  editorOpen?: boolean;
 }>();
-const emit = defineEmits<{ select: [] }>();
+const emit = defineEmits<{
+  select: [];
+  'count-change': [count: number];
+  'editor-open': [open: boolean];
+}>();
 
 const marks = reactive<AnnotationMark[]>([]);
 const index = ref(0);
 const selected = computed(() => marks[index.value]);
+const expandedId = ref<string | null>(null);
 const targetId = ref(0);
 const creating = ref(false);
 const error = ref('');
-const editing = computed(() => (creating.value ? undefined : selected.value));
+const editing = computed(() => (creating.value ? undefined : marks.find((m) => m.id === expandedId.value)));
+const showEditor = computed(() => creating.value || Boolean(editing.value));
+const allVisible = computed(() => marks.length > 0 && marks.every((m) => m.visible));
 const model = computed(() => props.models.find((m) => m.id === (editing.value?.modelId ?? targetId.value)));
+
+watch(
+  () => marks.length,
+  (count) => emit('count-change', count),
+  { immediate: true },
+);
+
+watch(
+  () => props.editorOpen,
+  (open) => {
+    if (!open && (creating.value || expandedId.value)) {
+      creating.value = false;
+      expandedId.value = null;
+      error.value = '';
+    }
+  },
+);
 const origin = computed(() => model.value?.origin);
 const frame = computed(() => origin.value && convertOrigin(origin.value, metricCode(origin.value)));
 
@@ -104,16 +166,214 @@ const draft = reactive({
   showTitle: true,
   showCoords: false,
   showContent: false,
+  showMedia: true,
   color: DEFAULT_COLOR as string,
+  media: [] as SavedAnnotationMedia[],
 });
 
-function resetDraft() {
+const mediaRuntime = reactive<Record<string, RuntimeMediaState>>({});
+const cardMediaIndex = reactive<Record<string, number>>({});
+const activeInlineVideoKey = ref<string | null>(null);
+const inlineVideoRef = ref<HTMLVideoElement | HTMLVideoElement[] | null>(null);
+let mediaGeneration = 0;
+
+const addressEditor = reactive({
+  open: false,
+  kind: 'image' as AnnotationMediaKind,
+  value: '',
+  name: '',
+  busy: false,
+});
+const hostPickerOpen = ref(false);
+const lightbox = reactive({
+  open: false,
+  markId: '' as string,
+  fromDraft: false,
+  index: 0,
+  initialTime: 0,
+});
+
+function releaseMediaRuntime(mediaId: string) {
+  const rt = mediaRuntime[mediaId];
+  if (!rt) return;
+  if (rt.isObjectUrl && rt.url) {
+    URL.revokeObjectURL(rt.url);
+  }
+  if (rt.posterUrl) {
+    URL.revokeObjectURL(rt.posterUrl);
+  }
+  delete mediaRuntime[mediaId];
+}
+
+function releaseAllMediaRuntime() {
+  mediaGeneration++;
+  activeInlineVideoKey.value = null;
+  lightbox.open = false;
+  for (const id of Object.keys(mediaRuntime)) {
+    releaseMediaRuntime(id);
+  }
+  for (const key of Object.keys(cardMediaIndex)) {
+    delete cardMediaIndex[key];
+  }
+}
+
+function getRuntime(mediaId: string): RuntimeMediaState {
+  if (!mediaRuntime[mediaId]) {
+    mediaRuntime[mediaId] = { status: 'idle', version: 0 };
+  }
+  return mediaRuntime[mediaId];
+}
+
+function startVideoPosterCapture(item: SavedAnnotationMedia, url: string, gen: number, ver: number) {
+  if (item.kind !== 'video' || !url) return;
+  void captureVideoPoster(url).then(({ posterUrl, duration }) => {
+    const rt = mediaRuntime[item.id];
+    if (!rt || gen !== mediaGeneration || rt.version !== ver) {
+      if (posterUrl) URL.revokeObjectURL(posterUrl);
+      return;
+    }
+    if (rt.posterUrl) URL.revokeObjectURL(rt.posterUrl);
+    if (posterUrl) rt.posterUrl = posterUrl;
+    if (duration !== undefined) rt.duration = duration;
+  });
+}
+
+async function resolveMediaRuntime(item: SavedAnnotationMedia, handle?: PickedFileHandle, file?: File) {
+  const gen = mediaGeneration;
+  const rt = getRuntime(item.id);
+  const ver = ++rt.version;
+  if (handle) rt.handle = handle;
+  if (file) rt.file = file;
+
+  if (item.sourceType === 'url') {
+    if (item.url && isValidAnnotationMediaUrl(item.url)) {
+      rt.url = item.url;
+      rt.isObjectUrl = false;
+      rt.status = 'ready';
+      rt.error = undefined;
+      startVideoPosterCapture(item, item.url, gen, ver);
+    } else {
+      rt.status = 'error';
+      rt.error = '地址格式无效';
+    }
+    return;
+  }
+
+  if (item.sourceType === 'host-source') {
+    if (!item.rootId || !item.relativePath) {
+      rt.status = 'missing';
+      rt.error = '缺少主机目录路径';
+      return;
+    }
+    rt.status = 'loading';
+    rt.error = undefined;
+    try {
+      const ticket = await issueHostMediaTicket({ root_id: item.rootId, relative_path: item.relativePath });
+      if (gen !== mediaGeneration || rt.version !== ver) return;
+      rt.url = ticket.url;
+      rt.isObjectUrl = false;
+      rt.status = 'ready';
+      rt.error = undefined;
+      startVideoPosterCapture(item, ticket.url, gen, ver);
+    } catch (err) {
+      if (gen !== mediaGeneration || rt.version !== ver) return;
+      rt.status = 'error';
+      rt.error = err instanceof Error ? err.message : '主机媒体加载失败';
+    }
+    return;
+  }
+
+  if (item.sourceType === 'local-handle') {
+    if (rt.file) {
+      if (rt.isObjectUrl && rt.url) URL.revokeObjectURL(rt.url);
+      rt.url = URL.createObjectURL(rt.file);
+      rt.isObjectUrl = true;
+      rt.status = 'ready';
+      rt.error = undefined;
+      startVideoPosterCapture(item, rt.url, gen, ver);
+      return;
+    }
+    const h = rt.handle;
+    if (!h) {
+      rt.status = 'missing';
+      rt.error = '未关联本地文件，请重新定位';
+      return;
+    }
+    rt.status = 'loading';
+    try {
+      let granted = true;
+      if (typeof h.queryPermission === 'function') {
+        const perm = await h.queryPermission({ mode: 'read' });
+        granted = perm === 'granted';
+      }
+      if (gen !== mediaGeneration || rt.version !== ver) return;
+      if (!granted) {
+        rt.status = 'needs-permission';
+        rt.error = '需要点击授权读取本地文件';
+        return;
+      }
+      const loadedFile = await h.getFile();
+      if (gen !== mediaGeneration || rt.version !== ver) return;
+      if (rt.isObjectUrl && rt.url) URL.revokeObjectURL(rt.url);
+      rt.file = loadedFile;
+      rt.url = URL.createObjectURL(loadedFile);
+      rt.isObjectUrl = true;
+      rt.status = 'ready';
+      rt.error = undefined;
+      startVideoPosterCapture(item, rt.url, gen, ver);
+    } catch {
+      if (gen !== mediaGeneration || rt.version !== ver) return;
+      rt.status = 'missing';
+      rt.error = '原文件已移动或无法读取，请重新定位';
+    }
+  }
+}
+
+async function authorizeLocalMedia(mediaId: string) {
+  const item = findMediaById(mediaId);
+  const rt = mediaRuntime[mediaId];
+  if (!item || !rt?.handle) {
+    if (item) await relinkLocalMedia(item);
+    return;
+  }
+  const ok = await ensureHandlePermission(rt.handle);
+  if (!ok) {
+    rt.status = 'needs-permission';
+    rt.error = '未获得文件读取权限';
+    return;
+  }
+  await resolveMediaRuntime(item, rt.handle);
+}
+
+async function relinkLocalMedia(item: SavedAnnotationMedia) {
+  const picked = await pickLocalMediaFiles(item.kind);
+  if (!picked.length) return;
+  const first = picked[0];
+  item.name = first.file.name || item.name;
+  item.mimeType = first.file.type || item.mimeType;
+  await resolveMediaRuntime(item, first.handle, first.file);
+}
+
+function findMediaById(mediaId: string): SavedAnnotationMedia | undefined {
+  for (const m of draft.media) if (m.id === mediaId) return m;
+  for (const mark of marks) {
+    for (const m of mark.media) if (m.id === mediaId) return m;
+  }
+  return undefined;
+}
+
+function resetDraft(releaseMedia = true) {
+  if (releaseMedia) {
+    for (const m of draft.media) releaseMediaRuntime(m.id);
+  }
   draft.title = '';
   draft.content = '';
   draft.showTitle = true;
   draft.showCoords = false;
   draft.showContent = false;
+  draft.showMedia = true;
   draft.color = DEFAULT_COLOR;
+  draft.media = [];
 }
 
 const formTitle = computed({
@@ -151,6 +411,14 @@ const formShowContent = computed({
     else draft.showContent = v;
   },
 });
+const formShowMedia = computed({
+  get: () => (editing.value ? editing.value.showMedia : draft.showMedia),
+  set: (v: boolean) => {
+    if (editing.value) editing.value.showMedia = v;
+    else draft.showMedia = v;
+  },
+});
+const formMedia = computed<SavedAnnotationMedia[]>(() => (editing.value ? editing.value.media : draft.media));
 const formColor = computed({
   get: () => (editing.value ? editing.value.color : draft.color),
   set: (v: string) => {
@@ -158,6 +426,210 @@ const formColor = computed({
     else draft.color = v;
   },
 });
+
+function appendMediaItems(items: SavedAnnotationMedia[]) {
+  const target = editing.value ? editing.value.media : draft.media;
+  for (const item of items) {
+    target.push(item);
+  }
+  if (editing.value && items.length) {
+    editing.value.showMedia = true;
+  } else if (items.length) {
+    draft.showMedia = true;
+  }
+}
+
+async function attachLocalMedia(kind: AnnotationMediaKind) {
+  error.value = '';
+  const picked = await pickLocalMediaFiles(kind);
+  if (!picked.length) return;
+  for (const entry of picked) {
+    const item: SavedAnnotationMedia = {
+      id: createMediaId(),
+      kind,
+      sourceType: 'local-handle',
+      name: entry.file.name || (kind === 'video' ? '视频' : '图片'),
+      mimeType: entry.file.type || undefined,
+    };
+    appendMediaItems([item]);
+    void resolveMediaRuntime(item, entry.handle, entry.file);
+  }
+}
+
+function openAddressEditor(kind: AnnotationMediaKind) {
+  error.value = '';
+  addressEditor.kind = kind;
+  addressEditor.value = '';
+  addressEditor.name = '';
+  addressEditor.open = true;
+}
+
+async function submitAddressMedia() {
+  const raw = addressEditor.value.trim();
+  if (!raw) {
+    error.value = '请输入图片或视频地址';
+    return;
+  }
+  error.value = '';
+  addressEditor.busy = true;
+  try {
+    if (isLocalAbsolutePath(raw)) {
+      const ticket = await issueHostMediaTicket({ local_path: raw });
+      const item: SavedAnnotationMedia = {
+        id: createMediaId(),
+        kind: ticket.kind,
+        sourceType: 'host-source',
+        name: addressEditor.name.trim() || ticket.name,
+        mimeType: ticket.mime_type,
+        rootId: ticket.root_id,
+        relativePath: ticket.relative_path,
+      };
+      appendMediaItems([item]);
+      const rt = getRuntime(item.id);
+      const ver = ++rt.version;
+      rt.url = ticket.url;
+      rt.isObjectUrl = false;
+      rt.status = 'ready';
+      rt.error = undefined;
+      startVideoPosterCapture(item, ticket.url, mediaGeneration, ver);
+      addressEditor.open = false;
+      return;
+    }
+
+    if (!isValidAnnotationMediaUrl(raw)) {
+      error.value = '地址格式无效：请输入 http(s)://、站内 / 路径，或已授权数据目录下的本机绝对路径';
+      return;
+    }
+    const kind = inferMediaKind(raw, addressEditor.kind);
+    const item: SavedAnnotationMedia = {
+      id: createMediaId(),
+      kind,
+      sourceType: 'url',
+      name: addressEditor.name.trim() || extractMediaName(raw, kind),
+      url: raw,
+    };
+    appendMediaItems([item]);
+    void resolveMediaRuntime(item);
+    addressEditor.open = false;
+  } catch (err) {
+    error.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    addressEditor.busy = false;
+  }
+}
+
+async function handleHostFilesPicked(files: PickedHostFile[]) {
+  hostPickerOpen.value = false;
+  if (!files.length) return;
+  error.value = '';
+  for (const f of files) {
+    const kind = inferMediaKind(f.name, 'image');
+    const item: SavedAnnotationMedia = {
+      id: createMediaId(),
+      kind,
+      sourceType: 'host-source',
+      name: f.name,
+      rootId: f.root_id,
+      relativePath: f.relative_path,
+    };
+    appendMediaItems([item]);
+    void resolveMediaRuntime(item);
+  }
+}
+
+function removeMediaItem(mediaIndex: number) {
+  const list = editing.value ? editing.value.media : draft.media;
+  const [removed] = list.splice(mediaIndex, 1);
+  if (!removed) return;
+  if (activeInlineVideoKey.value?.endsWith(`:${removed.id}`)) {
+    activeInlineVideoKey.value = null;
+  }
+  releaseMediaRuntime(removed.id);
+  if (editing.value) {
+    const cur = cardMediaIndex[editing.value.id] ?? 0;
+    if (cur >= list.length) cardMediaIndex[editing.value.id] = Math.max(0, list.length - 1);
+  }
+}
+
+function getCardMediaIndex(mark: AnnotationMark): number {
+  if (!mark.media.length) return 0;
+  const idx = cardMediaIndex[mark.id] ?? 0;
+  return Math.min(Math.max(0, idx), mark.media.length - 1);
+}
+
+function stepCardMedia(mark: AnnotationMark, delta: number) {
+  if (mark.media.length <= 1) return;
+  const next = (getCardMediaIndex(mark) + delta + mark.media.length) % mark.media.length;
+  cardMediaIndex[mark.id] = next;
+  if (activeInlineVideoKey.value?.startsWith(`${mark.id}:`)) {
+    activeInlineVideoKey.value = null;
+  }
+}
+
+function toggleInlineVideo(mark: AnnotationMark, media: SavedAnnotationMedia) {
+  const key = `${mark.id}:${media.id}`;
+  activeInlineVideoKey.value = activeInlineVideoKey.value === key ? null : key;
+}
+
+function openLightboxForMark(mark: AnnotationMark, mediaIdx: number, fromInlineVideo = false) {
+  let handoffTime = 0;
+  if (fromInlineVideo) {
+    const rawRef = inlineVideoRef.value;
+    const videoEl = Array.isArray(rawRef) ? rawRef.find((el): el is HTMLVideoElement => Boolean(el)) : rawRef;
+    if (videoEl && typeof videoEl.pause === 'function') {
+      if (Number.isFinite(videoEl.currentTime)) {
+        handoffTime = videoEl.currentTime;
+      }
+      videoEl.pause();
+    }
+  }
+  activeInlineVideoKey.value = null;
+  lightbox.fromDraft = false;
+  lightbox.markId = mark.id;
+  lightbox.index = Math.min(Math.max(0, mediaIdx), Math.max(0, mark.media.length - 1));
+  lightbox.initialTime = handoffTime;
+  lightbox.open = true;
+}
+
+function openLightboxForForm(mediaIdx: number) {
+  activeInlineVideoKey.value = null;
+  if (editing.value) {
+    openLightboxForMark(editing.value, mediaIdx, false);
+    return;
+  }
+  lightbox.fromDraft = true;
+  lightbox.markId = '';
+  lightbox.index = Math.min(Math.max(0, mediaIdx), Math.max(0, draft.media.length - 1));
+  lightbox.initialTime = 0;
+  lightbox.open = true;
+}
+
+const lightboxMark = computed(() => (lightbox.fromDraft ? undefined : marks.find((m) => m.id === lightbox.markId)));
+const lightboxEntries = computed<LightboxMediaEntry[]>(() => {
+  const list = lightbox.fromDraft ? draft.media : lightboxMark.value?.media ?? [];
+  return list.map((item) => {
+    const rt = mediaRuntime[item.id];
+    return {
+      item,
+      url: rt?.url,
+      posterUrl: rt?.posterUrl,
+      status: rt?.status ?? 'idle',
+      error: rt?.error,
+    };
+  });
+});
+
+function onMediaLoadError(item: SavedAnnotationMedia) {
+  const rt = getRuntime(item.id);
+  rt.status = 'error';
+  rt.error = item.kind === 'video' ? '视频无法加载或当前浏览器不支持该编码' : '图片加载失败，请检查地址或权限';
+}
+
+function sourceTypeLabel(sourceType: SavedAnnotationMedia['sourceType']): string {
+  if (sourceType === 'url') return '网络地址';
+  if (sourceType === 'host-source') return '本地目录';
+  return '本地文件';
+}
 
 function chooseModel(id: number) {
   const previous = marks.findIndex((mark) => mark.modelId === id);
@@ -243,14 +715,21 @@ function formatMarkCoords(mark: AnnotationMark): string {
 }
 
 function hasCardContent(mark: AnnotationMark): boolean {
-  return Boolean((mark.showTitle && mark.title.trim()) || mark.showCoords || (mark.showContent && mark.content.trim()));
+  return Boolean(
+    (mark.showTitle && mark.title.trim()) ||
+      mark.showCoords ||
+      (mark.showContent && mark.content.trim()) ||
+      (mark.showMedia && mark.media.length > 0),
+  );
 }
 
 function addPoint(point: XYZ, modelId: number) {
   targetId.value = modelId;
   const fromDraft = creating.value || !marks.length;
+  const movedMedia = fromDraft ? draft.media.map((m) => ({ ...m })) : [];
+  const newId = `ann-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
   marks.push({
-    id: `ann-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    id: newId,
     point: [...point] as XYZ,
     modelId,
     title: fromDraft ? draft.title.trim() : '',
@@ -258,36 +737,139 @@ function addPoint(point: XYZ, modelId: number) {
     showTitle: fromDraft ? draft.showTitle : true,
     showCoords: fromDraft ? draft.showCoords : false,
     showContent: fromDraft ? draft.showContent : false,
+    showMedia: fromDraft ? draft.showMedia : true,
+    visible: true,
     color: fromDraft ? draft.color : DEFAULT_COLOR,
+    media: movedMedia,
   });
-  if (fromDraft) resetDraft();
+  if (fromDraft) resetDraft(false);
   creating.value = false;
   index.value = marks.length - 1;
+  expandedId.value = newId;
+  handleActive.value = true;
+  emit('editor-open', true);
   if (!animation) updateScreen();
+  syncHandle();
 }
 
-function removeCurrentMark() {
-  if (!editing.value) return;
-  const i = index.value;
-  marks.splice(i, 1);
+function stopInlineVideoForMark(markId: string) {
+  if (!activeInlineVideoKey.value?.startsWith(`${markId}:`)) return;
+  const rawRef = inlineVideoRef.value;
+  const videoEl = Array.isArray(rawRef) ? rawRef.find((el): el is HTMLVideoElement => Boolean(el)) : rawRef;
+  if (videoEl && typeof videoEl.pause === 'function') videoEl.pause();
+  activeInlineVideoKey.value = null;
+}
+
+function setMarkVisible(markId: string, nextVisible: boolean) {
+  const mark = marks.find((m) => m.id === markId);
+  if (!mark || mark.visible === nextVisible) return;
+  mark.visible = nextVisible;
+  if (!nextVisible) {
+    mark.screen = undefined;
+    stopInlineVideoForMark(mark.id);
+    if (selected.value?.id === mark.id) {
+      handleActive.value = false;
+    }
+  } else if (!animation) {
+    updateScreen();
+  }
+  syncHandle();
+}
+
+function toggleAllVisible() {
+  const target = !allVisible.value;
+  for (const mark of marks) {
+    setMarkVisible(mark.id, target);
+  }
+}
+
+function removeMarkById(markId: string) {
+  const i = marks.findIndex((m) => m.id === markId);
+  if (i < 0) return;
+  const currentSelectedId = selected.value?.id;
+  const [removed] = marks.splice(i, 1);
+  if (removed) {
+    stopInlineVideoForMark(removed.id);
+    for (const m of removed.media) releaseMediaRuntime(m.id);
+    delete cardMediaIndex[removed.id];
+    if (expandedId.value === removed.id) {
+      expandedId.value = null;
+      emit('editor-open', false);
+    }
+    if (lightbox.open && lightbox.markId === removed.id) lightbox.open = false;
+  }
   if (!marks.length) {
     index.value = 0;
     handleActive.value = false;
-  } else {
+  } else if (currentSelectedId === markId) {
     index.value = Math.min(i, marks.length - 1);
+    handleActive.value = false;
+  } else if (currentSelectedId) {
+    const nextIdx = marks.findIndex((m) => m.id === currentSelectedId);
+    index.value = nextIdx >= 0 ? nextIdx : Math.min(index.value, marks.length - 1);
   }
   syncHandle();
+}
+
+function focusRowById(markId: string) {
+  const i = marks.findIndex((m) => m.id === markId);
+  if (i < 0) return;
+  setPicking(false);
+  creating.value = false;
+  index.value = i;
+  handleActive.value = marks[i].visible;
+  syncHandle();
+}
+
+function toggleEditById(markId: string) {
+  const i = marks.findIndex((m) => m.id === markId);
+  if (i < 0) return;
+  setPicking(false);
+  creating.value = false;
+  index.value = i;
+  if (expandedId.value === markId) {
+    finishEditForm();
+    return;
+  }
+  expandedId.value = markId;
+  handleActive.value = marks[i].visible;
+  emit('editor-open', true);
+  syncHandle();
+}
+
+function finishEditForm() {
+  if (editing.value && displayed.value) {
+    const changed = displayed.value.some((v, idx) => String(values.value[idx] ?? '').trim() !== String(v));
+    if (changed) {
+      const ok = apply();
+      if (!ok) return;
+    }
+  }
+  creating.value = false;
+  expandedId.value = null;
+  error.value = '';
+  emit('editor-open', false);
+}
+
+function markSummary(mark: AnnotationMark): string {
+  const parts: string[] = [];
+  if (mark.media.length) parts.push(`${mark.media.length} 个媒体`);
+  const m = props.models.find((item) => item.id === mark.modelId);
+  if (m?.name) parts.push(m.name);
+  return parts.join(' · ') || '标注点';
 }
 
 function startCreateByCoord() {
   setPicking(false);
   resetDraft();
+  expandedId.value = null;
   creating.value = true;
+  emit('editor-open', true);
 }
 
-function apply() {
+function apply(): boolean {
   setPicking(false);
-  if (!model.value) return;
+  if (!model.value) return false;
   const numbers = values.value.map((v) => (String(v).trim() ? Number(v) : NaN)) as XYZ;
   try {
     if (numbers.length !== 3 || !numbers.every(Number.isFinite)) throw Error('请填写三个有效坐标值');
@@ -305,8 +887,11 @@ function apply() {
     } else {
       addPoint(point, model.value.id);
     }
+    error.value = '';
+    return true;
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : String(cause);
+    return false;
   }
 }
 
@@ -320,26 +905,49 @@ function exportMarks(): AnnotationMarkData[] {
     showTitle: m.showTitle,
     showCoords: m.showCoords,
     showContent: m.showContent,
+    showMedia: m.showMedia,
+    visible: m.visible,
     color: m.color,
+    media: sanitizeAnnotationMedia(m.media) ?? [],
   }));
+}
+
+function exportMediaHandles(): { id: string; handle: PickedFileHandle; name: string }[] {
+  const handles: { id: string; handle: PickedFileHandle; name: string }[] = [];
+  for (const mark of marks) {
+    for (const m of mark.media) {
+      if (m.sourceType !== 'local-handle') continue;
+      const rt = mediaRuntime[m.id];
+      if (rt?.handle) {
+        handles.push({ id: m.id, handle: toRaw(rt.handle), name: m.name });
+      }
+    }
+  }
+  return handles;
 }
 
 function clearMarks() {
   setPicking(false);
   handleActive.value = false;
   creating.value = false;
+  expandedId.value = null;
+  emit('editor-open', false);
+  releaseAllMediaRuntime();
   marks.splice(0, marks.length);
   index.value = 0;
-  resetDraft();
+  resetDraft(false);
   syncHandle();
 }
 
-function restoreMarks(items: AnnotationMarkData[]) {
+function restoreMarks(items: AnnotationMarkData[], handles?: Map<string, PickedFileHandle>) {
   setPicking(false);
   handleActive.value = false;
   creating.value = false;
+  expandedId.value = null;
+  releaseAllMediaRuntime();
   marks.splice(0, marks.length);
   for (const item of items) {
+    const media = sanitizeAnnotationMedia(item.media) ?? [];
     marks.push({
       id: item.id || `ann-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       modelId: item.modelId,
@@ -349,8 +957,15 @@ function restoreMarks(items: AnnotationMarkData[]) {
       showTitle: item.showTitle !== false,
       showCoords: Boolean(item.showCoords),
       showContent: Boolean(item.showContent),
+      showMedia: item.showMedia !== false,
+      visible: item.visible !== false,
       color: item.color || DEFAULT_COLOR,
+      media,
     });
+    for (const m of media) {
+      const h = m.sourceType === 'local-handle' ? handles?.get(m.id) : undefined;
+      void resolveMediaRuntime(m, h);
+    }
   }
   index.value = 0;
   if (marks.length) {
@@ -360,7 +975,7 @@ function restoreMarks(items: AnnotationMarkData[]) {
   syncHandle();
 }
 
-defineExpose({ exportMarks, restoreMarks, clearMarks });
+defineExpose({ exportMarks, exportMediaHandles, restoreMarks, clearMarks });
 
 let start: PointerEvent | undefined;
 let dismissStart: PointerEvent | undefined;
@@ -463,11 +1078,20 @@ async function up(e: PointerEvent) {
 
 function updateScreen() {
   for (const mark of marks) {
+    if (!mark.visible) {
+      mark.screen = undefined;
+      stopInlineVideoForMark(mark.id);
+      continue;
+    }
     const engine = props.engine();
     const world = props.models.find((m) => m.id === mark.modelId)?.visible && engine?.annotationPosition(mark.modelId, mark.point);
     const s = world && engine?.annotationScreen(world);
-    if (!s) mark.screen = undefined;
-    else if (mark.screen?.x !== s.x || mark.screen?.y !== s.y) mark.screen = { x: s.x, y: s.y };
+    if (!s) {
+      mark.screen = undefined;
+      stopInlineVideoForMark(mark.id);
+    } else if (mark.screen?.x !== s.x || mark.screen?.y !== s.y) {
+      mark.screen = { x: s.x, y: s.y };
+    }
   }
   animation = requestAnimationFrame(updateScreen);
 }
@@ -476,7 +1100,7 @@ function selectMark(i: number) {
   setPicking(false);
   creating.value = false;
   index.value = i;
-  handleActive.value = true;
+  handleActive.value = Boolean(marks[i]?.visible);
   emit('select');
 }
 
@@ -484,7 +1108,7 @@ function syncHandle() {
   const engine = props.engine();
   if (!engine) return;
   const mark = props.active && handleActive.value && !picking.value && !creating.value ? selected.value : undefined;
-  const visible = mark && props.models.find((m) => m.id === mark.modelId)?.visible;
+  const visible = mark && mark.visible && props.models.find((m) => m.id === mark.modelId)?.visible;
   const world = mark && visible ? engine.annotationPosition(mark.modelId, mark.point) : undefined;
   if (!mark || !world) {
     engine.setAnnotationHandle(undefined);
@@ -502,6 +1126,8 @@ watch(
     handleActive,
     picking,
     creating,
+    () => selected.value?.id,
+    () => selected.value?.visible,
     () => selected.value?.modelId,
     () => selected.value?.point,
     () => props.models.map((m) => `${m.id}:${m.visible}`).join(','),
@@ -544,6 +1170,7 @@ onUnmounted(() => {
   setPicking(false);
   events.abort();
   cancelAnimationFrame(animation);
+  releaseAllMediaRuntime();
 });
 </script>
 
@@ -561,10 +1188,162 @@ onUnmounted(() => {
       <polyline points="0,0 26,-24 44,-24" fill="none" stroke="rgba(10,16,25,0.75)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" />
       <polyline class="leader-stroke" points="0,0 26,-24 44,-24" fill="none" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" />
     </svg>
-    <div v-if="hasCardContent(mark)" class="marker-card" role="button" tabindex="0" @click="selectMark(i)" @keydown.enter="selectMark(i)">
-      <div v-if="mark.showTitle && mark.title.trim()" class="marker-title">{{ mark.title }}</div>
-      <div v-if="mark.showCoords" class="marker-coords">{{ formatMarkCoords(mark) }}</div>
-      <div v-if="mark.showContent && mark.content.trim()" class="marker-content">{{ mark.content }}</div>
+    <div v-if="hasCardContent(mark)" class="marker-card" :class="{ 'has-media': mark.showMedia && mark.media.length > 0 }">
+      <div
+        v-if="(mark.showTitle && mark.title.trim()) || mark.showCoords || (mark.showContent && mark.content.trim())"
+        class="marker-card-text"
+        role="button"
+        tabindex="0"
+        @click="selectMark(i)"
+        @keydown.enter="selectMark(i)"
+      >
+        <div v-if="mark.showTitle && mark.title.trim()" class="marker-title">{{ mark.title }}</div>
+        <div v-if="mark.showCoords" class="marker-coords">{{ formatMarkCoords(mark) }}</div>
+        <div v-if="mark.showContent && mark.content.trim()" class="marker-content">{{ mark.content }}</div>
+      </div>
+
+      <div
+        v-if="mark.showMedia && mark.media.length > 0"
+        class="marker-media-box"
+        @pointerdown.stop
+        @wheel.stop
+        @click.stop
+      >
+        <template v-for="currentMedia in [mark.media[getCardMediaIndex(mark)]]" :key="currentMedia.id">
+          <div v-if="currentMedia.kind === 'image'" class="marker-media-frame">
+            <div v-if="mediaRuntime[currentMedia.id]?.status === 'ready' && mediaRuntime[currentMedia.id]?.url" class="marker-media-visual">
+              <img
+                :src="mediaRuntime[currentMedia.id].url"
+                :alt="currentMedia.name"
+                loading="lazy"
+                class="marker-media-img"
+                title="点击放大查看"
+                @click="openLightboxForMark(mark, getCardMediaIndex(mark))"
+                @error="onMediaLoadError(currentMedia)"
+              />
+              <button
+                type="button"
+                class="marker-expand-btn"
+                title="放大查看"
+                @click="openLightboxForMark(mark, getCardMediaIndex(mark))"
+              >
+                ⤢ 放大
+              </button>
+            </div>
+            <div v-else class="marker-media-state">
+              <span v-if="mediaRuntime[currentMedia.id]?.status === 'loading'">加载图片中…</span>
+              <template v-else-if="mediaRuntime[currentMedia.id]?.status === 'needs-permission'">
+                <span>需授权读取：{{ currentMedia.name }}</span>
+                <button type="button" class="media-mini-btn" @click="authorizeLocalMedia(currentMedia.id)">授权读取</button>
+              </template>
+              <template v-else>
+                <span>{{ mediaRuntime[currentMedia.id]?.error || '图片暂不可用' }}</span>
+                <button
+                  v-if="currentMedia.sourceType === 'local-handle'"
+                  type="button"
+                  class="media-mini-btn"
+                  @click="relinkLocalMedia(currentMedia)"
+                >
+                  重新定位
+                </button>
+              </template>
+            </div>
+          </div>
+
+          <div v-else class="marker-media-frame">
+            <template v-if="mediaRuntime[currentMedia.id]?.status === 'ready' && mediaRuntime[currentMedia.id]?.url">
+              <div v-if="activeInlineVideoKey === `${mark.id}:${currentMedia.id}`" class="marker-video-inline">
+                <video
+                  ref="inlineVideoRef"
+                  :src="mediaRuntime[currentMedia.id].url"
+                  :poster="mediaRuntime[currentMedia.id].posterUrl"
+                  controls
+                  autoplay
+                  playsinline
+                  preload="metadata"
+                  @error="onMediaLoadError(currentMedia)"
+                ></video>
+                <div class="marker-overlay-actions">
+                  <button
+                    type="button"
+                    class="marker-overlay-btn"
+                    title="放大全屏播放"
+                    @click="openLightboxForMark(mark, getCardMediaIndex(mark), true)"
+                  >
+                    ⤢ 放大
+                  </button>
+                  <button type="button" class="marker-overlay-btn" title="收起播放" @click="activeInlineVideoKey = null">收起</button>
+                </div>
+              </div>
+              <div v-else class="marker-video-poster">
+                <img
+                  v-if="mediaRuntime[currentMedia.id]?.posterUrl"
+                  :src="mediaRuntime[currentMedia.id].posterUrl"
+                  :alt="currentMedia.name"
+                  class="marker-media-img"
+                />
+                <video
+                  v-else
+                  :src="mediaRuntime[currentMedia.id].url + '#t=0.5'"
+                  muted
+                  playsinline
+                  preload="metadata"
+                  class="marker-media-img"
+                ></video>
+                <button
+                  type="button"
+                  class="marker-video-play-center"
+                  aria-label="在场景小视口播放视频"
+                  title="点击播放视频"
+                  @click="toggleInlineVideo(mark, currentMedia)"
+                >
+                  <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+                    <polygon points="4.5,2.5 13.5,8 4.5,13.5" fill="currentColor" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  class="marker-expand-btn"
+                  title="放大全屏播放"
+                  @click="openLightboxForMark(mark, getCardMediaIndex(mark))"
+                >
+                  ⤢ 放大
+                </button>
+                <div class="marker-video-overlay-foot">
+                  <span class="marker-video-name">{{ currentMedia.name }}</span>
+                  <span v-if="formatVideoDuration(mediaRuntime[currentMedia.id]?.duration)" class="marker-video-duration">
+                    {{ formatVideoDuration(mediaRuntime[currentMedia.id]?.duration) }}
+                  </span>
+                </div>
+              </div>
+            </template>
+            <div v-else class="marker-media-state">
+              <span v-if="mediaRuntime[currentMedia.id]?.status === 'loading'">加载视频中…</span>
+              <template v-else-if="mediaRuntime[currentMedia.id]?.status === 'needs-permission'">
+                <span>需授权读取：{{ currentMedia.name }}</span>
+                <button type="button" class="media-mini-btn" @click="authorizeLocalMedia(currentMedia.id)">授权读取</button>
+              </template>
+              <template v-else>
+                <span>{{ mediaRuntime[currentMedia.id]?.error || '视频暂不可用' }}</span>
+                <button
+                  v-if="currentMedia.sourceType === 'local-handle'"
+                  type="button"
+                  class="media-mini-btn"
+                  @click="relinkLocalMedia(currentMedia)"
+                >
+                  重新定位
+                </button>
+              </template>
+            </div>
+          </div>
+
+          <div v-if="mark.media.length > 1" class="marker-media-pager">
+            <button type="button" class="media-mini-btn" aria-label="上一项媒体" @click="stepCardMedia(mark, -1)">‹</button>
+            <span>{{ getCardMediaIndex(mark) + 1 }} / {{ mark.media.length }}</span>
+            <button type="button" class="media-mini-btn" aria-label="下一项媒体" @click="stepCardMedia(mark, 1)">›</button>
+          </div>
+        </template>
+      </div>
     </div>
     <button
       type="button"
@@ -577,36 +1356,92 @@ onUnmounted(() => {
       {{ i + 1 }}
     </button>
   </div>
-  <Teleport v-if="active" to="#annotation-fields">
-    <div class="annotation-form">
-      <label class="field">
-        目标模型
-        <select
-          aria-label="目标模型"
-          :value="model?.id"
-          @change="setPicking(false); chooseModel(Number(($event.target as HTMLSelectElement).value))"
-        >
-          <option v-for="m in models" :key="m.id" :value="m.id">{{ m.name }}</option>
-        </select>
-      </label>
-      <div class="annotation-actions">
-        <button class="apply-origin" type="button" :disabled="!models.length" :aria-pressed="picking" @click="setPicking(!picking)">
-          {{ picking ? '取消拾取' : '拾取位置' }}
+  <Teleport v-if="active" :to="teleportTarget || '#annotation-manager-slot'">
+    <div class="annotation-manager">
+      <div class="ann-mgr-ctrl">
+        <button class="ann-act primary" type="button" :disabled="!models.length" :aria-pressed="picking" @click="setPicking(!picking)">
+          {{ picking ? '取消拾取' : '+ 拾取新建' }}
         </button>
-        <button v-if="selected && !creating" class="apply-origin" type="button" @click="startCreateByCoord">按坐标新建</button>
-        <button v-if="creating && selected" class="cancel-origin" type="button" @click="setPicking(false); creating = false">返回当前</button>
+        <button class="ann-act" type="button" :disabled="!models.length" :aria-pressed="creating" @click="creating ? finishEditForm() : startCreateByCoord()">
+          {{ creating ? '取消新建' : '+ 坐标新建' }}
+        </button>
       </div>
-      <p v-if="picking" role="status">请单击高斯模型上要标注的位置。</p>
+      <p v-if="picking" role="status" class="ann-status-tip">请单击高斯模型上要标注的位置。</p>
 
-      <div v-if="editing" class="annotation-selector">
-        <label class="field">
-          当前标注
-          <select v-model.number="index" aria-label="当前标注">
-            <option v-for="(m, i) in marks" :key="m.id" :value="i">{{ i + 1 }}. {{ m.title.trim() || '标注 ' + (i + 1) }}</option>
+      <div class="ann-mgr-subhead">
+        <span>已绘标注 ({{ marks.length }})</span>
+        <div v-if="marks.length" class="ann-mgr-head-acts">
+          <button type="button" @click="toggleAllVisible">{{ allVisible ? '全隐' : '全显' }}</button>
+          <button type="button" @click="clearMarks">清空</button>
+        </div>
+      </div>
+
+      <div v-if="!marks.length && !creating" class="ann-mgr-empty">
+        {{ models.length ? '暂无标注，点击上方「+ 拾取新建」或「+ 坐标新建」添加' : '请先加载模型后再添加标注' }}
+      </div>
+
+      <div v-else-if="marks.length" class="ann-mgr-list">
+        <div
+          v-for="(m, i) in marks"
+          :key="m.id"
+          class="ann-mgr-row"
+          :class="{
+            active: !creating && selected?.id === m.id,
+            editing: !creating && expandedId === m.id,
+            hidden: !m.visible,
+          }"
+          @click="focusRowById(m.id)"
+        >
+          <button
+            type="button"
+            class="ann-eye"
+            :aria-label="`${m.visible ? '隐藏' : '显示'}标注 ${m.title.trim() || '标注 ' + (i + 1)}`"
+            :aria-pressed="m.visible"
+            :title="m.visible ? '隐藏该标注' : '显示该标注'"
+            @click.stop="setMarkVisible(m.id, !m.visible)"
+          >
+            {{ m.visible ? '●' : '○' }}
+          </button>
+          <span class="ann-dot" :style="{ background: m.color }">{{ i + 1 }}</span>
+          <div class="ann-row-info">
+            <span class="ann-row-name" :title="m.title.trim() || '标注 ' + (i + 1)">
+              {{ m.title.trim() || '标注 ' + (i + 1) }}
+            </span>
+            <small class="ann-row-meta">{{ markSummary(m) }}</small>
+          </div>
+          <div class="ann-row-acts">
+            <button
+              type="button"
+              :class="{ active: !creating && expandedId === m.id }"
+              :aria-expanded="!creating && expandedId === m.id"
+              @click.stop="toggleEditById(m.id)"
+            >
+              {{ !creating && expandedId === m.id ? '完成' : '编辑' }}
+            </button>
+            <button type="button" aria-label="删除标注" title="删除标注" @click.stop="removeMarkById(m.id)">×</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </Teleport>
+
+  <Teleport v-if="editorOpen && showEditor" :to="editorTarget || '#annotation-editor-slot'">
+    <div class="annotation-form">
+      <div class="ann-editor-head">
+        <strong>{{ creating ? '新建标注' : `编辑：${editing?.title.trim() || '标注 ' + (marks.findIndex((x) => x.id === editing?.id) + 1)}` }}</strong>
+        <button type="button" class="media-mini-btn" @click="finishEditForm">完成</button>
+      </div>
+
+      <label class="field">
+          目标模型
+          <select
+            aria-label="目标模型"
+            :value="model?.id"
+            @change="setPicking(false); chooseModel(Number(($event.target as HTMLSelectElement).value))"
+          >
+            <option v-for="m in models" :key="m.id" :value="m.id">{{ m.name }}</option>
           </select>
         </label>
-        <button type="button" class="delete-mark" title="删除当前标注" @click="removeCurrentMark">删除</button>
-      </div>
 
       <template v-if="model">
         <label class="field">
@@ -623,6 +1458,7 @@ onUnmounted(() => {
             <label><input v-model="formShowTitle" type="checkbox" />标题</label>
             <label><input v-model="formShowCoords" type="checkbox" />坐标</label>
             <label><input v-model="formShowContent" type="checkbox" />内容</label>
+            <label><input v-model="formShowMedia" type="checkbox" />媒体</label>
           </div>
         </div>
         <div class="color-picker">
@@ -639,6 +1475,86 @@ onUnmounted(() => {
               :aria-pressed="formColor === c"
               @click="formColor = c"
             ></button>
+          </div>
+        </div>
+
+        <div class="media-section">
+          <div class="media-header">
+            <span class="option-label">附加媒体（{{ formMedia.length }}）</span>
+          </div>
+          <div class="media-add-actions">
+            <button type="button" class="media-add-btn" @click="attachLocalMedia('image')">附加图片</button>
+            <button type="button" class="media-add-btn" @click="attachLocalMedia('video')">附加视频</button>
+            <button type="button" class="media-add-btn" @click="openAddressEditor('image')">粘贴地址</button>
+            <button type="button" class="media-add-btn" @click="hostPickerOpen = true">本地目录</button>
+          </div>
+
+          <div v-if="addressEditor.open" class="media-address-form">
+            <div class="media-address-row">
+              <select v-model="addressEditor.kind" aria-label="媒体类型">
+                <option value="image">图片</option>
+                <option value="video">视频</option>
+              </select>
+              <input
+                v-model="addressEditor.value"
+                type="text"
+                placeholder="输入 http(s):// 地址或本机路径（如 E:\...\a.mp4）"
+                @keydown.enter.prevent="submitAddressMedia"
+              />
+            </div>
+            <div class="media-address-row">
+              <input v-model="addressEditor.name" type="text" placeholder="可选：显示名称" />
+              <button type="button" class="apply-origin" :disabled="addressEditor.busy" @click="submitAddressMedia">
+                {{ addressEditor.busy ? '校验中…' : '添加' }}
+              </button>
+              <button type="button" class="cancel-origin" @click="addressEditor.open = false">取消</button>
+            </div>
+          </div>
+
+          <div v-if="formMedia.length" class="media-list">
+            <div v-for="(item, idx) in formMedia" :key="item.id" class="media-item">
+              <div class="media-thumb" @click="openLightboxForForm(idx)">
+                <img
+                  v-if="item.kind === 'image' && mediaRuntime[item.id]?.url"
+                  :src="mediaRuntime[item.id].url"
+                  :alt="item.name"
+                />
+                <template v-else-if="item.kind === 'video' && mediaRuntime[item.id]?.posterUrl">
+                  <img :src="mediaRuntime[item.id].posterUrl" :alt="item.name" />
+                  <span class="media-thumb-play">▶</span>
+                </template>
+                <span v-else>{{ item.kind === 'video' ? '▶' : '🖼' }}</span>
+              </div>
+              <div class="media-info">
+                <strong :title="item.name">{{ item.name }}</strong>
+                <small>
+                  {{ item.kind === 'video' ? '视频' : '图片' }} · {{ sourceTypeLabel(item.sourceType) }}
+                  <template v-if="mediaRuntime[item.id]?.status === 'needs-permission'"> · 需授权</template>
+                  <template v-else-if="mediaRuntime[item.id]?.status === 'missing'"> · 未定位</template>
+                  <template v-else-if="mediaRuntime[item.id]?.status === 'error'"> · 加载失败</template>
+                </small>
+              </div>
+              <div class="media-item-ops">
+                <button
+                  v-if="mediaRuntime[item.id]?.status === 'needs-permission'"
+                  type="button"
+                  class="media-mini-btn"
+                  @click="authorizeLocalMedia(item.id)"
+                >
+                  授权
+                </button>
+                <button
+                  v-else-if="item.sourceType === 'local-handle' && mediaRuntime[item.id]?.status === 'missing'"
+                  type="button"
+                  class="media-mini-btn"
+                  @click="relinkLocalMedia(item)"
+                >
+                  定位
+                </button>
+                <button v-else type="button" class="media-mini-btn" @click="openLightboxForForm(idx)">预览</button>
+                <button type="button" class="media-mini-btn danger" title="移除附件" @click="removeMediaItem(idx)">删</button>
+              </div>
+            </div>
           </div>
         </div>
       </template>
@@ -674,6 +1590,27 @@ onUnmounted(() => {
       <p v-if="error" role="status" class="annotation-error">{{ error }}</p>
     </div>
   </Teleport>
+
+  <HostSourcePickerModal
+    :open="hostPickerOpen"
+    title="从本地目录选择标注图片 / 视频"
+    :ext="HOST_MEDIA_EXT_FILTER"
+    @close="hostPickerOpen = false"
+    @confirm="handleHostFilesPicked"
+  />
+
+  <AnnotationMediaLightbox
+    :open="lightbox.open"
+    :title="lightbox.fromDraft ? draft.title : lightboxMark?.title"
+    :coords="lightboxMark ? formatMarkCoords(lightboxMark) : undefined"
+    :content="lightbox.fromDraft ? draft.content : lightboxMark?.content"
+    :entries="lightboxEntries"
+    :index="lightbox.index"
+    :initial-time="lightbox.initialTime"
+    @update:index="lightbox.index = $event"
+    @authorize="authorizeLocalMedia"
+    @close="lightbox.open = false"
+  />
 </template>
 
 <style scoped>
@@ -731,7 +1668,6 @@ onUnmounted(() => {
   top: -24px;
   transform: translateY(-50%);
   pointer-events: auto;
-  cursor: pointer;
   width: max-content;
   max-width: 260px;
   padding: 5px 9px;
@@ -741,9 +1677,223 @@ onUnmounted(() => {
   box-shadow: 0 4px 14px rgba(0, 0, 0, 0.52);
   color: #f1f5f9;
   display: grid;
-  gap: 2px;
+  gap: 5px;
   text-align: left;
   backdrop-filter: blur(6px);
+}
+.marker-card.has-media {
+  width: 268px;
+  max-width: 280px;
+  padding: 6px;
+  gap: 6px;
+}
+.marker-card-text {
+  cursor: pointer;
+  display: grid;
+  gap: 2px;
+}
+.marker-card.has-media .marker-card-text {
+  padding: 6px 8px;
+  border-radius: 4px;
+  background: linear-gradient(135deg, rgba(25, 45, 70, 0.95), rgba(18, 33, 52, 0.92));
+  border: 1px solid rgba(125, 211, 252, 0.22);
+  border-left: 3px solid var(--mark-color, #057894);
+}
+.marker-card.has-media .marker-card-text:hover {
+  background: linear-gradient(135deg, rgba(30, 54, 84, 0.96), rgba(22, 40, 64, 0.94));
+  border-color: rgba(101, 238, 255, 0.42);
+}
+.marker-media-box {
+  display: grid;
+  gap: 4px;
+}
+.marker-media-frame {
+  border-radius: 4px;
+  overflow: hidden;
+  background: #070b12;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+}
+.marker-media-visual {
+  position: relative;
+  width: 100%;
+  height: 144px;
+  background: #070b12;
+}
+.marker-media-img {
+  display: block;
+  width: 100%;
+  height: 144px;
+  object-fit: cover;
+  cursor: zoom-in;
+}
+.marker-video-poster {
+  position: relative;
+  width: 100%;
+  height: 144px;
+  background: linear-gradient(160deg, rgba(14, 116, 144, 0.28), rgba(7, 11, 18, 0.96));
+  overflow: hidden;
+}
+.marker-video-poster .marker-media-img {
+  cursor: default;
+}
+.marker-video-play-center {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.9);
+  background: rgba(5, 120, 148, 0.78);
+  color: #ffffff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.55);
+  transition: transform 0.14s ease, background 0.14s ease;
+}
+.marker-video-play-center svg {
+  display: block;
+}
+.marker-video-play-center:hover {
+  transform: translate(-50%, -50%) scale(1.08);
+  background: rgba(8, 145, 178, 0.95);
+}
+.marker-expand-btn {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  background: rgba(10, 16, 28, 0.74);
+  border: 1px solid rgba(148, 163, 184, 0.42);
+  color: #f1f5f9;
+  border-radius: 4px;
+  padding: 2px 7px;
+  font-size: 11px;
+  line-height: 1.4;
+  cursor: pointer;
+  backdrop-filter: blur(4px);
+}
+.marker-expand-btn:hover {
+  border-color: #65eeff;
+  background: rgba(5, 120, 148, 0.85);
+  color: #ffffff;
+}
+.marker-overlay-actions {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.marker-overlay-btn {
+  background: rgba(10, 16, 28, 0.74) !important;
+  border: 1px solid rgba(148, 163, 184, 0.42) !important;
+  color: #f1f5f9 !important;
+  border-radius: 4px !important;
+  padding: 2px 7px !important;
+  font-size: 11px !important;
+  line-height: 1.4 !important;
+  min-height: 22px !important;
+  cursor: pointer;
+  backdrop-filter: blur(4px);
+}
+.marker-overlay-btn:hover {
+  border-color: #65eeff !important;
+  background: rgba(5, 120, 148, 0.85) !important;
+  color: #ffffff !important;
+}
+.marker-video-overlay-foot {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 14px 7px 5px;
+  background: linear-gradient(to top, rgba(6, 10, 18, 0.88), rgba(6, 10, 18, 0));
+  pointer-events: none;
+}
+.marker-video-duration {
+  flex-shrink: 0;
+  font-size: 10px;
+  color: #e2e8f0;
+  background: rgba(15, 23, 36, 0.82);
+  border-radius: 3px;
+  padding: 1px 5px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.marker-video-inline {
+  position: relative;
+  width: 100%;
+  height: 144px;
+  background: #000;
+}
+.marker-video-inline video {
+  display: block;
+  width: 100%;
+  height: 144px;
+  background: #000;
+}
+.marker-video-bar {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  box-sizing: border-box;
+  background: rgba(10, 16, 28, 0.85);
+}
+.marker-video-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  color: #cbd5e1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.marker-media-state {
+  padding: 10px 8px;
+  display: grid;
+  gap: 6px;
+  justify-items: center;
+  text-align: center;
+  font-size: 11px;
+  color: #cbd5e1;
+}
+.marker-media-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: #94a3b8;
+}
+.media-mini-btn {
+  background: rgba(30, 41, 59, 0.9) !important;
+  border: 1px solid rgba(148, 163, 184, 0.35) !important;
+  color: #e2e8f0 !important;
+  border-radius: 4px !important;
+  padding: 2px 7px !important;
+  font-size: 11px !important;
+  line-height: 1.4 !important;
+  min-height: 22px !important;
+  cursor: pointer;
+}
+.media-mini-btn:hover {
+  border-color: #65eeff !important;
+  color: #ffffff !important;
+}
+.media-mini-btn.danger {
+  background: rgba(220, 38, 38, 0.14) !important;
+  border-color: rgba(248, 113, 113, 0.4) !important;
+  color: #fca5a5 !important;
 }
 .marker.active .marker-card {
   border-color: #65eeff;
@@ -877,6 +2027,117 @@ onUnmounted(() => {
   color: #fca5a5;
   font-size: 12px;
 }
+.media-section {
+  display: grid;
+  gap: 7px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.media-add-actions {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.media-add-btn {
+  background: rgba(30, 41, 59, 0.78) !important;
+  border: 1px solid rgba(148, 163, 184, 0.35) !important;
+  color: #e2e8f0 !important;
+  border-radius: 4px !important;
+  padding: 5px 8px !important;
+  font-size: 12px !important;
+  min-height: 28px !important;
+  cursor: pointer;
+}
+.media-add-btn:hover {
+  border-color: #65eeff !important;
+  background: rgba(14, 116, 144, 0.35) !important;
+  color: #ffffff !important;
+}
+.media-address-form {
+  display: grid;
+  gap: 6px;
+  padding: 7px;
+  border-radius: 5px;
+  background: rgba(13, 20, 32, 0.85);
+  border: 1px solid var(--line);
+}
+.media-address-row {
+  display: flex;
+  gap: 5px;
+  align-items: center;
+}
+.media-address-row input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 7px;
+  font-size: 12px;
+}
+.media-address-row select {
+  width: 64px;
+  padding: 4px 4px;
+  font-size: 12px;
+}
+.media-list {
+  display: grid;
+  gap: 5px;
+}
+.media-item {
+  display: grid;
+  grid-template-columns: 36px minmax(0, 1fr) auto;
+  gap: 7px;
+  align-items: center;
+  padding: 4px 6px;
+  border-radius: 5px;
+  background: rgba(15, 23, 36, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+}
+.media-thumb {
+  position: relative;
+  width: 36px;
+  height: 30px;
+  border-radius: 4px;
+  overflow: hidden;
+  background: #070b12;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  font-size: 13px;
+  color: #7dd3fc;
+}
+.media-thumb-play {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: rgba(7, 11, 18, 0.35);
+  color: #ffffff;
+  font-size: 11px;
+}
+.media-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.media-info {
+  min-width: 0;
+  display: grid;
+  gap: 1px;
+}
+.media-info strong {
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.media-info small {
+  font-size: 11px;
+  color: var(--muted);
+}
+.media-item-ops {
+  display: flex;
+  gap: 4px;
+}
 .annotation-hit {
   position: absolute;
   pointer-events: none;
@@ -896,5 +2157,223 @@ onUnmounted(() => {
   border-radius: 50%;
   background: white;
   box-shadow: 0 0 0 1px #143040;
+}
+.annotation-manager {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+.ann-mgr-ctrl {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.ann-act {
+  background: rgba(30, 41, 59, 0.82);
+  border: 1px solid rgba(148, 163, 184, 0.32);
+  color: #e2e8f0;
+  border-radius: 5px;
+  padding: 5px 8px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.ann-act.primary {
+  background: rgba(5, 120, 148, 0.55);
+  border-color: rgba(56, 189, 248, 0.5);
+  color: #ffffff;
+}
+.ann-act[aria-pressed='true'],
+.ann-act:hover:not(:disabled) {
+  border-color: #65eeff;
+  color: #ffffff;
+}
+.ann-act:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.ann-status-tip {
+  margin: 0;
+  font-size: 12px;
+  color: #7dd3fc;
+}
+.ann-mgr-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: #94a3b8;
+}
+.ann-mgr-head-acts {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.ann-mgr-head-acts button {
+  background: rgba(30, 41, 59, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 4px;
+  color: #cbd5e1;
+  font-size: 11px;
+  padding: 2px 7px;
+  cursor: pointer;
+}
+.ann-mgr-head-acts button:hover {
+  border-color: #65eeff;
+  color: #ffffff;
+}
+.ann-mgr-empty {
+  padding: 12px 8px;
+  border-radius: 5px;
+  background: rgba(15, 23, 36, 0.55);
+  border: 1px dashed rgba(148, 163, 184, 0.24);
+  font-size: 12px;
+  color: #94a3b8;
+  text-align: center;
+}
+.ann-mgr-list {
+  display: grid;
+  gap: 5px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.ann-mgr-row {
+  display: grid;
+  grid-template-columns: auto auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 5px;
+  background: rgba(20, 30, 46, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.2);
+  cursor: pointer;
+}
+.ann-mgr-row:hover {
+  border-color: rgba(101, 238, 255, 0.35);
+}
+.ann-mgr-row.active {
+  border-color: rgba(101, 238, 255, 0.55);
+  background: rgba(14, 116, 144, 0.22);
+}
+.ann-mgr-row.editing {
+  border-color: #65eeff;
+  box-shadow: 0 0 0 1px rgba(101, 238, 255, 0.25);
+}
+.ann-mgr-row.hidden {
+  opacity: 0.55;
+}
+.ann-eye {
+  background: transparent;
+  border: none;
+  color: #7dd3fc;
+  font-size: 12px;
+  padding: 0 2px;
+  cursor: pointer;
+}
+.ann-dot {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 999px;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  display: grid;
+  place-items: center;
+}
+.ann-row-info {
+  min-width: 0;
+  display: grid;
+  gap: 1px;
+}
+.ann-row-name {
+  font-size: 12px;
+  font-weight: 500;
+  color: #f1f5f9;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ann-row-meta {
+  font-size: 11px;
+  color: #94a3b8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ann-row-acts {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.ann-row-acts button {
+  background: rgba(30, 41, 59, 0.86);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  border-radius: 4px;
+  color: #e2e8f0;
+  font-size: 11px;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+.ann-row-acts button.active,
+.ann-row-acts button:hover {
+  border-color: #65eeff;
+  color: #ffffff;
+}
+.ann-editor-drawer {
+  padding-top: 8px;
+  border-top: 1px solid rgba(148, 163, 184, 0.24);
+}
+.ann-editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 12px;
+  color: #e2e8f0;
+}
+.ann-editor-head strong {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.annotation-form .field {
+  display: grid;
+  grid-template-columns: 62px minmax(0, 1fr);
+  gap: 6px;
+  align-items: center;
+  font-size: 12px;
+  color: #cbd5e1;
+}
+.annotation-form input,
+.annotation-form select {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 4px 7px;
+  border-radius: 4px;
+  border: 1px solid rgba(148, 163, 184, 0.3);
+  background: #0d1420;
+  color: #f1f5f9;
+  font-size: 12px;
+}
+.annotation-form .apply-origin,
+.annotation-form .cancel-origin {
+  padding: 5px 10px;
+  border-radius: 4px;
+  font-size: 12px;
+  cursor: pointer;
+}
+.annotation-form .apply-origin {
+  background: rgba(5, 120, 148, 0.65);
+  border: 1px solid rgba(56, 189, 248, 0.5);
+  color: #ffffff;
+}
+.annotation-form .cancel-origin {
+  background: rgba(30, 41, 59, 0.78);
+  border: 1px solid rgba(148, 163, 184, 0.32);
+  color: #cbd5e1;
 }
 </style>

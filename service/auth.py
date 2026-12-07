@@ -83,7 +83,14 @@ class ApiKeyAuthMiddleware:
         self.authenticator = authenticator
 
     async def __call__(self, scope, receive, send) -> None:
-        if scope["type"] != "http" or not scope.get("path", "").startswith("/api/v2"):
+        path = scope.get("path", "")
+        method = scope.get("method", "").upper()
+        if (
+            scope["type"] != "http"
+            or not path.startswith("/api/v2")
+            or method == "OPTIONS"
+            or (method in {"GET", "HEAD"} and path.startswith("/api/v2/sources/media/"))
+        ):
             await self.app(scope, receive, send)
             return
         headers = {key.lower(): value for key, value in scope.get("headers", [])}

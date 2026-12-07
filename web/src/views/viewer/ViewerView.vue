@@ -52,9 +52,12 @@ import {
   attachStoredHandles,
   deleteSceneRecord,
   downloadSceneConfig,
+  getAnnotationMediaHandles,
   listSavedScenes,
   parseSceneConfig,
+  sanitizeAnnotationMedia,
   sanitizeVectorDataForSave,
+  saveAnnotationMediaHandles,
   saveSceneRecord,
   type SavedAnnotationRecord,
   type SavedLayerRecord,
@@ -644,7 +647,7 @@ async function pickPart(event:PointerEvent){
     }
     return;
   }
-  if (semanticLayer.value && semanticVisible.value && panel.value !== 'annotations' && !transformOpen.value && !editingSemanticSubVolume.value) {
+  if (semanticLayer.value && semanticVisible.value && managerTab.value !== 'annotations' && !transformOpen.value && !editingSemanticSubVolume.value) {
     const picked = viewer?.pickSemanticTarget(event.clientX, event.clientY);
     if (picked) {
       semanticExpanded.value = true;
@@ -658,7 +661,7 @@ async function pickPart(event:PointerEvent){
       return;
     }
   }
-  if(!props.gimMode || panel.value==='annotations'||transformOpen.value)return;
+  if(!props.gimMode || managerTab.value==='annotations'||transformOpen.value)return;
   try{
     const hit=await viewer?.pickGim(event.clientX,event.clientY);
     if(hit){selectLayer(hit.id);choosePart(hit.part);}
@@ -1786,6 +1789,9 @@ const annotationsRef = ref<InstanceType<typeof CoordinateAnnotations>>();
 const measurementsRef = ref<InstanceType<typeof SceneMeasurements>>();
 const measureMenu = ref<HTMLDetailsElement>();
 const qualityRulerWrap = ref<HTMLElement>();
+type ManagerTab = 'annotations' | 'measurements';
+const managerTab = ref<ManagerTab | null>(null);
+const annotationCount = ref(0);
 const measureMode = ref<MeasurementToolMode | null>(null);
 const measureCount = ref(0);
 const measureHint = ref('');
@@ -1820,9 +1826,30 @@ function handleOutsideMenuPointerDown(event: PointerEvent) {
   }
 }
 function stopMeasureTool() {
+  measurementsRef.value?.exitInteraction();
   if (!measureMode.value) return;
   measureMode.value = null;
   updateTool();
+}
+function openManagerTab(tab: ManagerTab) {
+  if (tab === 'annotations') {
+    stopMeasureTool();
+  } else if (panel.value === 'annotation') {
+    panel.value = undefined;
+  }
+  managerTab.value = tab;
+}
+function toggleManagerTab(tab: ManagerTab) {
+  if (managerTab.value === tab) {
+    closeManagerPanel();
+    return;
+  }
+  openManagerTab(tab);
+}
+function closeManagerPanel() {
+  stopMeasureTool();
+  managerTab.value = null;
+  if (panel.value === 'annotation') panel.value = undefined;
 }
 function selectMeasureMode(mode: MeasurementToolMode) {
   if (measureMenu.value) measureMenu.value.open = false;
@@ -1834,9 +1861,9 @@ function selectMeasureMode(mode: MeasurementToolMode) {
   stopClipBoxPick();
   if (semanticDraw.active) cancelSemanticSubDraw();
   if (semanticSubEditing.value) semanticSubEditing.value = false;
-  if (panel.value === 'annotations') panel.value = undefined;
   transformOpen.value = false;
   measureMode.value = mode;
+  managerTab.value = 'measurements';
   updateTool();
   canvas.value?.focus();
 }
@@ -1895,11 +1922,11 @@ const layers = reactive<
 >([]);
 const selectedId = ref(0);
 const layersOpen = ref(true);
-type Panel = 'properties' | 'clip' | 'settings' | 'map' | 'vector' | 'annotations';
+type Panel = 'properties' | 'clip' | 'settings' | 'map' | 'vector' | 'annotation';
 const panel = ref<Panel>();
 function togglePanel(next: Panel) {
   const targetPanel = panel.value === next ? undefined : next;
-  if (targetPanel === 'annotations' || targetPanel === 'clip') stopMeasureTool();
+  if (targetPanel === 'clip') stopMeasureTool();
   panel.value = targetPanel;
 }
 function selectLayer(id: number) {
@@ -3071,6 +3098,7 @@ function normalizeSectionsForSave(sections: ViewerSection[]): ViewerSection[] {
   for (const s of sections) if (s.id >= seq) seq = s.id + 1;
   return clonePlain(sections).map((s) => (s.id > 0 ? s : { ...s, id: seq++ }));
 }
+let pendingUnboundAnnotations: SavedAnnotationRecord[] = [];
 function buildCurrentSceneRecord(name: string): SavedSceneRecord {
   const readyLayers = layers.filter((l) => !l.loading);
   const layerIdToIndex = new Map<number, number>();
@@ -3081,6 +3109,7 @@ function buildCurrentSceneRecord(name: string): SavedSceneRecord {
     const kind = l.source?.kind ?? (l.gim ? 'gim' : 'file');
     const fileName = l.source?.fileName || l.name;
     return {
+      layerId: `layer-${idx + 1}`,
       kind,
       name: l.name,
       fileName,
@@ -3104,12 +3133,14 @@ function buildCurrentSceneRecord(name: string): SavedSceneRecord {
       handle: l.source?.handle ? (toRaw(l.source.handle) as PickedHandle) : undefined,
     };
   });
-  const savedAnnotations: SavedAnnotationRecord[] = (annotationsRef.value?.exportMarks() ?? []).flatMap((m) => {
+  const activeAnnotations: SavedAnnotationRecord[] = (annotationsRef.value?.exportMarks() ?? []).flatMap((m) => {
     const layerIndex = layerIdToIndex.get(m.modelId);
     if (layerIndex === undefined) return [];
+    const media = sanitizeAnnotationMedia(m.media);
     return [
       {
         id: m.id,
+        layerId: cleanLayers[layerIndex]?.layerId,
         layerIndex,
         layerName: layerIdToName.get(m.modelId),
         point: [...m.point] as [number, number, number],
@@ -3118,10 +3149,18 @@ function buildCurrentSceneRecord(name: string): SavedSceneRecord {
         showTitle: m.showTitle,
         showCoords: m.showCoords,
         showContent: m.showContent,
+        showMedia: m.showMedia,
+        visible: m.visible,
         color: m.color,
+        ...(media ? { media } : {}),
       },
     ];
   });
+  const activeIds = new Set(activeAnnotations.map((a) => a.id));
+  const preservedUnbound = pendingUnboundAnnotations
+    .filter((a) => !activeIds.has(a.id))
+    .map((a) => clonePlain(a));
+  const savedAnnotations: SavedAnnotationRecord[] = [...activeAnnotations, ...preservedUnbound];
   const savedVectors: SavedVectorRecord[] = vectors.map((v) => ({
     name: v.name,
     format: v.format,
@@ -3211,6 +3250,14 @@ async function confirmSaveScene(alsoExport: boolean) {
   try {
     const record = buildCurrentSceneRecord(saveDialog.name);
     activeSceneId.value = record.id;
+    const mediaHandles = annotationsRef.value?.exportMediaHandles() ?? [];
+    if (mediaHandles.length) {
+      try {
+        await saveAnnotationMediaHandles(mediaHandles);
+      } catch (handleErr) {
+        console.warn('保存标注媒体文件句柄失败：', handleErr);
+      }
+    }
     try {
       recentScenes.value = await saveSceneRecord(record);
     } catch {
@@ -3499,12 +3546,23 @@ async function loadSceneWithItems(record: SavedSceneRecord, items: PendingLayerL
       }
     }
   }
+  pendingUnboundAnnotations = [];
   if (record.annotations?.length) {
+    const stableIdToLayerId = new Map<string, number>();
+    record.layers.forEach((l, idx) => {
+      const loadedId = indexToLayerId.get(idx);
+      if (l.layerId && loadedId !== undefined) stableIdToLayerId.set(l.layerId, loadedId);
+    });
+    const unbound: SavedAnnotationRecord[] = [];
     const restored: AnnotationMarkData[] = record.annotations.flatMap((ann) => {
       const modelId =
+        (ann.layerId ? stableIdToLayerId.get(ann.layerId) : undefined) ??
         indexToLayerId.get(ann.layerIndex) ??
         (ann.layerName ? nameToLayerId.get(ann.layerName) : undefined);
-      if (modelId === undefined) return [];
+      if (modelId === undefined) {
+        unbound.push(clonePlain(ann));
+        return [];
+      }
       return [
         {
           id: ann.id,
@@ -3515,11 +3573,21 @@ async function loadSceneWithItems(record: SavedSceneRecord, items: PendingLayerL
           showTitle: ann.showTitle,
           showCoords: ann.showCoords,
           showContent: ann.showContent,
+          showMedia: ann.showMedia !== false,
+          visible: ann.visible !== false,
           color: ann.color || '#057894',
+          media: sanitizeAnnotationMedia(ann.media) ?? [],
         },
       ];
     });
-    if (restored.length) annotationsRef.value?.restoreMarks(restored);
+    pendingUnboundAnnotations = unbound;
+    if (restored.length) {
+      const localHandleIds = restored.flatMap((m) =>
+        m.media.filter((item) => item.sourceType === 'local-handle').map((item) => item.id),
+      );
+      const mediaHandles = localHandleIds.length ? await getAnnotationMediaHandles(localHandleIds) : undefined;
+      annotationsRef.value?.restoreMarks(restored, mediaHandles);
+    }
   }
   if (record.settings) {
     if (record.settings.gaussianToneMapping !== undefined) {
@@ -3765,7 +3833,7 @@ onUnmounted(() => {
         <button title="回中" @click="viewer?.fit()"><ViewerIcon name="center" />回中</button>
         <label class="projection"><ViewerIcon name="cube" /><select aria-label="视图" v-model="projectionMode"><option value="perspective">透视</option><option value="ortho">轴测</option></select></label>
         <i class="divider" aria-hidden="true" />
-        <button :aria-expanded="panel === 'annotations'" @click="togglePanel('annotations')">标注</button>
+        <button :aria-expanded="managerTab === 'annotations'" @click="toggleManagerTab('annotations')">标注</button>
         <details ref="measureMenu" class="load measure-menu" @keydown.esc="event => onMenuEsc(measureMenu, event)"
           @focusout="event => { if (measureMenu && !measureMenu.contains(event.relatedTarget as Node)) measureMenu.open = false; }">
           <summary :class="{ 'measure-active': Boolean(measureMode) }" title="场景测量工具（距离测量、面积测量、标高查询）">
@@ -3783,7 +3851,7 @@ onUnmounted(() => {
             </button>
             <template v-if="measureMode || measureCount > 0">
               <div class="measure-menu-sep" aria-hidden="true" />
-              <button type="button" @click="measureMenu && (measureMenu.open = false); measurementsRef?.toggleManager()">
+              <button type="button" @click="measureMenu && (measureMenu.open = false); toggleManagerTab('measurements')">
                 测量面板{{ measureCount > 0 ? `（${measureCount}）` : '' }}
               </button>
               <button v-if="measureCount > 0" type="button" class="danger" @click="clearMeasurements">
@@ -3935,11 +4003,11 @@ onUnmounted(() => {
           </template>
         </div>
       </section>
-      <section v-if="panel" class="viewer-panel" :aria-label="{annotations:'标注',properties:'模型属性',clip:'剖切',settings:'显示设置',map:'地图',vector:'矢量属性'}[panel]">
-        <header><h2>{{ {annotations:'标注',properties:'模型属性',clip:'剖切',settings:'显示设置',map:'地图',vector:'矢量属性'}[panel] }}</h2>
+      <section v-if="panel" class="viewer-panel" :aria-label="{properties:'模型属性',clip:'剖切',settings:'显示设置',map:'地图',vector:'矢量属性',annotation:'标注属性'}[panel]">
+        <header><h2>{{ {properties:'模型属性',clip:'剖切',settings:'显示设置',map:'地图',vector:'矢量属性',annotation:'标注属性'}[panel] }}</h2>
           <button aria-label="关闭面板" @click="panel = undefined"><ViewerIcon name="close" /></button></header>
         <div class="panel-body">
-          <div v-if="panel === 'annotations'" id="annotation-fields"></div>
+          <div v-if="panel === 'annotation'" id="annotation-editor-slot"></div>
           <template v-if="panel==='vector' && currentVector">
             <div class="vec-header">
               <strong class="vec-title" :title="currentVector.name">{{ currentVector.name }}</strong>
@@ -4475,7 +4543,51 @@ onUnmounted(() => {
         </div>
       </section>
     </aside>
-    <CoordinateAnnotations ref="annotationsRef" v-if="canvas" :canvas="canvas" :engine="() => viewer" :active="panel === 'annotations'" :models="layers.filter(l=>!l.loading && viewer?.loaded(l.id))" :preferred="selectedId" @select="stopMeasureTool(); panel = 'annotations'" />
+    <div class="viewer-right-dock">
+      <div class="view-gizmo viewer-gizmo" aria-label="快速视角"><ViewportCube /></div>
+      <aside v-show="managerTab" class="scene-manager-panel" role="region" aria-label="标注与测量管理">
+        <div class="scene-mgr-tabs" role="tablist" aria-label="管理分类">
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="managerTab === 'annotations'"
+            :class="{ active: managerTab === 'annotations' }"
+            @click="openManagerTab('annotations')"
+          >
+            标注 ({{ annotationCount }})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            :aria-selected="managerTab === 'measurements'"
+            :class="{ active: managerTab === 'measurements' }"
+            @click="openManagerTab('measurements')"
+          >
+            测量 ({{ measureCount }})
+          </button>
+          <button type="button" class="scene-mgr-close" aria-label="收起管理面板" @click="closeManagerPanel">×</button>
+        </div>
+        <div class="scene-mgr-body">
+          <div v-show="managerTab === 'annotations'" id="annotation-manager-slot"></div>
+          <div v-show="managerTab === 'measurements'" id="measure-manager-slot"></div>
+        </div>
+      </aside>
+    </div>
+    <CoordinateAnnotations
+      ref="annotationsRef"
+      v-if="canvas"
+      :canvas="canvas"
+      :engine="() => viewer"
+      :active="managerTab === 'annotations'"
+      :models="layers.filter(l=>!l.loading && viewer?.loaded(l.id))"
+      :preferred="selectedId"
+      teleport-target="#annotation-manager-slot"
+      editor-target="#annotation-editor-slot"
+      :editor-open="panel === 'annotation'"
+      @select="openManagerTab('annotations')"
+      @count-change="annotationCount = $event"
+      @editor-open="open => { if (open) panel = 'annotation'; else if (panel === 'annotation') panel = undefined; }"
+    />
     <SceneMeasurements
       ref="measurementsRef"
       v-if="canvas"
@@ -4484,12 +4596,15 @@ onUnmounted(() => {
       :mode="measureMode"
       :models="layers.filter(l=>!l.loading && viewer?.loaded(l.id))"
       :scene-base="hasBase ? base : undefined"
+      embedded
+      embedded-target="#measure-manager-slot"
+      :embedded-active="managerTab === 'measurements'"
       @exit="stopMeasureTool"
       @count-change="measureCount = $event"
       @hint-change="measureHint = $event"
       @notice="showNotice"
+      @request-open="openManagerTab('measurements')"
     />
-    <div class="view-gizmo viewer-gizmo" aria-label="快速视角"><ViewportCube /></div>
     <dialog :open="pointChoices.length>0" class="point-choices">
       <strong>选择点云</strong>
       <button v-for="c in pointChoices" :key="c.path" @click="pointChoices=[]; open([c.file],false,[c.file.name],c.sidecar,true)">{{ c.path }}</button>

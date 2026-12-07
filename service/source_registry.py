@@ -13,6 +13,7 @@ import os
 from pathlib import Path, PurePosixPath
 import shutil
 from typing import Any
+from urllib.parse import unquote, urlparse
 
 from service.gaussian_merge import read_layout
 from service.ply_coordinates import read_ply_coordinates
@@ -20,6 +21,37 @@ from service.ply_coordinates import read_ply_coordinates
 
 class SourceAccessError(ValueError):
     """Raised when a requested source root or relative path violates access constraints."""
+
+
+ALLOWED_MEDIA_MIME: dict[str, tuple[str, str]] = {
+    ".jpg": ("image", "image/jpeg"),
+    ".jpeg": ("image", "image/jpeg"),
+    ".png": ("image", "image/png"),
+    ".webp": ("image", "image/webp"),
+    ".gif": ("image", "image/gif"),
+    ".bmp": ("image", "image/bmp"),
+    ".mp4": ("video", "video/mp4"),
+    ".webm": ("video", "video/webm"),
+    ".mov": ("video", "video/quicktime"),
+    ".m4v": ("video", "video/mp4"),
+    ".ogg": ("video", "video/ogg"),
+}
+
+
+def clean_local_path_input(raw_path: str) -> str:
+    cleaned = raw_path.strip()
+    if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in {'"', "'"}:
+        cleaned = cleaned[1:-1].strip()
+    if cleaned.lower().startswith("file://"):
+        parsed = urlparse(cleaned)
+        decoded = unquote(parsed.path or "")
+        if os.name == "nt" and len(decoded) >= 3 and decoded[0] == "/" and decoded[2] == ":":
+            decoded = decoded[1:]
+        if parsed.netloc and parsed.netloc.lower() != "localhost":
+            cleaned = f"//{parsed.netloc}{decoded}"
+        else:
+            cleaned = decoded
+    return cleaned
 
 
 @dataclass(frozen=True)
@@ -311,6 +343,54 @@ class SourceRegistry:
         if not norm or not path.is_file():
             raise SourceAccessError(f"源文件不存在或不是常规文件：{relative_path}")
         return norm, path
+
+    def resolve_media_file(self, root_id: str, relative_path: str) -> tuple[str, Path, str, str]:
+        norm, path = self.resolve_file(root_id, relative_path)
+        media_info = ALLOWED_MEDIA_MIME.get(path.suffix.lower())
+        if media_info is None:
+            raise SourceAccessError(f"不支持的媒体文件类型：{path.suffix or path.name}")
+        kind, mime_type = media_info
+        return norm, path, kind, mime_type
+
+    def normalize_host_media_path(self, raw_path: str) -> dict[str, Any]:
+        cleaned = clean_local_path_input(raw_path)
+        if not cleaned:
+            raise SourceAccessError("请提供有效的本机文件路径")
+        candidate = Path(cleaned)
+        if not candidate.is_absolute():
+            raise SourceAccessError("本机文件路径必须为绝对路径")
+        try:
+            resolved = candidate.resolve(strict=True)
+        except OSError as error:
+            raise SourceAccessError(f"文件不存在或不可访问：{cleaned}") from error
+        if not resolved.is_file():
+            raise SourceAccessError(f"目标路径不是常规文件：{cleaned}")
+        if resolved.suffix.lower() not in ALLOWED_MEDIA_MIME:
+            raise SourceAccessError(f"不支持的媒体文件类型：{resolved.suffix or resolved.name}")
+        if not self._roots:
+            raise SourceAccessError("尚未配置主机受控数据根目录，请先在数据目录配置中添加该文件所在目录")
+
+        for root in self._roots.values():
+            try:
+                if not root.path.is_dir():
+                    continue
+                root_resolved = root.path.resolve()
+                if not resolved.is_relative_to(root_resolved):
+                    continue
+                rel = resolved.relative_to(root_resolved).as_posix()
+                norm, verified_path, kind, mime_type = self.resolve_media_file(root.root_id, rel)
+                return {
+                    "root_id": root.root_id,
+                    "relative_path": norm,
+                    "name": verified_path.name,
+                    "kind": kind,
+                    "mime_type": mime_type,
+                    "bytes": verified_path.stat().st_size,
+                }
+            except (OSError, SourceAccessError):
+                continue
+
+        raise SourceAccessError("该本机路径不在已授权的数据根目录内，请先在主机数据目录中添加其上级目录")
 
     def build_source_ref(self, root_id: str, relative_path: str) -> tuple[dict[str, Any], Path]:
         norm, path = self.resolve_file(root_id, relative_path)

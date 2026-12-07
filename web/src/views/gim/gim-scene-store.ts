@@ -1,5 +1,5 @@
 import type { TransformParameters } from '../../coordinate-math';
-import type { PickedHandle } from '../../shared/directory-selection';
+import type { PickedFileHandle, PickedHandle } from '../../shared/directory-selection';
 import type { GeoOrigin } from '../viewer/viewer-origin';
 import type { ViewerSection } from '../viewer/viewer-sections';
 import type { VectorData } from '../viewer/vector-data';
@@ -11,6 +11,7 @@ import type {
 } from '../viewer/vector-projection';
 
 export interface SavedLayerRecord {
+  layerId?: string;
   kind: 'gim' | 'file' | 'directory';
   name: string;
   fileName: string;
@@ -66,8 +67,23 @@ export interface SavedSceneMapState {
   altitude?: number;
 }
 
+export type AnnotationMediaKind = 'image' | 'video';
+export type AnnotationMediaSourceType = 'url' | 'host-source' | 'local-handle';
+
+export interface SavedAnnotationMedia {
+  id: string;
+  kind: AnnotationMediaKind;
+  sourceType: AnnotationMediaSourceType;
+  name: string;
+  mimeType?: string;
+  url?: string;
+  rootId?: string;
+  relativePath?: string;
+}
+
 export interface SavedAnnotationRecord {
   id: string;
+  layerId?: string;
   layerIndex: number;
   layerName?: string;
   point: [number, number, number];
@@ -76,7 +92,10 @@ export interface SavedAnnotationRecord {
   showTitle: boolean;
   showCoords: boolean;
   showContent: boolean;
+  showMedia?: boolean;
+  visible?: boolean;
   color?: string;
+  media?: SavedAnnotationMedia[];
 }
 
 export interface SavedVectorRecord {
@@ -140,21 +159,154 @@ export function sanitizeVectorDataForSave(data: VectorData): VectorData {
 }
 
 const DB_NAME = 'gim-viewer-scenes-v1';
+const DB_VERSION = 2;
 const STORE_NAME = 'scenes';
-const MAX_RECENT_SCENES = 12;
+const MEDIA_HANDLE_STORE = 'annotation_media_handles';
+const MAX_SAVED_SCENES = 100;
+
+interface StoredMediaHandleRecord {
+  id: string;
+  name?: string;
+  handle: PickedFileHandle;
+  updatedAt: number;
+}
 
 function openDb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains(STORE_NAME)) {
         db.createObjectStore(STORE_NAME, { keyPath: 'id' });
       }
+      if (!db.objectStoreNames.contains(MEDIA_HANDLE_STORE)) {
+        db.createObjectStore(MEDIA_HANDLE_STORE, { keyPath: 'id' });
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error ?? new Error('无法打开本地场景数据库'));
   });
+}
+
+export function isValidAnnotationMediaUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed.startsWith('//')) return false;
+  if (trimmed.startsWith('/')) return !/[\r\n\0]/.test(trimmed);
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function sanitizeAnnotationMedia(media?: SavedAnnotationMedia[]): SavedAnnotationMedia[] | undefined {
+  if (!Array.isArray(media) || !media.length) return undefined;
+  const cleaned: SavedAnnotationMedia[] = [];
+  for (let i = 0; i < media.length; i++) {
+    const item = media[i];
+    if (!item || typeof item !== 'object') continue;
+    const kind: AnnotationMediaKind = item.kind === 'video' ? 'video' : 'image';
+    const id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : `med-${i + 1}`;
+    const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : kind === 'video' ? '视频' : '图片';
+    const mimeType = typeof item.mimeType === 'string' && item.mimeType.trim() ? item.mimeType.trim() : undefined;
+    if (item.sourceType === 'url') {
+      const url = typeof item.url === 'string' ? item.url.trim() : '';
+      if (!isValidAnnotationMediaUrl(url)) continue;
+      cleaned.push({ id, kind, sourceType: 'url', name, mimeType, url });
+    } else if (item.sourceType === 'host-source') {
+      const rootId = typeof item.rootId === 'string' ? item.rootId.trim() : '';
+      const relativePath = typeof item.relativePath === 'string' ? item.relativePath.trim() : '';
+      if (!rootId || !relativePath) continue;
+      cleaned.push({ id, kind, sourceType: 'host-source', name, mimeType, rootId, relativePath });
+    } else if (item.sourceType === 'local-handle') {
+      cleaned.push({ id, kind, sourceType: 'local-handle', name, mimeType });
+    }
+  }
+  return cleaned.length ? cleaned : undefined;
+}
+
+export async function saveAnnotationMediaHandles(
+  entries: { id: string; handle: PickedFileHandle; name?: string }[],
+): Promise<void> {
+  if (!entries.length) return;
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(MEDIA_HANDLE_STORE, 'readwrite');
+    const store = tx.objectStore(MEDIA_HANDLE_STORE);
+    const now = Date.now();
+    for (const entry of entries) {
+      if (!entry.id || !entry.handle) continue;
+      const rec: StoredMediaHandleRecord = {
+        id: entry.id,
+        name: entry.name,
+        handle: entry.handle,
+        updatedAt: now,
+      };
+      store.put(rec);
+    }
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('保存标注媒体文件句柄失败'));
+  });
+}
+
+export async function getAnnotationMediaHandles(ids: string[]): Promise<Map<string, PickedFileHandle>> {
+  const result = new Map<string, PickedFileHandle>();
+  if (!ids.length) return result;
+  try {
+    const db = await openDb();
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(MEDIA_HANDLE_STORE, 'readonly');
+      const store = tx.objectStore(MEDIA_HANDLE_STORE);
+      for (const id of ids) {
+        const req = store.get(id);
+        req.onsuccess = () => {
+          const rec = req.result as StoredMediaHandleRecord | undefined;
+          if (rec?.handle) result.set(id, rec.handle);
+        };
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // IndexedDB unavailable
+  }
+  return result;
+}
+
+export async function pruneOrphanAnnotationMediaHandles(): Promise<void> {
+  try {
+    const scenes = await listSavedScenes();
+    const referenced = new Set<string>();
+    for (const s of scenes) {
+      for (const ann of s.annotations ?? []) {
+        for (const m of ann.media ?? []) {
+          if (m.sourceType === 'local-handle' && m.id) referenced.add(m.id);
+        }
+      }
+    }
+    const db = await openDb();
+    const allKeys = await new Promise<string[]>((resolve) => {
+      const tx = db.transaction(MEDIA_HANDLE_STORE, 'readonly');
+      const req = tx.objectStore(MEDIA_HANDLE_STORE).getAllKeys();
+      req.onsuccess = () => resolve((req.result as string[]) ?? []);
+      req.onerror = () => resolve([]);
+    });
+    const orphans = allKeys.filter((k) => !referenced.has(k));
+    if (!orphans.length) return;
+    await new Promise<void>((resolve) => {
+      const tx = db.transaction(MEDIA_HANDLE_STORE, 'readwrite');
+      const store = tx.objectStore(MEDIA_HANDLE_STORE);
+      for (const key of orphans) store.delete(key);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => resolve();
+    });
+  } catch {
+    // Ignore cleanup failure
+  }
 }
 
 export async function listSavedScenes(): Promise<SavedSceneRecord[]> {
@@ -183,15 +335,16 @@ export async function saveSceneRecord(record: SavedSceneRecord): Promise<SavedSc
     tx.onerror = () => reject(tx.error ?? new Error('保存场景失败'));
   });
   const all = await listSavedScenes();
-  if (all.length > MAX_RECENT_SCENES) {
-    const stale = all.slice(MAX_RECENT_SCENES);
+  if (all.length > MAX_SAVED_SCENES) {
+    const stale = all.slice(MAX_SAVED_SCENES);
     const pruneTx = db.transaction(STORE_NAME, 'readwrite');
     for (const item of stale) pruneTx.objectStore(STORE_NAME).delete(item.id);
     await new Promise<void>((resolve) => {
       pruneTx.oncomplete = () => resolve();
       pruneTx.onerror = () => resolve();
     });
-    return all.slice(0, MAX_RECENT_SCENES);
+    void pruneOrphanAnnotationMediaHandles();
+    return all.slice(0, MAX_SAVED_SCENES);
   }
   return all;
 }
@@ -204,6 +357,7 @@ export async function deleteSceneRecord(id: string): Promise<SavedSceneRecord[]>
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error ?? new Error('删除场景失败'));
   });
+  void pruneOrphanAnnotationMediaHandles();
   return listSavedScenes();
 }
 
@@ -221,7 +375,27 @@ export function serializeSceneConfig(record: SavedSceneRecord): string {
     vectors: record.vectors?.length
       ? record.vectors.map((v) => ({ ...v, data: sanitizeVectorDataForSave(v.data) }))
       : undefined,
-    annotations: record.annotations?.length ? record.annotations.map((a) => ({ ...a, point: [...a.point] as [number, number, number] })) : undefined,
+    annotations: record.annotations?.length
+      ? record.annotations.map((a) => {
+          const media = sanitizeAnnotationMedia(a.media);
+          return {
+            id: a.id,
+            ...(a.layerId ? { layerId: a.layerId } : {}),
+            layerIndex: a.layerIndex,
+            ...(a.layerName ? { layerName: a.layerName } : {}),
+            point: [...a.point] as [number, number, number],
+            title: a.title,
+            content: a.content,
+            showTitle: a.showTitle,
+            showCoords: a.showCoords,
+            showContent: a.showContent,
+            ...(a.showMedia !== undefined ? { showMedia: a.showMedia } : {}),
+            ...(typeof a.visible === 'boolean' ? { visible: a.visible } : {}),
+            ...(a.color ? { color: a.color } : {}),
+            ...(media ? { media } : {}),
+          };
+        })
+      : undefined,
   };
   return JSON.stringify(portable, null, 2);
 }
@@ -276,6 +450,7 @@ export function parseSceneConfig(raw: string): SavedSceneRecord {
     if (!fileName) throw new Error(`第 ${idx + 1} 个图层缺少文件名`);
     if (!isTransform(l.transform)) throw new Error(`图层「${fileName}」的变换矩阵无效`);
     return {
+      ...(typeof l.layerId === 'string' && l.layerId.trim() ? { layerId: l.layerId.trim() } : {}),
       kind,
       name: typeof l.name === 'string' && l.name.trim() ? l.name.trim() : fileName,
       fileName,
@@ -423,9 +598,11 @@ export function parseSceneConfig(raw: string): SavedSceneRecord {
         if (!isVec3(a.point)) return [];
         const rawIndex = typeof a.layerIndex === 'number' && Number.isInteger(a.layerIndex) ? a.layerIndex : 0;
         const layerIndex = rawIndex >= 0 && rawIndex < layers.length ? rawIndex : 0;
+        const media = sanitizeAnnotationMedia(a.media as SavedAnnotationMedia[] | undefined);
         return [
           {
             id: typeof a.id === 'string' && a.id.trim() ? a.id.trim() : `ann-${idx + 1}`,
+            ...(typeof a.layerId === 'string' && a.layerId.trim() ? { layerId: a.layerId.trim() } : {}),
             layerIndex,
             layerName: typeof a.layerName === 'string' && a.layerName.trim() ? a.layerName.trim() : undefined,
             point: [...a.point] as [number, number, number],
@@ -434,7 +611,10 @@ export function parseSceneConfig(raw: string): SavedSceneRecord {
             showTitle: typeof a.showTitle === 'boolean' ? a.showTitle : true,
             showCoords: typeof a.showCoords === 'boolean' ? a.showCoords : false,
             showContent: typeof a.showContent === 'boolean' ? a.showContent : false,
+            ...(typeof a.showMedia === 'boolean' ? { showMedia: a.showMedia } : {}),
+            ...(typeof a.visible === 'boolean' ? { visible: a.visible } : {}),
             color: typeof a.color === 'string' && a.color.trim() ? a.color.trim() : undefined,
+            ...(media ? { media } : {}),
           },
         ];
       })

@@ -192,3 +192,111 @@ test('serialize and parse scene config preserves gaussian display settings and l
   assert.equal(legacyParsed.settings?.viewerBackground, undefined);
   assert.equal(legacyParsed.settings?.minPixelSize, undefined);
 });
+
+test('serialize and parse scene config preserves annotation media references and filters unsafe URLs', () => {
+  const scene: SavedSceneRecord = {
+    ...makeBaseScene(),
+    layers: [
+      {
+        ...makeBaseScene().layers[0],
+        layerId: 'layer-stable-1',
+      },
+    ],
+    annotations: [
+      {
+        id: 'ann-media-1',
+        layerId: 'layer-stable-1',
+        layerIndex: 0,
+        layerName: 'merged.ply',
+        point: [1, 2, 3],
+        title: '巡检点',
+        content: '含图片和视频',
+        showTitle: true,
+        showCoords: false,
+        showContent: false,
+        showMedia: true,
+        visible: false,
+        color: '#057894',
+        media: [
+          {
+            id: 'med-url-1',
+            kind: 'image',
+            sourceType: 'url',
+            name: '现场照片.jpg',
+            url: 'https://example.com/photos/tower.jpg',
+          },
+          {
+            id: 'med-host-1',
+            kind: 'video',
+            sourceType: 'host-source',
+            name: '巡检视频.mp4',
+            rootId: 'projects',
+            relativePath: 'line1/j11.mp4',
+          },
+          {
+            id: 'med-handle-1',
+            kind: 'image',
+            sourceType: 'local-handle',
+            name: '本地图片.png',
+          },
+          {
+            id: 'med-bad-protocol',
+            kind: 'image',
+            sourceType: 'url',
+            name: 'bad',
+            url: 'javascript:alert(1)',
+          },
+          {
+            id: 'med-bad-proto-rel',
+            kind: 'image',
+            sourceType: 'url',
+            name: 'bad2',
+            url: '//evil.example.com/a.jpg',
+          },
+          {
+            id: 'med-bad-blob',
+            kind: 'video',
+            sourceType: 'url',
+            name: 'bad3',
+            url: 'blob:http://localhost/abc',
+          },
+        ],
+      },
+    ],
+  };
+
+  const json = serializeSceneConfig(scene);
+  const parsed = parseSceneConfig(json);
+
+  assert.equal(parsed.layers[0].layerId, 'layer-stable-1');
+  assert.equal(parsed.annotations?.length, 1);
+  assert.equal(parsed.annotations?.[0].layerId, 'layer-stable-1');
+  assert.equal(parsed.annotations?.[0].showMedia, true);
+  assert.equal(parsed.annotations?.[0].visible, false);
+  assert.deepEqual(parsed.annotations?.[0].media, [
+    {
+      id: 'med-url-1',
+      kind: 'image',
+      sourceType: 'url',
+      name: '现场照片.jpg',
+      mimeType: undefined,
+      url: 'https://example.com/photos/tower.jpg',
+    },
+    {
+      id: 'med-host-1',
+      kind: 'video',
+      sourceType: 'host-source',
+      name: '巡检视频.mp4',
+      mimeType: undefined,
+      rootId: 'projects',
+      relativePath: 'line1/j11.mp4',
+    },
+    {
+      id: 'med-handle-1',
+      kind: 'image',
+      sourceType: 'local-handle',
+      name: '本地图片.png',
+      mimeType: undefined,
+    },
+  ]);
+});
