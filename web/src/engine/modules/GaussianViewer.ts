@@ -134,6 +134,7 @@ export interface MeasurementOverlayPolygon {
 
 export interface MeasurementOverlayData {
   xray: boolean;
+  active?: boolean;
   lines: MeasurementOverlayLine[];
   polygons: MeasurementOverlayPolygon[];
 }
@@ -310,17 +311,13 @@ export class GaussianViewer {
   private scene: RegistrationApplication;
   private readonly vectorOverlay: pc.Layer;
   private readonly measurementOverlay: pc.Layer;
-  private measurementLines: {
-    distance: pc.Vec3[];
-    area: pc.Vec3[];
-    elevation: pc.Vec3[];
-    draft: pc.Vec3[];
-  } = { distance: [], area: [], elevation: [], draft: [] };
   private measurementXray = true;
+  private measurementOverlayActive = false;
   private measurementMeshRoot?: pc.Entity;
   private measurementMeshEntities: pc.Entity[] = [];
-  private measurementAreaMat?: pc.StandardMaterial;
-  private measurementDraftMat?: pc.StandardMaterial;
+  private measurementMats: Partial<Record<'area' | 'draft' | 'line' | 'draftLine', pc.ShaderMaterial>> = {};
+  private measurementDummyDepthTex?: pc.Texture;
+  private measurementGaussianDepthMap?: pc.Texture;
   private camera?: ViewportCameraController;
   private navigation?: SceneNavigationController;
   private panPicker?: pc.Picker;
@@ -715,10 +712,6 @@ export class GaussianViewer {
     const semanticNormalColor = new pc.Color(0.28, 0.72, 0.95, 0.65);
     const semanticSelectedColor = new pc.Color(0.05, 0.98, 1.0, 1.0);
     const semanticPreviewColor = new pc.Color(0.25, 0.98, 0.58, 1.0);
-    const measureDistanceColor = new pc.Color(0.32, 0.78, 0.94, 1.0);
-    const measureAreaColor = new pc.Color(0.32, 0.78, 0.94, 1.0);
-    const measureElevationColor = new pc.Color(0.32, 0.78, 0.94, 1.0);
-    const measureDraftColor = new pc.Color(0.94, 0.96, 0.99, 1.0);
     const axisColors = [pc.Color.RED, pc.Color.RED, pc.Color.GREEN, pc.Color.GREEN, pc.Color.BLUE, pc.Color.BLUE];
     app.on('update', () => {
       if (this.showGrid) app.drawLines(this.gridLines, gridColor);
@@ -729,11 +722,6 @@ export class GaussianViewer {
       if (this.semanticLinesHover.length) app.drawLines(this.semanticLinesHover, pc.Color.YELLOW, false);
       if (this.semanticLinesSelected.length) app.drawLines(this.semanticLinesSelected, semanticSelectedColor, false);
       if (this.semanticLinesPreview.length) app.drawLines(this.semanticLinesPreview, semanticPreviewColor, false);
-      const measureDepthTest = !this.measurementXray;
-      if (this.measurementLines.distance.length) app.drawLines(this.measurementLines.distance, measureDistanceColor, measureDepthTest);
-      if (this.measurementLines.area.length) app.drawLines(this.measurementLines.area, measureAreaColor, measureDepthTest);
-      if (this.measurementLines.elevation.length) app.drawLines(this.measurementLines.elevation, measureElevationColor, measureDepthTest);
-      if (this.measurementLines.draft.length) app.drawLines(this.measurementLines.draft, measureDraftColor, measureDepthTest);
       const drawPlanes = (sections: ViewerSection[]) => {
         for (const rule of sections) {
           if (rule.axis !== 'box' && rule.boundary)
@@ -817,15 +805,18 @@ export class GaussianViewer {
 
   private updateGaussianDepthOcclusion() {
     if (this.closed || this.samplingDepthSurface) return;
-    let needsOcclusion = false;
+    let needsVectorOcclusion = false;
     for (const layer of this.layers.values()) {
       if (layer.root.enabled && layer.vector?.wantsDepthOcclusion) {
-        needsOcclusion = true;
+        needsVectorOcclusion = true;
         break;
       }
     }
-    if (!needsOcclusion || !this.hasVisibleGaussianModels()) {
+    const needsMeasureOcclusion = !this.measurementXray && this.measurementOverlayActive;
+    const hasDepthModels = this.hasVisibleGaussianModels() || this.hasVisibleDepthGeometry();
+    if ((!needsVectorOcclusion && !needsMeasureOcclusion) || !hasDepthModels) {
       for (const layer of this.layers.values()) layer.vector?.setGaussianDepthMap(undefined);
+      this.applyMeasurementDepthMap(undefined);
       return;
     }
     const app = this.scene.app;
@@ -847,8 +838,16 @@ export class GaussianViewer {
       depthTex.magFilter = pc.FILTER_NEAREST;
     }
     for (const layer of this.layers.values()) {
-      layer.vector?.setGaussianDepthMap(depthTex);
+      layer.vector?.setGaussianDepthMap(needsVectorOcclusion ? depthTex : undefined);
     }
+    this.applyMeasurementDepthMap(needsMeasureOcclusion ? depthTex : undefined);
+  }
+
+  private hasVisibleDepthGeometry(): boolean {
+    for (const layer of this.layers.values()) {
+      if (layer.root.enabled && (layer.gim || layer.asset || layer.pointEntity || layer.copc)) return true;
+    }
+    return false;
   }
 
   private groundHeight=(lon:number,lat:number)=>this.map?.entity.enabled ? this.map.groundHeight(lon,lat) : 0;
@@ -2239,42 +2238,182 @@ export class GaussianViewer {
     return `${p.x.toFixed(3)},${p.y.toFixed(3)},${p.z.toFixed(3)}|${q.x.toFixed(4)},${q.y.toFixed(4)},${q.z.toFixed(4)},${q.w.toFixed(4)}|${comp?.projection ?? 0}|${comp?.orthoHeight.toFixed(3) ?? 0}`;
   }
 
-  setMeasurementOverlay(data?: MeasurementOverlayData) {
-    this.measurementLines = { distance: [], area: [], elevation: [], draft: [] };
-    this.clearMeasurementMeshes();
-    if (!data || this.closed) return;
-    this.measurementXray = data.xray;
-    for (const seg of data.lines) {
-      const bucket = this.measurementLines[seg.style ?? 'distance'];
-      bucket.push(new pc.Vec3(...seg.start), new pc.Vec3(...seg.end));
+  private getMeasurementDummyDepthTex(): pc.Texture {
+    if (!this.measurementDummyDepthTex) {
+      const tex = new pc.Texture(this.scene.app.graphicsDevice, {
+        name: 'MeasurementDummyDepth',
+        width: 1,
+        height: 1,
+        format: pc.PIXELFORMAT_RGBA8,
+        mipmaps: false,
+        minFilter: pc.FILTER_NEAREST,
+        magFilter: pc.FILTER_NEAREST,
+        addressU: pc.ADDRESS_CLAMP_TO_EDGE,
+        addressV: pc.ADDRESS_CLAMP_TO_EDGE,
+      });
+      const px = tex.lock();
+      px[0] = 255;
+      px[1] = 255;
+      px[2] = 255;
+      px[3] = 255;
+      tex.unlock();
+      this.measurementDummyDepthTex = tex;
     }
-    if (!data.polygons.length) return;
+    return this.measurementDummyDepthTex;
+  }
+
+  private ensureMeasurementMaterial(kind: 'area' | 'draft' | 'line' | 'draftLine'): pc.ShaderMaterial {
+    const existing = this.measurementMats[kind];
+    const depthTest = !this.measurementXray;
+    if (existing) {
+      if (existing.depthTest !== depthTest) {
+        existing.depthTest = depthTest;
+      }
+      return existing;
+    }
+    const tintMap: Record<'area' | 'draft' | 'line' | 'draftLine', number[]> = {
+      area: [0.32, 0.78, 0.94, 0.18],
+      draft: [0.92, 0.96, 1.0, 0.16],
+      line: [0.32, 0.78, 0.94, 1.0],
+      draftLine: [0.94, 0.96, 0.99, 1.0],
+    };
+    const occDecl =
+      '#include "floatAsUintPS"\n' +
+      'uniform sampler2D uGsplatDepthMap; uniform float uUseDepthMap; uniform float uOccBias; uniform vec4 camera_params; uniform vec4 screen_size; ';
+    const occDiscard =
+      'if(uUseDepthMap>0.5){vec2 _uv=gl_FragCoord.xy*screen_size.zw; if(_uv.x>=0.0&&_uv.x<=1.0&&_uv.y>=0.0&&_uv.y<=1.0){vec4 rawD=texture2D(uGsplatDepthMap,_uv); if(rawD.r<0.999||rawD.g<0.999||rawD.b<0.999||rawD.a<0.999){float linD=uint2float(rawD); if(camera_params.w>0.5){if(gl_FragCoord.z>linD+0.0005)discard;}else{float sceneDist=camera_params.z+linD*(camera_params.y-camera_params.z); if(vDist>sceneDist+uOccBias)discard;}}}} ';
+    const mat = new pc.ShaderMaterial({
+      uniqueName: `MeasurementOverlayOcc_${kind}`,
+      attributes: { aPosition: pc.SEMANTIC_POSITION },
+      vertexGLSL:
+        'attribute vec3 aPosition; uniform mat4 matrix_model; uniform mat4 matrix_viewProjection; varying float vDist; void main(){vec4 clip=matrix_viewProjection*matrix_model*vec4(aPosition,1.0); vDist=clip.w; clip.z-=0.000003*clip.w; gl_Position=clip;}',
+      fragmentGLSL:
+        'precision highp float; ' +
+        occDecl +
+        'uniform vec4 tint; varying float vDist; void main(){' +
+        occDiscard +
+        'gl_FragColor=tint;}',
+    });
+    mat.cull = pc.CULLFACE_NONE;
+    mat.depthWrite = false;
+    mat.blendType = pc.BLEND_NORMAL;
+    mat.depthTest = depthTest;
+    mat.setParameter('tint', new Float32Array(tintMap[kind]));
+    const active = Boolean(!this.measurementXray && this.measurementGaussianDepthMap);
+    mat.setParameter('uGsplatDepthMap', active ? this.measurementGaussianDepthMap! : this.getMeasurementDummyDepthTex());
+    mat.setParameter('uUseDepthMap', active ? 1.0 : 0.0);
+    mat.setParameter('uOccBias', 0.22);
+    this.measurementMats[kind] = mat;
+    return mat;
+  }
+
+  private applyMeasurementDepthMap(tex?: pc.Texture) {
+    this.measurementGaussianDepthMap = tex;
+    const active = Boolean(!this.measurementXray && tex);
+    const bound = active ? tex! : this.getMeasurementDummyDepthTex();
+    const useFlag = active ? 1.0 : 0.0;
+    for (const mat of Object.values(this.measurementMats)) {
+      if (!mat) continue;
+      mat.depthTest = !this.measurementXray;
+      mat.setParameter('uGsplatDepthMap', bound);
+      mat.setParameter('uUseDepthMap', useFlag);
+    }
+  }
+
+  async testPointsOccluded(points: XYZ[]): Promise<boolean[]> {
+    if (this.closed || !points.length || this.measurementXray) {
+      return points.map(() => false);
+    }
+    const picker = this.occlusionPicker;
+    const pw = this.occlusionPickerSize.w;
+    const ph = this.occlusionPickerSize.h;
+    if (!picker || pw <= 0 || ph <= 0) {
+      return points.map(() => false);
+    }
+    const rect = this.canvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) {
+      return points.map(() => false);
+    }
+    const camPos = this.scene.camera.getPosition();
+    const results: boolean[] = new Array(points.length).fill(false);
+    for (let i = 0; i < points.length; i++) {
+      if (this.closed || this.measurementXray) return results;
+      const pt = points[i];
+      const scr = this.annotationScreen(pt);
+      if (!scr || scr.x < 0 || scr.x > rect.width || scr.y < 0 || scr.y > rect.height) {
+        results[i] = true;
+        continue;
+      }
+      const px = Math.min(pw - 1, Math.max(0, Math.round((scr.x * pw) / rect.width)));
+      const py = Math.min(ph - 1, Math.max(0, Math.round((scr.y * ph) / rect.height)));
+      try {
+        const hit = await picker.getWorldPointAsync(px, py);
+        if (!hit || ![hit.x, hit.y, hit.z].every(Number.isFinite)) {
+          results[i] = false;
+          continue;
+        }
+        const hitDist = Math.hypot(hit.x - camPos.x, hit.y - camPos.y, hit.z - camPos.z);
+        const ptDist = Math.hypot(pt[0] - camPos.x, pt[1] - camPos.y, pt[2] - camPos.z);
+        const bias = Math.max(0.25, ptDist * 0.015);
+        results[i] = hitDist + bias < ptDist;
+      } catch {
+        results[i] = false;
+      }
+    }
+    return results;
+  }
+
+  setMeasurementOverlay(data?: MeasurementOverlayData) {
+    this.clearMeasurementMeshes();
+    if (!data || this.closed) {
+      this.measurementOverlayActive = false;
+      return;
+    }
+    this.measurementXray = data.xray;
+    this.measurementOverlayActive = Boolean(data.active || data.lines.length || data.polygons.length);
+    this.applyMeasurementDepthMap(this.measurementXray ? undefined : this.measurementGaussianDepthMap);
+    if (!data.lines.length && !data.polygons.length) return;
     const app = this.scene.app;
     if (!this.measurementMeshRoot) {
       this.measurementMeshRoot = new pc.Entity('Measurement polygons', app);
       app.root.addChild(this.measurementMeshRoot);
     }
-    const ensureMat = (draft: boolean): pc.StandardMaterial => {
-      const existing = draft ? this.measurementDraftMat : this.measurementAreaMat;
-      if (existing) {
-        existing.depthTest = !data.xray;
-        existing.update();
-        return existing;
-      }
-      const mat = new pc.StandardMaterial();
-      mat.useLighting = false;
-      mat.diffuse = new pc.Color(0, 0, 0);
-      mat.emissive = draft ? new pc.Color(0.92, 0.96, 1.0) : new pc.Color(0.32, 0.78, 0.94);
-      mat.opacity = draft ? 0.16 : 0.18;
-      mat.blendType = pc.BLEND_NORMAL;
-      mat.cull = pc.CULLFACE_NONE;
-      mat.depthWrite = false;
-      mat.depthTest = !data.xray;
-      mat.update();
-      if (draft) this.measurementDraftMat = mat;
-      else this.measurementAreaMat = mat;
-      return mat;
+
+    const addOverlayMesh = (mesh: pc.Mesh, mat: pc.ShaderMaterial, name: string) => {
+      const mi = new pc.MeshInstance(mesh, mat);
+      mi.pick = false;
+      const entity = new pc.Entity(name, app);
+      entity.addComponent('render', {
+        meshInstances: [mi],
+        layers: [this.measurementOverlay.id],
+        castShadows: false,
+        receiveShadows: false,
+      });
+      this.measurementMeshRoot!.addChild(entity);
+      this.measurementMeshEntities.push(entity);
     };
+
+    // Build depth-aware line meshes (solid + draft)
+    const solidLinePos: number[] = [];
+    const draftLinePos: number[] = [];
+    for (const seg of data.lines) {
+      const target = seg.style === 'draft' ? draftLinePos : solidLinePos;
+      target.push(seg.start[0], seg.start[1], seg.start[2], seg.end[0], seg.end[1], seg.end[2]);
+    }
+    if (solidLinePos.length) {
+      const mesh = new pc.Mesh(app.graphicsDevice);
+      mesh.setPositions(solidLinePos);
+      mesh.update(pc.PRIMITIVE_LINES);
+      addOverlayMesh(mesh, this.ensureMeasurementMaterial('line'), 'Measurement lines');
+    }
+    if (draftLinePos.length) {
+      const mesh = new pc.Mesh(app.graphicsDevice);
+      mesh.setPositions(draftLinePos);
+      mesh.update(pc.PRIMITIVE_LINES);
+      addOverlayMesh(mesh, this.ensureMeasurementMaterial('draftLine'), 'Measurement draft lines');
+    }
+
+    // Build depth-aware polygon fill meshes
     for (const poly of data.polygons) {
       if (poly.vertices.length < 3 || poly.triangles.length < 3) continue;
       const positions: number[] = [];
@@ -2283,17 +2422,8 @@ export class GaussianViewer {
       mesh.setPositions(positions);
       mesh.setIndices(poly.triangles);
       mesh.update(pc.PRIMITIVE_TRIANGLES);
-      const mat = ensureMat(Boolean(poly.draft));
-      const mi = new pc.MeshInstance(mesh, mat);
-      const entity = new pc.Entity('Measurement polygon', app);
-      entity.addComponent('render', {
-        meshInstances: [mi],
-        layers: [this.measurementOverlay.id],
-        castShadows: false,
-        receiveShadows: false,
-      });
-      this.measurementMeshRoot.addChild(entity);
-      this.measurementMeshEntities.push(entity);
+      const mat = this.ensureMeasurementMaterial(poly.draft ? 'draft' : 'area');
+      addOverlayMesh(mesh, mat, 'Measurement polygon');
     }
   }
 
@@ -2696,8 +2826,10 @@ export class GaussianViewer {
     this.releaseBackdrop?.();
     this.clearMeasurementMeshes();
     this.measurementMeshRoot?.destroy();
-    this.measurementAreaMat?.destroy();
-    this.measurementDraftMat?.destroy();
+    for (const mat of Object.values(this.measurementMats)) mat?.destroy();
+    this.measurementMats = {};
+    this.measurementDummyDepthTex?.destroy();
+    this.measurementDummyDepthTex = undefined;
     this.panPicker?.destroy();
     this.annotationPicker?.destroy();
     this.occlusionPicker?.destroy();

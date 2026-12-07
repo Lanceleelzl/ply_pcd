@@ -67,6 +67,7 @@ export interface DistanceMetrics {
 
 export interface AreaMetrics {
   perimeter: number;
+  maxDeltaZ: number;
   horizontalArea: number;
   surfaceArea?: number;
   triangles: number[];
@@ -250,6 +251,7 @@ export function computeAreaMetrics(points: XYZ[]): AreaMetrics {
   if (n === 0) {
     return {
       perimeter: 0,
+      maxDeltaZ: 0,
       horizontalArea: 0,
       triangles: [],
       triangulationValid: false,
@@ -266,10 +268,23 @@ export function computeAreaMetrics(points: XYZ[]): AreaMetrics {
     perimeter += distance3D(points[i], points[(i + 1) % n]);
   }
 
+  let minX = Infinity, minY = Infinity, minZ = Infinity;
+  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+  for (const p of points) {
+    if (p[0] < minX) minX = p[0];
+    if (p[1] < minY) minY = p[1];
+    if (p[2] < minZ) minZ = p[2];
+    if (p[0] > maxX) maxX = p[0];
+    if (p[1] > maxY) maxY = p[1];
+    if (p[2] > maxZ) maxZ = p[2];
+  }
+  const maxDeltaZ = n >= 2 ? maxZ - minZ : 0;
+
   const centroid = averagePoint(points);
   if (n < 3) {
     return {
       perimeter,
+      maxDeltaZ,
       horizontalArea: 0,
       triangles: [],
       triangulationValid: false,
@@ -281,16 +296,6 @@ export function computeAreaMetrics(points: XYZ[]): AreaMetrics {
 
   const horizontalArea = computeXYPolygonArea(points);
 
-  let minX = Infinity, minY = Infinity, minZ = Infinity;
-  let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-  for (const p of points) {
-    if (p[0] < minX) minX = p[0];
-    if (p[1] < minY) minY = p[1];
-    if (p[2] < minZ) minZ = p[2];
-    if (p[0] > maxX) maxX = p[0];
-    if (p[1] > maxY) maxY = p[1];
-    if (p[2] > maxZ) maxZ = p[2];
-  }
   const bboxDiag = Math.hypot(maxX - minX, maxY - minY, maxZ - minZ);
   const eps = Math.max(1e-7, bboxDiag * 1e-6);
 
@@ -299,6 +304,7 @@ export function computeAreaMetrics(points: XYZ[]): AreaMetrics {
     if (distance3D(points[i], points[(i + 1) % n]) <= eps) {
       return {
         perimeter,
+        maxDeltaZ,
         horizontalArea,
         triangles: [],
         triangulationValid: false,
@@ -326,6 +332,7 @@ export function computeAreaMetrics(points: XYZ[]): AreaMetrics {
     if (!found) {
       return {
         perimeter,
+        maxDeltaZ,
         horizontalArea,
         triangles: [],
         triangulationValid: false,
@@ -365,6 +372,7 @@ export function computeAreaMetrics(points: XYZ[]): AreaMetrics {
   if (hasSelfIntersection2D(projected, eps)) {
     return {
       perimeter,
+      maxDeltaZ,
       horizontalArea,
       triangles: [],
       triangulationValid: false,
@@ -379,6 +387,7 @@ export function computeAreaMetrics(points: XYZ[]): AreaMetrics {
   if (triangles.length < 3 || triangles.length % 3 !== 0) {
     return {
       perimeter,
+      maxDeltaZ,
       horizontalArea,
       triangles: [],
       triangulationValid: false,
@@ -412,6 +421,7 @@ export function computeAreaMetrics(points: XYZ[]): AreaMetrics {
   if (surfaceArea <= eps * eps) {
     return {
       perimeter,
+      maxDeltaZ,
       horizontalArea,
       triangles: [],
       triangulationValid: false,
@@ -424,6 +434,7 @@ export function computeAreaMetrics(points: XYZ[]): AreaMetrics {
 
   return {
     perimeter,
+    maxDeltaZ,
     horizontalArea,
     surfaceArea,
     triangles,
@@ -526,4 +537,190 @@ export function formatArea(value: number, metricUnit = true, includeHectare = fa
 export function formatElevation(value: number, metricUnit = true): string {
   if (!Number.isFinite(value)) return '--';
   return metricUnit ? `${value.toFixed(2)} m` : `${value.toFixed(2)} 单位`;
+}
+
+export interface CalloutLayoutItem {
+  id: string;
+  anchor: { x: number; y: number };
+  width: number;
+  height: number;
+  preferOffset?: { x: number; y: number };
+}
+
+export interface CalloutLayoutResult {
+  id: string;
+  anchor: { x: number; y: number };
+  boxX: number;
+  boxY: number;
+  attachX: number;
+  attachY: number;
+  elbowX: number;
+  elbowY: number;
+}
+
+interface BoxRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+function rectsOverlap(a: BoxRect, b: BoxRect, gap: number): boolean {
+  return (
+    a.x < b.x + b.w + gap &&
+    a.x + a.w + gap > b.x &&
+    a.y < b.y + b.h + gap &&
+    a.y + a.h + gap > b.y
+  );
+}
+
+export function layoutMeasurementCallouts(
+  items: CalloutLayoutItem[],
+  viewport: { width: number; height: number },
+): Map<string, CalloutLayoutResult> {
+  const results = new Map<string, CalloutLayoutResult>();
+  if (!items.length) return results;
+
+  const pad = 10;
+  const gap = 8;
+  const vw = Math.max(200, viewport.width);
+  const vh = Math.max(160, viewport.height);
+
+  // Skip anchors outside the current viewport instead of clamping them to the screen edge
+  const inView = items.filter(
+    (item) =>
+      item.anchor.x >= 0 &&
+      item.anchor.x <= vw &&
+      item.anchor.y >= 0 &&
+      item.anchor.y <= vh,
+  );
+  if (!inView.length) return results;
+
+  // Deterministic order: top-to-bottom, then left-to-right
+  const sorted = [...inView].sort((a, b) => {
+    const dy = a.anchor.y - b.anchor.y;
+    if (Math.abs(dy) > 12) return dy;
+    return a.anchor.x - b.anchor.x;
+  });
+
+  const placed: BoxRect[] = [];
+
+  for (const item of sorted) {
+    const ax = item.anchor.x;
+    const ay = item.anchor.y;
+    const w = item.width;
+    const h = item.height;
+    const prefX = item.preferOffset?.x ?? 28;
+    const prefY = item.preferOffset?.y ?? -44;
+
+    const candidates: { x: number; y: number }[] = [
+      // Preferred upper-right
+      { x: ax + prefX, y: ay + prefY - h },
+      // Upper-left
+      { x: ax - prefX - w, y: ay + prefY - h },
+      // Centered above
+      { x: ax - w * 0.5, y: ay - 46 - h },
+      // Right middle
+      { x: ax + 34, y: ay - h * 0.5 },
+      // Left middle
+      { x: ax - 34 - w, y: ay - h * 0.5 },
+      // Lower-right / lower-left
+      { x: ax + prefX, y: ay + 34 },
+      { x: ax - prefX - w, y: ay + 34 },
+      // Centered below
+      { x: ax - w * 0.5, y: ay + 42 },
+    ];
+
+    // Multi-tier stepped vertical & horizontal escape slots for dense clusters
+    for (let tier = 1; tier <= 6; tier++) {
+      const lift = 44 + tier * (h + 14);
+      const spread = 28 + tier * 24;
+      candidates.push(
+        { x: ax + spread, y: ay - lift - h },
+        { x: ax - spread - w, y: ay - lift - h },
+        { x: ax - w * 0.5, y: ay - lift - h },
+        { x: ax + spread, y: ay + lift * 0.6 },
+        { x: ax - spread - w, y: ay + lift * 0.6 },
+      );
+    }
+
+    const clampBox = (bx: number, by: number): BoxRect => ({
+      x: Math.round(Math.max(pad, Math.min(vw - w - pad, bx))),
+      y: Math.round(Math.max(pad, Math.min(vh - h - pad, by))),
+      w,
+      h,
+    });
+
+    let chosen = clampBox(candidates[0].x, candidates[0].y);
+    let foundFree = false;
+    for (const c of candidates) {
+      const rect = clampBox(c.x, c.y);
+      if (!placed.some((p) => rectsOverlap(rect, p, gap))) {
+        chosen = rect;
+        foundFree = true;
+        break;
+      }
+    }
+
+    if (!foundFree) {
+      // Fallback: pick candidate with minimum overlap count + closest distance
+      let bestScore = Infinity;
+      for (const c of candidates) {
+        const rect = clampBox(c.x, c.y);
+        let overlaps = 0;
+        for (const p of placed) if (rectsOverlap(rect, p, gap)) overlaps++;
+        const dist = Math.hypot(rect.x + w * 0.5 - ax, rect.y + h * 0.5 - ay);
+        const score = overlaps * 10_000 + dist;
+        if (score < bestScore) {
+          bestScore = score;
+          chosen = rect;
+        }
+      }
+    }
+
+    placed.push(chosen);
+
+    // Compute clean engineering leader attachment & elbow
+    const boxX = chosen.x;
+    const boxY = chosen.y;
+    let attachX: number;
+    let attachY: number;
+    let elbowX: number;
+    let elbowY: number;
+
+    if (boxX >= ax + 10) {
+      attachX = boxX;
+      attachY = boxY + h * 0.5;
+      elbowX = Math.max(ax + 4, boxX - 10);
+      elbowY = attachY;
+    } else if (boxX + w <= ax - 10) {
+      attachX = boxX + w;
+      attachY = boxY + h * 0.5;
+      elbowX = Math.min(ax - 4, boxX + w + 10);
+      elbowY = attachY;
+    } else if (boxY + h <= ay) {
+      attachX = Math.max(boxX + 10, Math.min(boxX + w - 10, ax));
+      attachY = boxY + h;
+      elbowX = attachX;
+      elbowY = Math.min(ay - 4, attachY + 8);
+    } else {
+      attachX = Math.max(boxX + 10, Math.min(boxX + w - 10, ax));
+      attachY = boxY;
+      elbowX = attachX;
+      elbowY = Math.max(ay + 4, attachY - 8);
+    }
+
+    results.set(item.id, {
+      id: item.id,
+      anchor: { x: ax, y: ay },
+      boxX,
+      boxY,
+      attachX,
+      attachY,
+      elbowX,
+      elbowY,
+    });
+  }
+
+  return results;
 }

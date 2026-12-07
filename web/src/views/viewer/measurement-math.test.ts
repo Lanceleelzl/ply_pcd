@@ -7,6 +7,7 @@ import {
   formatArea,
   formatLength,
   formatSignedLength,
+  layoutMeasurementCallouts,
 } from './measurement-math.ts';
 import type { GeoOrigin } from './viewer-origin.ts';
 
@@ -37,6 +38,7 @@ test('computeAreaMetrics handles horizontal rectangle accurately', () => {
   assert.ok(Math.abs(result.horizontalArea - 12) < 1e-9);
   assert.ok(Math.abs((result.surfaceArea ?? 0) - 12) < 1e-9);
   assert.ok(Math.abs(result.perimeter - 14) < 1e-9);
+  assert.ok(Math.abs(result.maxDeltaZ) < 1e-9);
   assert.equal(result.triangles.length, 6);
 });
 
@@ -52,6 +54,7 @@ test('computeAreaMetrics handles vertical wall with zero horizontal area and val
   assert.ok(Math.abs(result.horizontalArea) < 1e-9);
   assert.ok(Math.abs((result.surfaceArea ?? 0) - 15) < 1e-9);
   assert.ok(Math.abs(result.perimeter - 16) < 1e-9);
+  assert.ok(Math.abs(result.maxDeltaZ - 3) < 1e-9);
 });
 
 test('computeAreaMetrics handles concave polygon and places label inside polygon', () => {
@@ -79,9 +82,9 @@ test('computeAreaMetrics handles concave polygon and places label inside polygon
 
 test('computeAreaMetrics flags self-intersecting polygon and keeps perimeter', () => {
   const result = computeAreaMetrics([
-    [0, 0, 0],
-    [4, 4, 0],
-    [4, 0, 0],
+    [0, 0, -1.5],
+    [4, 4, 2.0],
+    [4, 0, 0.5],
     [0, 4, 0],
   ]);
   assert.equal(result.triangulationValid, false);
@@ -89,6 +92,7 @@ test('computeAreaMetrics flags self-intersecting polygon and keeps perimeter', (
   assert.equal(result.triangles.length, 0);
   assert.ok(result.warning);
   assert.ok(result.perimeter > 0);
+  assert.ok(Math.abs(result.maxDeltaZ - 3.5) < 1e-9);
 });
 
 test('computeAreaMetrics flags non-coplanar twisted quad as estimated', () => {
@@ -101,6 +105,12 @@ test('computeAreaMetrics flags non-coplanar twisted quad as estimated', () => {
   assert.equal(result.triangulationValid, true);
   assert.equal(result.estimated, true);
   assert.ok((result.surfaceArea ?? 0) > result.horizontalArea);
+  assert.ok(Math.abs(result.maxDeltaZ - 2.5) < 1e-9);
+});
+
+test('computeAreaMetrics handles empty and single-point maxDeltaZ', () => {
+  assert.equal(computeAreaMetrics([]).maxDeltaZ, 0);
+  assert.equal(computeAreaMetrics([[1, 2, 10]]).maxDeltaZ, 0);
 });
 
 test('computeElevationMetrics distinguishes absolute, scene-unconfirmed, local Z, and cross-datum delta', () => {
@@ -146,4 +156,47 @@ test('formatting helpers handle metric, non-metric, and hectare conversion', () 
   assert.equal(formatSignedLength(-2.5, true), '-2.50 m');
   assert.equal(formatArea(15000, true, true), '15000.00 m²（1.5000 hm²）');
   assert.equal(formatArea(15000, false, true), '15000.00 平方单位');
+});
+
+test('layoutMeasurementCallouts separates dense overlapping anchors within viewport', () => {
+  const items = [
+    { id: 'a', anchor: { x: 400, y: 300 }, width: 160, height: 32 },
+    { id: 'b', anchor: { x: 410, y: 305 }, width: 160, height: 32 },
+    { id: 'c', anchor: { x: 420, y: 310 }, width: 160, height: 32 },
+    { id: 'd', anchor: { x: 405, y: 315 }, width: 160, height: 32 },
+  ];
+  const layout = layoutMeasurementCallouts(items, { width: 1280, height: 720 });
+  assert.equal(layout.size, 4);
+
+  const boxes = items.map((item) => {
+    const res = layout.get(item.id)!;
+    assert.ok(res.boxX >= 10 && res.boxX + item.width <= 1270);
+    assert.ok(res.boxY >= 10 && res.boxY + item.height <= 710);
+    return { x: res.boxX, y: res.boxY, w: item.width, h: item.height };
+  });
+
+  for (let i = 0; i < boxes.length; i++) {
+    for (let j = i + 1; j < boxes.length; j++) {
+      const a = boxes[i];
+      const b = boxes[j];
+      const overlaps = a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+      assert.equal(overlaps, false, `boxes ${i} and ${j} should not overlap`);
+    }
+  }
+
+  assert.equal(layoutMeasurementCallouts([], { width: 800, height: 600 }).size, 0);
+
+  // Anchors outside the viewport must be omitted instead of clamped to screen edges
+  const outOfView = layoutMeasurementCallouts(
+    [
+      { id: 'left', anchor: { x: -10, y: 200 }, width: 150, height: 30 },
+      { id: 'right', anchor: { x: 1300, y: 200 }, width: 150, height: 30 },
+      { id: 'top', anchor: { x: 400, y: -5 }, width: 150, height: 30 },
+      { id: 'bottom', anchor: { x: 400, y: 740 }, width: 150, height: 30 },
+      { id: 'inside', anchor: { x: 500, y: 300 }, width: 150, height: 30 },
+    ],
+    { width: 1280, height: 720 },
+  );
+  assert.equal(outOfView.size, 1);
+  assert.equal(outOfView.has('inside'), true);
 });

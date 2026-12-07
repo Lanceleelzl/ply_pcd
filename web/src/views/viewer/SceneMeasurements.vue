@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import type {
   GaussianViewer,
   MeasurementOverlayLine,
@@ -16,6 +16,9 @@ import {
   formatElevation,
   formatLength,
   formatSignedLength,
+  layoutMeasurementCallouts,
+  type CalloutLayoutItem,
+  type CalloutLayoutResult,
   type ElevationLayerMeta,
   type MeasurementRecord,
   type MeasurementToolMode,
@@ -27,15 +30,25 @@ interface ScreenPoint {
   y: number;
 }
 
+interface LeaderOverlayLine {
+  id: string;
+  anchor: ScreenPoint;
+  elbow: ScreenPoint;
+  attach: ScreenPoint;
+  draft: boolean;
+  active: boolean;
+}
+
 interface DistanceOverlayItem {
   id: string;
   draft: boolean;
   editing: boolean;
   editingVertexIndex: number | null;
   vertexCount: number;
-  vertices: ScreenPoint[];
-  segments: { screen: ScreenPoint; label: string }[];
+  vertices: (ScreenPoint | undefined)[];
+  segments: { screen: ScreenPoint; label: string; leader?: CalloutLayoutResult }[];
   endScreen?: ScreenPoint;
+  leader?: CalloutLayoutResult;
   totalSpatial: string;
   totalHorizontal: string;
   deltaZ: string;
@@ -49,11 +62,13 @@ interface AreaOverlayItem {
   editing: boolean;
   editingVertexIndex: number | null;
   vertexCount: number;
-  vertices: ScreenPoint[];
+  vertices: (ScreenPoint | undefined)[];
   labelScreen?: ScreenPoint;
+  leader?: CalloutLayoutResult;
   horizontalArea: string;
   surfaceArea?: string;
   perimeter: string;
+  maxDeltaZ: string;
   estimated: boolean;
   warning?: string;
   copyText: string;
@@ -73,13 +88,12 @@ interface ManagerItem {
 interface ElevationOverlayItem {
   id: string;
   screen?: ScreenPoint;
+  leader?: CalloutLayoutResult;
   valueLabel: string;
   valueText: string;
-  datumLabel: string;
   deltaLabel?: string;
   deltaText?: string;
   isReference: boolean;
-  sourceText: string;
   copyText: string;
 }
 
@@ -89,6 +103,9 @@ const props = defineProps<{
   mode: MeasurementToolMode | null;
   models: ElevationLayerMeta[];
   sceneBase?: GeoOrigin;
+  embedded?: boolean;
+  embeddedTarget?: string;
+  embeddedActive?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -96,12 +113,14 @@ const emit = defineEmits<{
   'count-change': [count: number];
   'hint-change': [text: string];
   notice: [text: string];
+  'request-open': [];
 }>();
 
 const records = reactive<MeasurementRecord[]>([]);
 const draftVertices = reactive<MeasurementVertex[]>([]);
 const referenceElevationId = ref<string | null>(null);
 const xray = ref(true);
+const showLeaders = ref(false);
 const activeCardId = ref<string | null>(null);
 const editingRecordId = ref<string | null>(null);
 const editingVertexIndex = ref<number | null>(null);
@@ -109,6 +128,9 @@ const managerOpen = ref(false);
 const managerDismissedByUser = ref(false);
 const draggingVertex = ref(false);
 const dragScreenPos = ref<ScreenPoint | null>(null);
+const renamingRecordId = ref<string | null>(null);
+const renamingDraft = ref('');
+const renameInputRef = ref<HTMLInputElement | HTMLInputElement[] | null>(null);
 
 const isEditingPath = computed(() => Boolean(editingRecordId.value));
 const isPicking = computed(() => Boolean(props.mode && !isEditingPath.value));
@@ -120,6 +142,7 @@ const hoverPreviewText = ref('');
 const distanceCards = ref<DistanceOverlayItem[]>([]);
 const areaCards = ref<AreaOverlayItem[]>([]);
 const elevationCards = ref<ElevationOverlayItem[]>([]);
+const leaderLines = ref<LeaderOverlayLine[]>([]);
 const managerItems = ref<ManagerItem[]>([]);
 
 const modelMap = computed(() => {
@@ -190,6 +213,11 @@ let lastCameraPose = '';
 let lastWorldSignature = '';
 let overlayDirty = true;
 let rafId = 0;
+let occludedKeys = new Set<string>();
+let lastOccSignature = '';
+let occCheckInFlight = false;
+let occCheckTimer: ReturnType<typeof setTimeout> | undefined;
+let pendingOccSample: { signature: string; keys: string[]; points: XYZ[] } | undefined;
 
 function clearHover() {
   hoverRevision++;
@@ -268,9 +296,55 @@ watch([isPicking, editingVertexIndex], ([picking, editIdx]) => {
   if (editIdx === null) dragScreenPos.value = null;
 });
 
-watch(xray, () => {
+watch(xray, (val) => {
+  if (val) {
+    occludedKeys.clear();
+    lastOccSignature = '';
+    pendingOccSample = undefined;
+    if (occCheckTimer !== undefined) {
+      clearTimeout(occCheckTimer);
+      occCheckTimer = undefined;
+    }
+  } else {
+    lastOccSignature = '';
+  }
   overlayDirty = true;
 });
+
+function scheduleOcclusionCheck(engine: GaussianViewer, signature: string, keys: string[], points: XYZ[]) {
+  if (xray.value || !keys.length) {
+    if (occludedKeys.size) occludedKeys.clear();
+    lastOccSignature = signature;
+    return;
+  }
+  if (signature === lastOccSignature && !pendingOccSample) return;
+  pendingOccSample = { signature, keys, points };
+  if (occCheckInFlight || occCheckTimer !== undefined) return;
+  occCheckTimer = setTimeout(async () => {
+    occCheckTimer = undefined;
+    const job = pendingOccSample;
+    pendingOccSample = undefined;
+    if (!job || xray.value) return;
+    occCheckInFlight = true;
+    try {
+      const flags = await engine.testPointsOccluded(job.points);
+      if (xray.value) return;
+      const next = new Set<string>();
+      for (let i = 0; i < job.keys.length; i++) {
+        if (flags[i]) next.add(job.keys[i]);
+      }
+      occludedKeys = next;
+      lastOccSignature = job.signature;
+    } finally {
+      occCheckInFlight = false;
+      const nextJob = pendingOccSample as { signature: string; keys: string[]; points: XYZ[] } | undefined;
+      if (nextJob && !xray.value) {
+        pendingOccSample = undefined;
+        scheduleOcclusionCheck(engine, nextJob.signature, nextJob.keys, nextJob.points);
+      }
+    }
+  }, 80);
+}
 
 function findExistingVertexSnap(clientX: number, clientY: number): MeasurementPickHit | undefined {
   const engine = props.engine();
@@ -438,6 +512,22 @@ function syncFrame() {
   }
 
   const metric = hasConfirmedMetricUnit.value;
+  const canvasRect = props.canvas.getBoundingClientRect();
+  const viewW = canvasRect.width || window.innerWidth;
+  const viewH = canvasRect.height || window.innerHeight;
+  const isInViewport = (p?: ScreenPoint): p is ScreenPoint =>
+    Boolean(p && p.x >= 0 && p.x <= viewW && p.y >= 0 && p.y <= viewH);
+  const checkOccluded = (key: string) => !xray.value && occludedKeys.has(key);
+  const occKeys: string[] = [];
+  const occPoints: XYZ[] = [];
+  const registerOccAnchor = (key: string, world: XYZ, scr?: ScreenPoint): ScreenPoint | undefined => {
+    if (!isInViewport(scr)) return undefined;
+    if (!xray.value) {
+      occKeys.push(key);
+      occPoints.push(world);
+    }
+    return checkOccluded(key) ? undefined : scr;
+  };
   const lines: MeasurementOverlayLine[] = [];
   const polygons: MeasurementOverlayPolygon[] = [];
   const nextDistances: DistanceOverlayItem[] = [];
@@ -492,16 +582,17 @@ function syncFrame() {
       lines.push({ start: seg.start, end: seg.end, style });
     }
 
-    const screenVerts: ScreenPoint[] = [];
-    for (const w of worlds) {
-      const sp = toScreen(engine, w);
-      if (sp) screenVerts.push(sp);
+    const screenVerts: (ScreenPoint | undefined)[] = [];
+    for (let i = 0; i < worlds.length; i++) {
+      const w = worlds[i];
+      screenVerts.push(registerOccAnchor(`dv:${id}:${i}`, w, toScreen(engine, w)));
     }
 
     const segmentLabels: { screen: ScreenPoint; label: string }[] = [];
     if (metrics.segments.length >= 2) {
-      for (const seg of metrics.segments) {
-        const sp = toScreen(engine, seg.midpoint);
+      for (let i = 0; i < metrics.segments.length; i++) {
+        const seg = metrics.segments[i];
+        const sp = registerOccAnchor(`ds:${id}:${i}`, seg.midpoint, toScreen(engine, seg.midpoint));
         if (sp) {
           segmentLabels.push({
             screen: sp,
@@ -511,7 +602,8 @@ function syncFrame() {
       }
     }
 
-    const endScreen = worlds.length >= 2 ? toScreen(engine, worlds[worlds.length - 1]) : undefined;
+    const endWorld = worlds.length >= 2 ? worlds[worlds.length - 1] : undefined;
+    const endScreen = endWorld ? registerOccAnchor(`de:${id}`, endWorld, toScreen(engine, endWorld)) : undefined;
     const totalSpatial = formatLength(metrics.totalSpatial, metric);
     const totalHorizontal = formatLength(metrics.totalHorizontal, metric);
     const deltaZ = formatSignedLength(metrics.endToEndDeltaZ, metric);
@@ -574,20 +666,22 @@ function syncFrame() {
       polygons.push({ vertices: worlds, triangles: metrics.triangles, draft: draft || editing });
     }
 
-    const screenVerts: ScreenPoint[] = [];
-    for (const w of worlds) {
-      const sp = toScreen(engine, w);
-      if (sp) screenVerts.push(sp);
+    const screenVerts: (ScreenPoint | undefined)[] = [];
+    for (let i = 0; i < worlds.length; i++) {
+      const w = worlds[i];
+      screenVerts.push(registerOccAnchor(`av:${id}:${i}`, w, toScreen(engine, w)));
     }
 
-    const labelScreen = worlds.length >= 3 ? toScreen(engine, metrics.labelPoint) : undefined;
+    const labelScreen =
+      worlds.length >= 3 ? registerOccAnchor(`al:${id}`, metrics.labelPoint, toScreen(engine, metrics.labelPoint)) : undefined;
     const horizontalArea = formatArea(metrics.horizontalArea, metric, true);
     const surfaceArea =
       metrics.surfaceArea !== undefined ? formatArea(metrics.surfaceArea, metric, false) : undefined;
     const perimeter = formatLength(metrics.perimeter, metric);
+    const maxDeltaZ = formatLength(metrics.maxDeltaZ, metric);
     const copyText = surfaceArea
-      ? `水平投影面积: ${horizontalArea} | 边界三角面面积${metrics.estimated ? '（估算）' : ''}: ${surfaceArea} | 周长: ${perimeter}`
-      : `水平投影面积: ${horizontalArea} | 周长: ${perimeter}`;
+      ? `水平投影面积: ${horizontalArea} | 边界三角面面积${metrics.estimated ? '（估算）' : ''}: ${surfaceArea} | 周长: ${perimeter} | 最大高差: ${maxDeltaZ}`
+      : `水平投影面积: ${horizontalArea} | 周长: ${perimeter} | 最大高差: ${maxDeltaZ}`;
 
     nextAreas.push({
       id,
@@ -600,6 +694,7 @@ function syncFrame() {
       horizontalArea,
       surfaceArea,
       perimeter,
+      maxDeltaZ,
       estimated: metrics.estimated,
       warning: metrics.warning,
       copyText,
@@ -669,26 +764,18 @@ function syncFrame() {
         if (visible) {
           worldSigParts.push(`${w[0].toFixed(3)},${w[1].toFixed(3)},${w[2].toFixed(3)}`);
           const deltaText = elev.deltaZ !== undefined ? formatSignedLength(elev.deltaZ, metric) : undefined;
-          const sourceText = rec.vertex.snap
-            ? `${rec.vertex.source === 'gim' ? 'GIM' : '模型'} ${rec.vertex.snap}`
-            : rec.vertex.source === 'gim'
-              ? 'GIM 表面'
-              : rec.vertex.source === 'mesh'
-                ? '模型表面'
-                : '高斯表面';
           const copyText = deltaText
             ? `${elev.valueLabel}: ${valueText}（${elev.datumLabel}） | ${elev.deltaLabel}: ${deltaText}`
             : `${elev.valueLabel}: ${valueText}（${elev.datumLabel}）`;
+          const elevScreen = registerOccAnchor(`ep:${rec.id}`, w, toScreen(engine, w));
           nextElevations.push({
             id: rec.id,
-            screen: toScreen(engine, w),
+            screen: elevScreen,
             valueLabel: elev.valueLabel,
             valueText,
-            datumLabel: elev.datumLabel,
             deltaLabel: elev.deltaLabel,
             deltaText,
             isReference: isRef,
-            sourceText,
             copyText,
           });
         }
@@ -713,16 +800,127 @@ function syncFrame() {
     pushAreaItem('__draft_area__', draftVertices, true, hoverHit.value?.point);
   }
 
+  // Optional leader-line callout layout with collision avoidance
+  const nextLeaders: LeaderOverlayLine[] = [];
+  if (showLeaders.value) {
+    const calloutItems: CalloutLayoutItem[] = [];
+    const metaMap = new Map<string, { draft: boolean; active: boolean }>();
+
+    for (const item of nextDistances) {
+      if (item.endScreen) {
+        const key = `dist:${item.id}`;
+        calloutItems.push({
+          id: key,
+          anchor: item.endScreen,
+          width: item.multiSegment ? 228 : 196,
+          height: 46,
+          preferOffset: { x: 26, y: -38 },
+        });
+        metaMap.set(key, { draft: item.draft, active: activeCardId.value === item.id || item.editing });
+      }
+      for (let i = 0; i < item.segments.length; i++) {
+        const seg = item.segments[i];
+        const key = `seg:${item.id}:${i}`;
+        calloutItems.push({
+          id: key,
+          anchor: seg.screen,
+          width: 148,
+          height: 24,
+          preferOffset: { x: 18, y: -28 },
+        });
+        metaMap.set(key, { draft: item.draft || item.editing, active: activeCardId.value === item.id });
+      }
+    }
+
+    for (const item of nextAreas) {
+      if (item.labelScreen) {
+        const key = `area:${item.id}`;
+        const linesCount = 2 + (item.surfaceArea ? 1 : 0) + (item.warning ? 1 : 0) + 1;
+        calloutItems.push({
+          id: key,
+          anchor: item.labelScreen,
+          width: 210,
+          height: 16 + linesCount * 16,
+          preferOffset: { x: 28, y: -44 },
+        });
+        metaMap.set(key, { draft: item.draft, active: activeCardId.value === item.id || item.editing });
+      }
+    }
+
+    for (const item of nextElevations) {
+      if (item.screen) {
+        const key = `elev:${item.id}`;
+        calloutItems.push({
+          id: key,
+          anchor: item.screen,
+          width: item.deltaText ? 172 : 156,
+          height: item.deltaText ? 46 : 28,
+          preferOffset: { x: 26, y: -36 },
+        });
+        metaMap.set(key, { draft: false, active: activeCardId.value === item.id || item.isReference });
+      }
+    }
+
+    const layout = layoutMeasurementCallouts(calloutItems, {
+      width: viewW,
+      height: viewH,
+    });
+
+    const pushLeader = (key: string, res?: CalloutLayoutResult) => {
+      if (!res) return;
+      const meta = metaMap.get(key);
+      nextLeaders.push({
+        id: key,
+        anchor: res.anchor,
+        elbow: { x: res.elbowX, y: res.elbowY },
+        attach: { x: res.attachX, y: res.attachY },
+        draft: Boolean(meta?.draft),
+        active: Boolean(meta?.active),
+      });
+    };
+
+    for (const item of nextDistances) {
+      const key = `dist:${item.id}`;
+      item.leader = layout.get(key);
+      pushLeader(key, item.leader);
+      for (let i = 0; i < item.segments.length; i++) {
+        const skey = `seg:${item.id}:${i}`;
+        item.segments[i].leader = layout.get(skey);
+        pushLeader(skey, item.segments[i].leader);
+      }
+    }
+    for (const item of nextAreas) {
+      const key = `area:${item.id}`;
+      item.leader = layout.get(key);
+      pushLeader(key, item.leader);
+    }
+    for (const item of nextElevations) {
+      const key = `elev:${item.id}`;
+      item.leader = layout.get(key);
+      pushLeader(key, item.leader);
+    }
+  }
+
   distanceCards.value = nextDistances;
   areaCards.value = nextAreas;
   elevationCards.value = nextElevations;
+  leaderLines.value = nextLeaders;
   managerItems.value = nextManager;
 
   const worldSig = worldSigParts.join('|');
   if (overlayDirty || worldSig !== lastWorldSignature) {
     lastWorldSignature = worldSig;
     overlayDirty = false;
-    engine.setMeasurementOverlay({ xray: xray.value, lines, polygons });
+    engine.setMeasurementOverlay({
+      xray: xray.value,
+      active: records.length > 0 || draftVertices.length > 0,
+      lines,
+      polygons,
+    });
+  }
+
+  if (!xray.value) {
+    scheduleOcclusionCheck(engine, `${poseKey}#${worldSig}`, occKeys, occPoints);
   }
 
   rafId = requestAnimationFrame(syncFrame);
@@ -773,6 +971,8 @@ function clearAll() {
   activeCardId.value = null;
   editingRecordId.value = null;
   editingVertexIndex.value = null;
+  renamingRecordId.value = null;
+  renamingDraft.value = '';
   overlayDirty = true;
 }
 
@@ -787,8 +987,44 @@ function removeRecord(id: string) {
     editingRecordId.value = null;
     editingVertexIndex.value = null;
   }
+  if (renamingRecordId.value === id) {
+    renamingRecordId.value = null;
+    renamingDraft.value = '';
+  }
   records.splice(idx, 1);
   overlayDirty = true;
+}
+
+function startRenameRecord(item: ManagerItem) {
+  renamingRecordId.value = item.id;
+  renamingDraft.value = item.name;
+  void nextTick(() => {
+    const raw = renameInputRef.value;
+    const input = Array.isArray(raw) ? raw[0] : raw;
+    input?.focus();
+    input?.select();
+  });
+}
+
+function commitRenameRecord(id: string) {
+  if (renamingRecordId.value !== id) return;
+  const rec = records.find((r) => r.id === id);
+  if (rec) {
+    const trimmed = renamingDraft.value.trim();
+    if (trimmed) {
+      rec.name = trimmed;
+    } else {
+      delete rec.name;
+    }
+    overlayDirty = true;
+  }
+  renamingRecordId.value = null;
+  renamingDraft.value = '';
+}
+
+function cancelRenameRecord() {
+  renamingRecordId.value = null;
+  renamingDraft.value = '';
 }
 
 function startEditRecord(id: string, vertexIndex: number | null = null) {
@@ -799,8 +1035,12 @@ function startEditRecord(id: string, vertexIndex: number | null = null) {
   editingRecordId.value = id;
   editingVertexIndex.value = vertexIndex;
   activeCardId.value = id;
-  managerOpen.value = true;
-  managerDismissedByUser.value = false;
+  if (props.embedded) {
+    emit('request-open');
+  } else {
+    managerOpen.value = true;
+    managerDismissedByUser.value = false;
+  }
   clearHover();
   overlayDirty = true;
   props.canvas.focus();
@@ -812,8 +1052,10 @@ const editRubberBand = computed(() => {
   const distItem = distanceCards.value.find((d) => d.id === editingRecordId.value);
   if (distItem) {
     const anchors: ScreenPoint[] = [];
-    if (idx > 0 && distItem.vertices[idx - 1]) anchors.push(distItem.vertices[idx - 1]);
-    if (idx + 1 < distItem.vertices.length && distItem.vertices[idx + 1]) anchors.push(distItem.vertices[idx + 1]);
+    const prev = idx > 0 ? distItem.vertices[idx - 1] : undefined;
+    const next = idx + 1 < distItem.vertices.length ? distItem.vertices[idx + 1] : undefined;
+    if (prev) anchors.push(prev);
+    if (next) anchors.push(next);
     return { target: dragScreenPos.value, anchors };
   }
   const areaItem = areaCards.value.find((a) => a.id === editingRecordId.value);
@@ -853,6 +1095,27 @@ function applyVertexUpdate(recordId: string, index: number, hit: MeasurementPick
   overlayDirty = true;
 }
 
+let activeDragCleanup: (() => void) | null = null;
+
+function exitInteraction() {
+  if (renamingRecordId.value) {
+    commitRenameRecord(renamingRecordId.value);
+  }
+  if (activeDragCleanup) {
+    activeDragCleanup();
+    activeDragCleanup = null;
+  }
+  if (draftVertices.length > 0) {
+    draftVertices.splice(0, draftVertices.length);
+  }
+  stopEditRecord();
+  pickRevision++;
+  hoverRevision++;
+  clearHover();
+  props.canvas.classList.remove('measure-picking');
+  overlayDirty = true;
+}
+
 function onVertexPointerDown(recordId: string, index: number, event: PointerEvent) {
   if (editingRecordId.value !== recordId) return;
   if (event.button !== 0) return;
@@ -882,8 +1145,10 @@ function onVertexPointerDown(recordId: string, index: number, event: PointerEven
     window.removeEventListener('pointermove', onMove, true);
     window.removeEventListener('pointerup', onUp, true);
     window.removeEventListener('pointercancel', onCancel, true);
+    if (activeDragCleanup === cleanup) activeDragCleanup = null;
     draggingVertex.value = false;
   };
+  activeDragCleanup = cleanup;
 
   const onCancel = () => {
     cleanup();
@@ -1205,8 +1470,16 @@ onMounted(() => {
 });
 
 onUnmounted(() => {
+  if (activeDragCleanup) {
+    activeDragCleanup();
+    activeDragCleanup = null;
+  }
   events.abort();
   clearHover();
+  if (occCheckTimer !== undefined) {
+    clearTimeout(occCheckTimer);
+    occCheckTimer = undefined;
+  }
   cancelAnimationFrame(rafId);
   props.canvas.classList.remove('measure-picking');
   props.engine()?.setMeasurementOverlay(undefined);
@@ -1215,6 +1488,7 @@ onUnmounted(() => {
 defineExpose({
   clearAll,
   cancelDraft,
+  exitInteraction,
   hasDraft,
   isEditing,
   toggleManager,
@@ -1224,15 +1498,139 @@ defineExpose({
 </script>
 
 <template>
-  <!-- Unified right-side measurement panel (replaces floating top-center bar) -->
-  <aside v-if="managerOpen" class="measure-manager" role="region" aria-label="测量与要素管理">
+  <!-- Unified right-side measurement panel (standalone or embedded into shared manager) -->
+  <Teleport v-if="embedded && embeddedActive && embeddedTarget" :to="embeddedTarget">
+    <div class="measure-manager-embedded" role="region" aria-label="测量与要素管理">
+      <div v-if="isEditingPath || mode" class="measure-mgr-ctrl">
+        <template v-if="isEditingPath">
+          <button type="button" class="measure-act primary full" @click="stopEditRecord">完成编辑</button>
+        </template>
+        <template v-else>
+          <span class="measure-mode-tag">{{ modeLabel }}</span>
+          <button
+            v-if="mode !== 'elevation'"
+            type="button"
+            class="measure-act"
+            :disabled="!canUndoDraft"
+            @click="undoDraft"
+          >
+            撤销
+          </button>
+          <button
+            v-if="mode !== 'elevation'"
+            type="button"
+            class="measure-act primary"
+            :disabled="!canFinishDraft"
+            @click="finishDraft"
+          >
+            完成
+          </button>
+          <button type="button" class="measure-act" @click="emit('exit')">退出</button>
+        </template>
+      </div>
+
+      <div class="measure-mgr-subhead">
+        <span>已绘要素 ({{ managerItems.length }})</span>
+        <div v-if="managerItems.length" class="measure-mgr-head-acts">
+          <button
+            type="button"
+            :class="{ active: xray }"
+            :aria-pressed="xray"
+            title="透视显示测量要素，关闭后会被山体和模型遮挡"
+            @click="xray = !xray"
+          >
+            透视
+          </button>
+          <button
+            type="button"
+            :class="{ active: showLeaders }"
+            :aria-pressed="showLeaders"
+            title="为所有标注添加引线并自动避让，密集时更清晰"
+            @click="showLeaders = !showLeaders"
+          >
+            引线
+          </button>
+          <button type="button" @click="toggleAllVisible">{{ allVisible ? '全隐' : '全显' }}</button>
+          <button type="button" @click="clearAll">清空</button>
+        </div>
+      </div>
+
+      <div v-if="!managerItems.length" class="measure-mgr-empty">
+        {{ mode ? '在场景中点击即可开始测量' : '暂无已绘制的测量要素，可从顶栏「测量工具」开始绘制' }}
+      </div>
+      <div v-else class="measure-mgr-list">
+        <div
+          v-for="item in managerItems"
+          :key="item.id"
+          class="measure-mgr-row"
+          :class="{ editing: item.editing, hidden: !item.visible, active: activeCardId === item.id }"
+          @click="renamingRecordId !== item.id && focusRecord(item.id)"
+        >
+          <button
+            type="button"
+            class="mgr-eye"
+            :aria-label="`${item.visible ? '隐藏' : '显示'}测量要素 ${item.name}`"
+            :aria-pressed="item.visible"
+            :title="item.visible ? '隐藏该测量要素' : '显示该测量要素'"
+            @click.stop="toggleRecordVisible(item.id)"
+          >
+            {{ item.visible ? '●' : '○' }}
+          </button>
+          <span class="mgr-kind">{{ item.kindLabel }}</span>
+          <div class="mgr-info">
+            <input
+              v-if="renamingRecordId === item.id"
+              ref="renameInputRef"
+              v-model="renamingDraft"
+              type="text"
+              class="mgr-rename-input"
+              maxlength="40"
+              aria-label="重命名测量要素"
+              @click.stop
+              @keydown.stop.enter.prevent="commitRenameRecord(item.id)"
+              @keydown.stop.esc.prevent="cancelRenameRecord"
+              @blur="commitRenameRecord(item.id)"
+            />
+            <template v-else>
+              <span
+                class="mgr-name"
+                :title="`${item.name}（双击重命名）`"
+                @dblclick.stop="startRenameRecord(item)"
+              >
+                {{ item.name }}
+              </span>
+              <small class="mgr-val">{{ item.summary }}</small>
+            </template>
+          </div>
+          <div class="mgr-acts">
+            <button
+              v-if="renamingRecordId !== item.id"
+              type="button"
+              title="重命名"
+              aria-label="重命名"
+              @click.stop="startRenameRecord(item)"
+            >
+              ✎
+            </button>
+            <button
+              v-if="item.editable"
+              type="button"
+              :class="{ active: item.editing }"
+              :title="item.editing ? '完成编辑' : '二次编辑（拖拽修改顶点）'"
+              @click.stop="item.editing ? stopEditRecord() : startEditRecord(item.id)"
+            >
+              {{ item.editing ? '完成' : '编辑' }}
+            </button>
+            <button type="button" title="删除" aria-label="删除" @click.stop="removeRecord(item.id)">×</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </Teleport>
+  <aside v-else-if="!embedded && managerOpen" class="measure-manager" role="region" aria-label="测量与要素管理">
     <div class="measure-mgr-head">
       <strong>{{ modeLabel || '测量管理' }}</strong>
       <div class="measure-mgr-head-acts">
-        <label class="measure-xray" title="透视显示测量线与面片，避免被模型遮挡">
-          <input v-model="xray" type="checkbox" />
-          <span>透视</span>
-        </label>
         <button type="button" aria-label="收起测量面板" @click="toggleManager(false)">×</button>
       </div>
     </div>
@@ -1267,6 +1665,24 @@ defineExpose({
     <div class="measure-mgr-subhead">
       <span>已绘要素 ({{ managerItems.length }})</span>
       <div v-if="managerItems.length" class="measure-mgr-head-acts">
+        <button
+          type="button"
+          :class="{ active: xray }"
+          :aria-pressed="xray"
+          title="透视显示测量要素，关闭后会被山体和模型遮挡"
+          @click="xray = !xray"
+        >
+          透视
+        </button>
+        <button
+          type="button"
+          :class="{ active: showLeaders }"
+          :aria-pressed="showLeaders"
+          title="为所有标注添加引线并自动避让，密集时更清晰"
+          @click="showLeaders = !showLeaders"
+        >
+          引线
+        </button>
         <button type="button" @click="toggleAllVisible">{{ allVisible ? '全隐' : '全显' }}</button>
         <button type="button" @click="clearAll">清空</button>
       </div>
@@ -1281,7 +1697,7 @@ defineExpose({
         :key="item.id"
         class="measure-mgr-row"
         :class="{ editing: item.editing, hidden: !item.visible, active: activeCardId === item.id }"
-        @click="focusRecord(item.id)"
+        @click="renamingRecordId !== item.id && focusRecord(item.id)"
       >
         <button
           type="button"
@@ -1293,10 +1709,40 @@ defineExpose({
         </button>
         <span class="mgr-kind">{{ item.kindLabel }}</span>
         <div class="mgr-info">
-          <span class="mgr-name">{{ item.name }}</span>
-          <small class="mgr-val">{{ item.summary }}</small>
+          <input
+            v-if="renamingRecordId === item.id"
+            ref="renameInputRef"
+            v-model="renamingDraft"
+            type="text"
+            class="mgr-rename-input"
+            maxlength="40"
+            aria-label="重命名测量要素"
+            @click.stop
+            @keydown.stop.enter.prevent="commitRenameRecord(item.id)"
+            @keydown.stop.esc.prevent="cancelRenameRecord"
+            @blur="commitRenameRecord(item.id)"
+          />
+          <template v-else>
+            <span
+              class="mgr-name"
+              :title="`${item.name}（双击重命名）`"
+              @dblclick.stop="startRenameRecord(item)"
+            >
+              {{ item.name }}
+            </span>
+            <small class="mgr-val">{{ item.summary }}</small>
+          </template>
         </div>
         <div class="mgr-acts">
+          <button
+            v-if="renamingRecordId !== item.id"
+            type="button"
+            title="重命名"
+            aria-label="重命名"
+            @click.stop="startRenameRecord(item)"
+          >
+            ✎
+          </button>
           <button
             v-if="item.editable"
             type="button"
@@ -1311,6 +1757,25 @@ defineExpose({
       </div>
     </div>
   </aside>
+
+  <!-- Leader lines layer for dense annotation disambiguation -->
+  <svg v-if="showLeaders && leaderLines.length" class="measure-leaders" aria-hidden="true">
+    <g
+      v-for="line in leaderLines"
+      :key="line.id"
+      :class="{ draft: line.draft, active: line.active }"
+    >
+      <polyline
+        class="leader-halo"
+        :points="`${line.anchor.x},${line.anchor.y} ${line.elbow.x},${line.elbow.y} ${line.attach.x},${line.attach.y}`"
+      />
+      <polyline
+        class="leader-stroke"
+        :points="`${line.anchor.x},${line.anchor.y} ${line.elbow.x},${line.elbow.y} ${line.attach.x},${line.attach.y}`"
+      />
+      <circle class="leader-dot" :cx="line.anchor.x" :cy="line.anchor.y" r="2.5" />
+    </g>
+  </svg>
 
   <!-- Lightweight 2D rubber-band guide while moving an edited vertex (no GPU re-pick / no flicker) -->
   <svg v-if="editRubberBand" class="measure-rubberband" aria-hidden="true">
@@ -1338,38 +1803,39 @@ defineExpose({
 
   <!-- Distance overlays -->
   <template v-for="item in distanceCards" :key="item.id">
-    <button
-      v-for="(v, idx) in item.vertices"
-      :key="`${item.id}-v-${idx}`"
-      type="button"
-      class="measure-vertex"
-      :class="{
-        draft: item.draft,
-        distance: !item.draft,
-        interactive: item.editing,
-        editing: item.editing,
-        selected: item.editing && item.editingVertexIndex === idx,
-      }"
-      :style="{ left: v.x + 'px', top: v.y + 'px' }"
-      :title="item.editing ? `按住拖拽或点击重定位点 #${idx + 1}${item.vertexCount > 2 ? ' · 右键删除' : ''}` : undefined"
-      :tabindex="item.editing ? 0 : -1"
-      @pointerdown="onVertexPointerDown(item.id, idx, $event)"
-      @contextmenu.prevent.stop="item.editing && deleteEditVertex(item.id, idx)"
-    />
+    <template v-for="(v, idx) in item.vertices" :key="`${item.id}-v-${idx}`">
+      <button
+        v-if="v"
+        type="button"
+        class="measure-vertex"
+        :class="{
+          draft: item.draft,
+          distance: !item.draft,
+          interactive: item.editing,
+          editing: item.editing,
+          selected: item.editing && item.editingVertexIndex === idx,
+        }"
+        :style="{ left: v.x + 'px', top: v.y + 'px' }"
+        :title="item.editing ? `按住拖拽或点击重定位点 #${idx + 1}${item.vertexCount > 2 ? ' · 右键删除' : ''}` : undefined"
+        :tabindex="item.editing ? 0 : -1"
+        @pointerdown="onVertexPointerDown(item.id, idx, $event)"
+        @contextmenu.prevent.stop="item.editing && deleteEditVertex(item.id, idx)"
+      />
+    </template>
     <span
       v-for="(seg, idx) in item.segments"
       :key="`${item.id}-s-${idx}`"
       class="measure-seg-pill"
-      :class="{ draft: item.draft || item.editing }"
-      :style="{ left: seg.screen.x + 'px', top: seg.screen.y + 'px' }"
+      :class="{ draft: item.draft || item.editing, 'with-leader': Boolean(seg.leader) }"
+      :style="seg.leader ? { left: seg.leader.boxX + 'px', top: seg.leader.boxY + 'px' } : { left: seg.screen.x + 'px', top: seg.screen.y + 'px' }"
     >
       {{ seg.label }}
     </span>
     <div
       v-if="item.endScreen"
       class="measure-card distance"
-      :class="{ draft: item.draft, editing: item.editing, expanded: activeCardId === item.id || item.editing }"
-      :style="{ left: item.endScreen.x + 'px', top: item.endScreen.y + 'px' }"
+      :class="{ draft: item.draft, editing: item.editing, expanded: activeCardId === item.id || item.editing, 'with-leader': Boolean(item.leader) }"
+      :style="item.leader ? { left: item.leader.boxX + 'px', top: item.leader.boxY + 'px' } : { left: item.endScreen.x + 'px', top: item.endScreen.y + 'px' }"
       @click.stop="activeCardId = activeCardId === item.id ? null : item.id"
     >
       <div class="measure-card-head">
@@ -1396,30 +1862,31 @@ defineExpose({
 
   <!-- Area overlays -->
   <template v-for="item in areaCards" :key="item.id">
-    <button
-      v-for="(v, idx) in item.vertices"
-      :key="`${item.id}-v-${idx}`"
-      type="button"
-      class="measure-vertex"
-      :class="{
-        draft: item.draft,
-        area: !item.draft,
-        interactive: item.editing,
-        editing: item.editing,
-        selected: item.editing && item.editingVertexIndex === idx,
-        first: item.draft && idx === 0 && item.vertices.length >= 3,
-      }"
-      :style="{ left: v.x + 'px', top: v.y + 'px' }"
-      :title="item.editing ? `按住拖拽或点击重定位点 #${idx + 1}${item.vertexCount > 3 ? ' · 右键删除' : ''}` : undefined"
-      :tabindex="item.editing ? 0 : -1"
-      @pointerdown="onVertexPointerDown(item.id, idx, $event)"
-      @contextmenu.prevent.stop="item.editing && deleteEditVertex(item.id, idx)"
-    />
+    <template v-for="(v, idx) in item.vertices" :key="`${item.id}-v-${idx}`">
+      <button
+        v-if="v"
+        type="button"
+        class="measure-vertex"
+        :class="{
+          draft: item.draft,
+          area: !item.draft,
+          interactive: item.editing,
+          editing: item.editing,
+          selected: item.editing && item.editingVertexIndex === idx,
+          first: item.draft && idx === 0 && item.vertices.length >= 3,
+        }"
+        :style="{ left: v.x + 'px', top: v.y + 'px' }"
+        :title="item.editing ? `按住拖拽或点击重定位点 #${idx + 1}${item.vertexCount > 3 ? ' · 右键删除' : ''}` : undefined"
+        :tabindex="item.editing ? 0 : -1"
+        @pointerdown="onVertexPointerDown(item.id, idx, $event)"
+        @contextmenu.prevent.stop="item.editing && deleteEditVertex(item.id, idx)"
+      />
+    </template>
     <div
       v-if="item.labelScreen"
       class="measure-card area"
-      :class="{ draft: item.draft, editing: item.editing, expanded: activeCardId === item.id || item.editing }"
-      :style="{ left: item.labelScreen.x + 'px', top: item.labelScreen.y + 'px' }"
+      :class="{ draft: item.draft, editing: item.editing, expanded: activeCardId === item.id || item.editing, 'with-leader': Boolean(item.leader) }"
+      :style="item.leader ? { left: item.leader.boxX + 'px', top: item.leader.boxY + 'px' } : { left: item.labelScreen.x + 'px', top: item.labelScreen.y + 'px' }"
       @click.stop="activeCardId = activeCardId === item.id ? null : item.id"
     >
       <div class="measure-card-head">
@@ -1444,6 +1911,9 @@ defineExpose({
       <div class="measure-card-sub">
         <span>周长 {{ item.perimeter }}</span>
       </div>
+      <div class="measure-card-sub">
+        <span>最大高差 {{ item.maxDeltaZ }}</span>
+      </div>
     </div>
   </template>
 
@@ -1458,7 +1928,8 @@ defineExpose({
       <span class="measure-elev-pin" aria-hidden="true" />
       <div
         class="measure-card elevation"
-        :class="{ reference: item.isReference, expanded: activeCardId === item.id }"
+        :class="{ reference: item.isReference, expanded: activeCardId === item.id, 'with-leader': Boolean(item.leader) }"
+        :style="item.leader ? { left: (item.leader.boxX - item.screen.x) + 'px', top: (item.leader.boxY - item.screen.y) + 'px' } : undefined"
         @click.stop="activeCardId = activeCardId === item.id ? null : item.id"
       >
         <div class="measure-card-head">
@@ -1475,10 +1946,6 @@ defineExpose({
             <button type="button" class="danger" title="删除此条标高" @click.stop="removeRecord(item.id)">×</button>
           </div>
         </div>
-        <div class="measure-card-sub">
-          <span>{{ item.datumLabel }}</span>
-          <span>{{ item.sourceText }}</span>
-        </div>
         <div v-if="item.deltaText" class="measure-card-delta">
           {{ item.deltaLabel }} {{ item.deltaText }}
         </div>
@@ -1490,23 +1957,6 @@ defineExpose({
 <style scoped>
 :global(canvas.measure-picking) {
   cursor: crosshair;
-}
-
-.measure-xray {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: #94a3b8;
-  font-size: 11px;
-  cursor: pointer;
-  white-space: nowrap;
-  user-select: none;
-  margin-right: 4px;
-}
-
-.measure-xray input {
-  margin: 0;
-  accent-color: #38bdf8;
 }
 
 .measure-act {
@@ -1563,6 +2013,56 @@ defineExpose({
   padding: 6px 10px 4px;
   font-size: 11px;
   color: #94a3b8;
+}
+
+.measure-leaders {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 1;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.measure-leaders .leader-halo {
+  fill: none;
+  stroke: rgba(10, 16, 25, 0.55);
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.measure-leaders .leader-stroke {
+  fill: none;
+  stroke: rgba(248, 250, 252, 0.9);
+  stroke-width: 1;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.measure-leaders .leader-dot {
+  fill: #f8fafc;
+  stroke: rgba(15, 23, 42, 0.8);
+  stroke-width: 1;
+}
+
+.measure-leaders g.draft .leader-stroke {
+  stroke: rgba(248, 250, 252, 0.75);
+  stroke-dasharray: 4 3;
+}
+
+.measure-leaders g.draft .leader-dot {
+  fill: rgba(248, 250, 252, 0.85);
+}
+
+.measure-leaders g.active .leader-stroke {
+  stroke: #ffffff;
+  stroke-width: 1.3;
+}
+
+.measure-leaders g.active .leader-dot {
+  fill: #ffffff;
 }
 
 .measure-rubberband {
@@ -1657,7 +2157,7 @@ defineExpose({
   position: absolute;
   top: 56px;
   right: 12px;
-  width: 268px;
+  width: 296px;
   max-height: calc(100vh - 140px);
   z-index: 4;
   display: flex;
@@ -1705,6 +2205,7 @@ defineExpose({
 }
 
 .measure-mgr-head-acts button:hover,
+.measure-mgr-head-acts button.active,
 .mgr-acts button:hover,
 .mgr-acts button.active {
   background: rgba(14, 116, 144, 0.5);
@@ -1782,11 +2283,13 @@ defineExpose({
   flex: 1;
   min-width: 0;
   display: flex;
-  flex-direction: column;
-  gap: 1px;
+  flex-direction: row;
+  align-items: baseline;
+  gap: 6px;
 }
 
 .mgr-name {
+  min-width: 0;
   font-size: 11.5px;
   color: #f1f5f9;
   overflow: hidden;
@@ -1795,9 +2298,25 @@ defineExpose({
 }
 
 .mgr-val {
+  flex-shrink: 0;
   font-size: 10.5px;
   color: #94a3b8;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  white-space: nowrap;
+}
+
+.mgr-rename-input {
+  width: 100%;
+  min-width: 0;
+  padding: 1px 5px;
+  border-radius: 3px;
+  border: 1px solid rgba(56, 189, 248, 0.7);
+  background: rgba(15, 23, 36, 0.95);
+  color: #f8fafc;
+  font: inherit;
+  font-size: 11.5px;
+  line-height: 1.4;
+  outline: none;
 }
 
 .mgr-acts {
@@ -1860,6 +2379,10 @@ defineExpose({
   border-color: rgba(226, 232, 240, 0.45);
 }
 
+.measure-seg-pill.with-leader {
+  transform: none;
+}
+
 .measure-elev-wrap {
   position: absolute;
   width: 0;
@@ -1914,6 +2437,12 @@ defineExpose({
   left: 10px;
   top: -10px;
   transform: translate(0, -100%);
+}
+
+.measure-card.with-leader,
+.measure-card.area.with-leader,
+.measure-card.elevation.with-leader {
+  transform: none;
 }
 
 .measure-card.elevation.reference,
@@ -1997,5 +2526,20 @@ defineExpose({
 .measure-card-tools button.danger:hover {
   background: rgba(71, 85, 105, 0.9);
   color: #ffffff;
+}
+
+.measure-manager-embedded {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+}
+
+.measure-mode-tag {
+  font-size: 11px;
+  color: #65eeff;
+  font-weight: 600;
+  margin-right: auto;
+  white-space: nowrap;
 }
 </style>
