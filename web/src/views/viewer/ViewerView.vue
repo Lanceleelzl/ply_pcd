@@ -1876,7 +1876,15 @@ function clearMeasurements() {
   if (measureMenu.value) measureMenu.value.open = false;
   measurementsRef.value?.clearAll();
 }
+const RECENT_SCENES_PREVIEW_LIMIT = 10;
 const recentScenes = shallowRef<SavedSceneRecord[]>([]);
+const visibleRecentScenes = computed(() => recentScenes.value.slice(0, RECENT_SCENES_PREVIEW_LIMIT));
+const extraRecentScenesCount = computed(() => Math.max(0, recentScenes.value.length - RECENT_SCENES_PREVIEW_LIMIT));
+const historyScenesOpen = ref(false);
+function openHistoryScenesDialog() {
+  if (sceneMenu.value) sceneMenu.value.open = false;
+  historyScenesOpen.value = true;
+}
 const saveDialog = reactive({ open: false, name: '', busy: false });
 function clonePlain<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
@@ -3358,6 +3366,7 @@ async function resolveMediaFileFromHandle(
 }
 async function openSavedScene(record: SavedSceneRecord) {
   if (sceneMenu.value) sceneMenu.value.open = false;
+  historyScenesOpen.value = false;
   if (layers.some((l) => l.loading)) {
     showNotice('请等待当前模型加载完成后再切换场景');
     return;
@@ -3906,14 +3915,19 @@ onUnmounted(() => {
             <button @click="triggerImportSceneConfig">导入场景配置 (.json)</button>
             <div class="scene-sep">最近场景</div>
             <div v-if="!recentScenes.length" class="scene-empty">暂无已保存的最近场景</div>
-            <div v-for="scene in recentScenes" :key="scene.id" class="scene-item" :class="{ current: scene.id === activeSceneId }">
-              <button type="button" class="scene-open" @click="openSavedScene(scene)" :title="[...scene.layers.map(l => l.fileName), ...(scene.vectors ?? []).map(v => v.name)].join(' + ')">
-                <span class="scene-name">{{ scene.name }}</span>
-                <small>{{ scene.layers.length }} 个模型{{ scene.vectors?.length ? ` · ${scene.vectors.length} 个矢量` : '' }}{{ scene.annotations?.length ? ` · ${scene.annotations.length} 条标注` : '' }} · {{ formatSceneTime(scene.savedAt) }}</small>
-              </button>
-              <button type="button" class="scene-act" title="导出配置文件 (.json)" @click.stop="exportRecentScene(scene)">导出</button>
-              <button type="button" class="scene-act danger" title="从最近场景移除" @click.stop="removeRecentScene(scene.id)">×</button>
+            <div v-else class="scene-list">
+              <div v-for="scene in visibleRecentScenes" :key="scene.id" class="scene-item" :class="{ current: scene.id === activeSceneId }">
+                <button type="button" class="scene-open" @click="openSavedScene(scene)" :title="[...scene.layers.map(l => l.fileName), ...(scene.vectors ?? []).map(v => v.name)].join(' + ')">
+                  <span class="scene-name">{{ scene.name }}</span>
+                  <small>{{ scene.layers.length }} 个模型{{ scene.vectors?.length ? ` · ${scene.vectors.length} 个矢量` : '' }}{{ scene.annotations?.length ? ` · ${scene.annotations.length} 条标注` : '' }} · {{ formatSceneTime(scene.savedAt) }}</small>
+                </button>
+                <button type="button" class="scene-act" title="导出配置文件 (.json)" @click.stop="exportRecentScene(scene)">导出</button>
+                <button type="button" class="scene-act danger" title="从最近场景移除" @click.stop="removeRecentScene(scene.id)">×</button>
+              </div>
             </div>
+            <button v-if="extraRecentScenesCount > 0" type="button" class="scene-more" @click="openHistoryScenesDialog">
+              更多（还有 {{ extraRecentScenesCount }} 条）
+            </button>
           </div>
         </details>
         <button v-if="gimMode" type="button" title="基于已配准 GIM 与原始 PLY 异步生成高斯语义单体" @click="semanticGenOpen = true">单体语义化</button>
@@ -4766,6 +4780,26 @@ onUnmounted(() => {
         <button type="button" @click="saveDialog.open = false">取消</button>
       </div>
     </dialog>
+    <dialog :open="historyScenesOpen" class="scene-dialog scene-history-dialog" @keydown.esc="historyScenesOpen = false">
+      <div class="scene-history-head">
+        <strong>历史场景记录（{{ recentScenes.length }}）</strong>
+        <button type="button" class="scene-history-close" aria-label="关闭历史场景记录" @click="historyScenesOpen = false">×</button>
+      </div>
+      <div v-if="!recentScenes.length" class="scene-empty">暂无已保存的历史场景</div>
+      <div v-else class="scene-history-list">
+        <div v-for="scene in recentScenes" :key="scene.id" class="scene-item" :class="{ current: scene.id === activeSceneId }">
+          <button type="button" class="scene-open" @click="openSavedScene(scene)" :title="[...scene.layers.map(l => l.fileName), ...(scene.vectors ?? []).map(v => v.name)].join(' + ')">
+            <span class="scene-name">{{ scene.name }}</span>
+            <small>{{ scene.layers.length }} 个模型{{ scene.vectors?.length ? ` · ${scene.vectors.length} 个矢量` : '' }}{{ scene.annotations?.length ? ` · ${scene.annotations.length} 条标注` : '' }} · {{ formatSceneTime(scene.savedAt) }}</small>
+          </button>
+          <button type="button" class="scene-act" title="导出配置文件 (.json)" @click.stop="exportRecentScene(scene)">导出</button>
+          <button type="button" class="scene-act danger" title="从历史记录移除" @click.stop="removeRecentScene(scene.id)">×</button>
+        </div>
+      </div>
+      <div class="scene-dialog-actions">
+        <button type="button" @click="historyScenesOpen = false">关闭</button>
+      </div>
+    </dialog>
     <dialog :open="relinkDialog.open" class="scene-dialog relink-dialog">
       <strong>授权或定位场景模型文件</strong>
       <small>已有文件句柄的模型可直接点「授权读取」一键恢复，无需重新找文件；未关联或已移动的模型点「选择文件」定位一次后会自动记住：</small>
@@ -4959,6 +4993,20 @@ onUnmounted(() => {
 .scene-choices button:disabled{opacity:.45;cursor:not-allowed}
 .scene-sep{margin:6px 6px 4px;padding-top:6px;border-top:1px solid rgba(148,163,184,0.2);font-size:11px;color:#94a3b8;font-weight:600}
 .scene-empty{padding:6px 10px 8px;font-size:12px;color:#64748b}
+.scene-list{display:flex;flex-direction:column;gap:2px;max-height:min(56vh,460px);overflow-y:auto}
+.scene-list .scene-item{flex:0 0 auto}
+.scene-more{margin-top:4px;padding:6px 8px !important;border-top:1px solid rgba(148,163,184,0.2) !important;border-radius:0 0 6px 6px;justify-content:center !important;color:#7dd3fc !important;font-size:12px;font-weight:500}
+.scene-more:hover{background:rgba(56,189,248,0.14) !important;color:#bae6fd !important}
+.scene-history-dialog{width:min(480px,92vw)}
+.scene-history-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.scene-history-close{width:26px;height:26px;padding:0;border:0;border-radius:6px;background:transparent;color:#94a3b8;font-size:16px;line-height:1;cursor:pointer}
+.scene-history-close:hover{background:rgba(148,163,184,0.18);color:#f8fafc}
+.scene-history-list{display:flex;flex-direction:column;gap:6px;max-height:min(60vh,460px);overflow-y:auto;padding-right:4px}
+.scene-history-list .scene-item{flex:0 0 auto;padding:4px 6px;border-radius:8px;background:rgba(30,41,59,0.45);border:1px solid rgba(148,163,184,0.14)}
+.scene-history-list .scene-item.current{background:rgba(56,189,248,0.14);border-color:rgba(56,189,248,0.35)}
+.scene-history-list .scene-open,.scene-history-list .scene-act{background:transparent;border:0;cursor:pointer}
+.scene-history-list .scene-open{padding:5px 6px !important;gap:3px}
+.scene-history-list .scene-open:hover{background:rgba(148,163,184,0.14)}
 .scene-item{display:flex;align-items:center;gap:4px;width:100%;max-width:100%;box-sizing:border-box;padding:2px 4px;border-radius:6px;overflow:hidden}
 .scene-item.current{background:rgba(56,189,248,0.12)}
 .scene-open{flex:1 1 0;min-width:0;width:0 !important;display:grid !important;grid-template-columns:minmax(0,1fr);gap:2px;text-align:left;padding:5px 6px !important;border-radius:5px;overflow:hidden;white-space:normal !important}
