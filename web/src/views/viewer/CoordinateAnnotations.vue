@@ -16,6 +16,7 @@ import {
 } from '../gim/gim-scene-store';
 import { convertOrigin, definition, isGeographic, metricCode, type GeoOrigin } from './viewer-origin';
 import { annotationCoordinates } from './annotation-coordinates';
+import { computeAnnotationDistanceOpacity, DEFAULT_ANNOTATION_MAX_DIST } from './annotation-visibility';
 import {
   HOST_MEDIA_EXT_FILTER,
   captureVideoPoster,
@@ -49,7 +50,7 @@ export interface AnnotationMarkData {
 }
 
 interface AnnotationMark extends AnnotationMarkData {
-  screen?: { x: number; y: number };
+  screen?: { x: number; y: number; opacity: number };
 }
 
 interface RuntimeMediaState {
@@ -85,6 +86,7 @@ const props = defineProps<{
   teleportTarget?: string;
   editorTarget?: string;
   editorOpen?: boolean;
+  maxDist?: number;
 }>();
 const emit = defineEmits<{
   select: [];
@@ -1242,6 +1244,7 @@ async function up(e: PointerEvent) {
 }
 
 function updateScreen() {
+  const maxDist = props.maxDist ?? DEFAULT_ANNOTATION_MAX_DIST;
   for (const mark of marks) {
     if (!mark.visible) {
       mark.screen = undefined;
@@ -1251,11 +1254,13 @@ function updateScreen() {
     const engine = props.engine();
     const world = props.models.find((m) => m.id === mark.modelId)?.visible && engine?.annotationPosition(mark.modelId, mark.point);
     const s = world && engine?.annotationScreen(world);
-    if (!s) {
+    const dist = world ? engine?.annotationDistance(world) : undefined;
+    const opacity = computeAnnotationDistanceOpacity(dist, maxDist);
+    if (!s || opacity <= 0) {
       mark.screen = undefined;
       stopInlineVideoForMark(mark.id);
-    } else if (mark.screen?.x !== s.x || mark.screen?.y !== s.y) {
-      mark.screen = { x: s.x, y: s.y };
+    } else if (mark.screen?.x !== s.x || mark.screen?.y !== s.y || mark.screen?.opacity !== opacity) {
+      mark.screen = { x: s.x, y: s.y, opacity };
     }
   }
   animation = requestAnimationFrame(updateScreen);
@@ -1355,7 +1360,12 @@ onUnmounted(() => {
     v-show="mark.screen"
     class="marker"
     :class="{ active: active && handleActive && !creating && index === i }"
-    :style="{ left: mark.screen?.x + 'px', top: mark.screen?.y + 'px', '--mark-color': mark.color }"
+    :style="{
+      left: mark.screen?.x + 'px',
+      top: mark.screen?.y + 'px',
+      opacity: mark.screen?.opacity,
+      '--mark-color': mark.color,
+    }"
   >
     <svg v-if="hasCardContent(mark)" class="marker-leader" width="46" height="28" viewBox="0 -26 46 28" aria-hidden="true">
       <polyline points="0,0 26,-24 44,-24" fill="none" stroke="rgba(10,16,25,0.75)" stroke-width="3.5" stroke-linecap="round" stroke-linejoin="round" />

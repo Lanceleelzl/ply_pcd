@@ -4744,6 +4744,7 @@ onUnmounted(() => {
       teleport-target="#annotation-manager-slot"
       editor-target="#annotation-editor-slot"
       :editor-open="panel === 'annotation'"
+      :max-dist="vectorLabelMaxDist"
       @select="openManagerTab('annotations')"
       @count-change="annotationCount = $event"
       @editor-open="open => { if (open) panel = 'annotation'; else if (panel === 'annotation') panel = undefined; }"

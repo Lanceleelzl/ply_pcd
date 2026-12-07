@@ -2005,6 +2005,17 @@ export class GaussianViewer {
     return new pc.Vec3(x, y, clip.z / clip.w);
   }
 
+  annotationDistance(point: XYZ): number | undefined {
+    const camera = this.scene.camera;
+    const comp = camera.camera;
+    if (!comp) return undefined;
+    if (comp.projection === pc.PROJECTION_ORTHOGRAPHIC) {
+      return comp.orthoHeight / Math.max(Math.tan((comp.fov * Math.PI) / 360), 1e-3);
+    }
+    const position = new pc.Vec3(...point);
+    return position.sub(camera.getPosition()).dot(camera.forward);
+  }
+
   consumeAnnotationInteraction() {
     const active = this.annotationDragging || this.annotationHovered || this.annotationInteracted;
     this.annotationInteracted = false;
