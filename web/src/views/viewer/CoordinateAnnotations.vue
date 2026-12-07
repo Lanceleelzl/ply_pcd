@@ -18,10 +18,8 @@ import {
   HOST_MEDIA_EXT_FILTER,
   captureVideoPoster,
   createMediaId,
-  extractMediaName,
   formatVideoDuration,
   inferMediaKind,
-  isLocalAbsolutePath,
   pickLocalMediaFiles,
 } from './annotation-media';
 import AnnotationMediaLightbox, { type LightboxMediaEntry } from './AnnotationMediaLightbox.vue';
@@ -178,13 +176,6 @@ const activeInlineVideoKey = ref<string | null>(null);
 const inlineVideoRef = ref<HTMLVideoElement | HTMLVideoElement[] | null>(null);
 let mediaGeneration = 0;
 
-const addressEditor = reactive({
-  open: false,
-  kind: 'image' as AnnotationMediaKind,
-  value: '',
-  name: '',
-  busy: false,
-});
 const hostPickerOpen = ref(false);
 const lightbox = reactive({
   open: false,
@@ -460,68 +451,6 @@ async function attachLocalMedia(kind: AnnotationMediaKind) {
     };
     appendMediaItems([item]);
     void resolveMediaRuntime(item, entry.handle, entry.file);
-  }
-}
-
-function openAddressEditor(kind: AnnotationMediaKind) {
-  error.value = '';
-  addressEditor.kind = kind;
-  addressEditor.value = '';
-  addressEditor.name = '';
-  addressEditor.open = true;
-}
-
-async function submitAddressMedia() {
-  const raw = addressEditor.value.trim();
-  if (!raw) {
-    error.value = '请输入图片或视频地址';
-    return;
-  }
-  error.value = '';
-  addressEditor.busy = true;
-  try {
-    if (isLocalAbsolutePath(raw)) {
-      const ticket = await issueHostMediaTicket({ local_path: raw });
-      const item: SavedAnnotationMedia = {
-        id: createMediaId(),
-        kind: ticket.kind,
-        sourceType: 'host-source',
-        name: addressEditor.name.trim() || ticket.name,
-        mimeType: ticket.mime_type,
-        rootId: ticket.root_id,
-        relativePath: ticket.relative_path,
-      };
-      appendMediaItems([item]);
-      const rt = getRuntime(item.id);
-      const ver = ++rt.version;
-      rt.url = ticket.url;
-      rt.isObjectUrl = false;
-      rt.status = 'ready';
-      rt.error = undefined;
-      startVideoPosterCapture(item, ticket.url, mediaGeneration, ver);
-      addressEditor.open = false;
-      return;
-    }
-
-    if (!isValidAnnotationMediaUrl(raw)) {
-      error.value = '地址格式无效：请输入 http(s)://、站内 / 路径，或已授权数据目录下的本机绝对路径';
-      return;
-    }
-    const kind = inferMediaKind(raw, addressEditor.kind);
-    const item: SavedAnnotationMedia = {
-      id: createMediaId(),
-      kind,
-      sourceType: 'url',
-      name: addressEditor.name.trim() || extractMediaName(raw, kind),
-      url: raw,
-    };
-    appendMediaItems([item]);
-    void resolveMediaRuntime(item);
-    addressEditor.open = false;
-  } catch (err) {
-    error.value = err instanceof Error ? err.message : String(err);
-  } finally {
-    addressEditor.busy = false;
   }
 }
 
@@ -818,14 +747,29 @@ function removeMarkById(markId: string) {
   syncHandle();
 }
 
-function focusRowById(markId: string) {
+function locateMarkById(markId: string) {
   const i = marks.findIndex((m) => m.id === markId);
   if (i < 0) return;
+  const mark = marks[i];
   setPicking(false);
   creating.value = false;
   index.value = i;
-  handleActive.value = marks[i].visible;
+  mark.visible = true;
+  handleActive.value = true;
   syncHandle();
+  const engine = props.engine();
+  if (!engine) return;
+  const world = engine.annotationPosition(mark.modelId, mark.point, false);
+  if (!world) return;
+  const pad = 2.0;
+  engine.focusBounds(
+    [world[0] - pad, world[1] - pad, world[2] - pad],
+    [world[0] + pad, world[1] + pad, world[2] + pad],
+  );
+}
+
+function focusRowById(markId: string) {
+  locateMarkById(markId);
 }
 
 function toggleEditById(markId: string) {
@@ -856,14 +800,6 @@ function finishEditForm() {
   expandedId.value = null;
   error.value = '';
   emit('editor-open', false);
-}
-
-function markSummary(mark: AnnotationMark): string {
-  const parts: string[] = [];
-  if (mark.media.length) parts.push(`${mark.media.length} 个媒体`);
-  const m = props.models.find((item) => item.id === mark.modelId);
-  if (m?.name) parts.push(m.name);
-  return parts.join(' · ') || '标注点';
 }
 
 function startCreateByCoord() {
@@ -1419,7 +1355,6 @@ onUnmounted(() => {
             <span class="ann-row-name" :title="m.title.trim() || '标注 ' + (i + 1)">
               {{ m.title.trim() || '标注 ' + (i + 1) }}
             </span>
-            <small class="ann-row-meta">{{ markSummary(m) }}</small>
           </div>
           <div class="ann-row-acts">
             <button
@@ -1497,30 +1432,7 @@ onUnmounted(() => {
           <div class="media-add-actions">
             <button type="button" class="media-add-btn" @click="attachLocalMedia('image')">附加图片</button>
             <button type="button" class="media-add-btn" @click="attachLocalMedia('video')">附加视频</button>
-            <button type="button" class="media-add-btn" @click="openAddressEditor('image')">粘贴地址</button>
             <button type="button" class="media-add-btn" @click="hostPickerOpen = true">本地目录</button>
-          </div>
-
-          <div v-if="addressEditor.open" class="media-address-form">
-            <div class="media-address-row">
-              <select v-model="addressEditor.kind" aria-label="媒体类型">
-                <option value="image">图片</option>
-                <option value="video">视频</option>
-              </select>
-              <input
-                v-model="addressEditor.value"
-                type="text"
-                placeholder="输入 http(s):// 地址或本机路径（如 E:\...\a.mp4）"
-                @keydown.enter.prevent="submitAddressMedia"
-              />
-            </div>
-            <div class="media-address-row">
-              <input v-model="addressEditor.name" type="text" placeholder="可选：显示名称" />
-              <button type="button" class="apply-origin" :disabled="addressEditor.busy" @click="submitAddressMedia">
-                {{ addressEditor.busy ? '校验中…' : '添加' }}
-              </button>
-              <button type="button" class="cancel-origin" @click="addressEditor.open = false">取消</button>
-            </div>
           </div>
 
           <div v-if="formMedia.length" class="media-list">
@@ -2047,7 +1959,7 @@ onUnmounted(() => {
 }
 .media-add-actions {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
 }
 .media-add-btn {
@@ -2055,39 +1967,16 @@ onUnmounted(() => {
   border: 1px solid rgba(148, 163, 184, 0.35) !important;
   color: #e2e8f0 !important;
   border-radius: 4px !important;
-  padding: 5px 8px !important;
+  padding: 5px 4px !important;
   font-size: 12px !important;
   min-height: 28px !important;
+  white-space: nowrap;
   cursor: pointer;
 }
 .media-add-btn:hover {
   border-color: #65eeff !important;
   background: rgba(14, 116, 144, 0.35) !important;
   color: #ffffff !important;
-}
-.media-address-form {
-  display: grid;
-  gap: 6px;
-  padding: 7px;
-  border-radius: 5px;
-  background: rgba(13, 20, 32, 0.85);
-  border: 1px solid var(--line);
-}
-.media-address-row {
-  display: flex;
-  gap: 5px;
-  align-items: center;
-}
-.media-address-row input {
-  flex: 1;
-  min-width: 0;
-  padding: 4px 7px;
-  font-size: 12px;
-}
-.media-address-row select {
-  width: 64px;
-  padding: 4px 4px;
-  font-size: 12px;
 }
 .media-list {
   display: grid;
@@ -2304,13 +2193,6 @@ onUnmounted(() => {
   font-size: 12px;
   font-weight: 500;
   color: #f1f5f9;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.ann-row-meta {
-  font-size: 11px;
-  color: #94a3b8;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

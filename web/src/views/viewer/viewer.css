@@ -190,6 +190,11 @@ h2 { margin: 0; font-size: 14px; font-weight: 600; }
 .viewer-gizmo :deep(.view-cube-scene) { display: grid; place-items: center; }
 .viewer-gizmo :deep(.view-cube) { position: relative; transform-style: preserve-3d; }
 .viewer-gizmo :deep(.cube-face) { position: absolute; inset: 0; padding: 0; }
+.viewer-settings-panel {
+  width: min(326px, calc(100vw - 24px));
+  max-height: 100%;
+  flex: 0 1 auto;
+}
 .scene-manager-panel {
   pointer-events: auto;
   width: min(312px, calc(100vw - 24px));

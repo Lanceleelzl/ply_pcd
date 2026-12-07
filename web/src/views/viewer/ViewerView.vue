@@ -6,6 +6,7 @@ import SceneMeasurements from './SceneMeasurements.vue';
 import type { MeasurementToolMode } from './measurement-math';
 import ViewportCube from '../../components/ViewportCube.vue';
 import ViewportWatermark from '../../components/ViewportWatermark.vue';
+import SourceRootsModal from '../../components/SourceRootsModal.vue';
 import { providers, readMapService, type Provider, type RasterLayer } from './map-service';
 import type { MapOptions } from './project-map';
 import type { ViewerSection } from './viewer-sections';
@@ -1834,6 +1835,7 @@ function stopMeasureTool() {
   updateTool();
 }
 function openManagerTab(tab: ManagerTab) {
+  settingsOpen.value = false;
   if (tab === 'annotations') {
     stopMeasureTool();
   } else if (panel.value === 'annotation') {
@@ -1865,6 +1867,7 @@ function selectMeasureMode(mode: MeasurementToolMode) {
   if (semanticSubEditing.value) semanticSubEditing.value = false;
   transformOpen.value = false;
   measureMode.value = mode;
+  settingsOpen.value = false;
   managerTab.value = 'measurements';
   updateTool();
   canvas.value?.focus();
@@ -1938,12 +1941,20 @@ const layers = reactive<
 >([]);
 const selectedId = ref(0);
 const layersOpen = ref(true);
-type Panel = 'properties' | 'clip' | 'settings' | 'map' | 'vector' | 'annotation';
+const settingsOpen = ref(false);
+const sourceRootsOpen = ref(false);
+type Panel = 'properties' | 'clip' | 'map' | 'vector' | 'annotation';
 const panel = ref<Panel>();
 function togglePanel(next: Panel) {
   const targetPanel = panel.value === next ? undefined : next;
   if (targetPanel === 'clip') stopMeasureTool();
   panel.value = targetPanel;
+}
+function toggleSettings() {
+  settingsOpen.value = !settingsOpen.value;
+  if (settingsOpen.value && managerTab.value) {
+    closeManagerPanel();
+  }
 }
 function selectLayer(id: number) {
   selectedId.value = id;
@@ -4043,7 +4054,7 @@ onUnmounted(() => {
             <span class="ruler-end">精细</span>
           </div>
         </div>
-        <button :aria-expanded="panel === 'settings'" @click="togglePanel('settings')"><ViewerIcon name="settings" />设置</button>
+        <button :aria-expanded="settingsOpen" @click="toggleSettings"><ViewerIcon name="settings" />设置</button>
       </div>
     </div>
     <aside v-if="selected?.gim" class="gim-tree viewer-panel">
@@ -4126,8 +4137,8 @@ onUnmounted(() => {
           </template>
         </div>
       </section>
-      <section v-if="panel" class="viewer-panel" :aria-label="{properties:'模型属性',clip:'剖切',settings:'显示设置',map:'地图',vector:'矢量属性',annotation:'标注属性'}[panel]">
-        <header><h2>{{ {properties:'模型属性',clip:'剖切',settings:'显示设置',map:'地图',vector:'矢量属性',annotation:'标注属性'}[panel] }}</h2>
+      <section v-if="panel" class="viewer-panel" :aria-label="{properties:'模型属性',clip:'剖切',map:'地图',vector:'矢量属性',annotation:'标注属性'}[panel]">
+        <header><h2>{{ {properties:'模型属性',clip:'剖切',map:'地图',vector:'矢量属性',annotation:'标注属性'}[panel] }}</h2>
           <button aria-label="关闭面板" @click="panel = undefined"><ViewerIcon name="close" /></button></header>
         <div class="panel-body">
           <div v-if="panel === 'annotation'" id="annotation-editor-slot"></div>
@@ -4502,167 +4513,6 @@ onUnmounted(() => {
               </div>
             </div>
           </component>
-          <template v-if="panel === 'settings'">
-            <div class="settings-group">
-              <div class="settings-group-head">
-                <span>画面效果</span>
-                <button
-                  type="button"
-                  class="settings-reset-btn"
-                  :disabled="isDefaultGaussianDisplay"
-                  title="恢复默认画面效果"
-                  @click="resetGaussianDisplay"
-                >重置</button>
-              </div>
-              <label class="field">色调映射
-                <select v-model="gaussianToneMapping">
-                  <option v-for="(preset, key) in gaussianToneMappings" :key="key" :value="key">
-                    {{ preset.label }}
-                  </option>
-                </select>
-              </label>
-              <label class="field" :title="gaussianToneMapping === 'none' ? '原始色彩模式下曝光不生效，请切换色调映射曲线' : '调节整体画面亮度（0.85～0.95 更柔和）'">曝光度
-                <span class="range-control" :class="{ disabled: gaussianToneMapping === 'none' }">
-                  <input v-model.number="exposure" type="range" min="0.5" max="1.5" step="0.02" :disabled="gaussianToneMapping === 'none'" />
-                  <output>{{ exposure.toFixed(2) }}</output>
-                </span>
-              </label>
-              <label class="field" title="对细小和远景高斯点启用低通滤波透明度补偿，抑制树冠等区域发白发亮">抗锯齿补偿
-                <select v-model="gaussianAntiAlias">
-                  <option v-for="(preset, key) in gaussianAntiAliases" :key="key" :value="key">
-                    {{ preset.label }}
-                  </option>
-                </select>
-              </label>
-              <label class="field" :title="gaussianAntiAlias === 'off' ? '抗锯齿补偿关闭时不生效' : '滤波方差（0.10 偏锐利，0.15～0.30 更柔和）'">滤波柔和度
-                <span class="range-control" :class="{ disabled: gaussianAntiAlias === 'off' }">
-                  <input v-model.number="gaussianAntiAliasFilterSize" type="range" min="0.05" max="0.4" step="0.05" :disabled="gaussianAntiAlias === 'off'" />
-                  <output>{{ gaussianAntiAliasFilterSize.toFixed(2) }}</output>
-                </span>
-              </label>
-              <label class="field" title="裁剪低透明度浮尘与半透明毛边，默认 0.004 保留最完整柔和过渡">边缘去噪
-                <span class="range-control">
-                  <input v-model.number="alphaClipForward" type="range" min="0.004" max="0.08" step="0.004" />
-                  <output>{{ alphaClipForward.toFixed(3) }}</output>
-                </span>
-              </label>
-              <label class="field">背景底色
-                <select v-model="viewerBackground">
-                  <option v-for="(preset, key) in viewerBackgrounds" :key="key" :value="key">
-                    {{ preset.label }}
-                  </option>
-                </select>
-              </label>
-            </div>
-            <div class="settings-group">
-              <div class="settings-group-head">
-                <span>高级调色</span>
-                <button
-                  type="button"
-                  class="settings-reset-btn"
-                  :disabled="isDefaultColorGrading"
-                  title="恢复默认高级调色参数"
-                  @click="resetColorGrading"
-                >重置</button>
-              </div>
-              <label class="field" title="微降对比度（0.92～0.96）可让亮暗过渡更柔和">对比度
-                <span class="range-control">
-                  <input v-model.number="contrast" type="range" min="0.6" max="1.4" step="0.02" />
-                  <output>{{ contrast.toFixed(2) }}</output>
-                </span>
-              </label>
-              <label class="field" title="略降饱和度可减少植被和亮部的刺眼感">饱和度
-                <span class="range-control">
-                  <input v-model.number="saturation" type="range" min="0.5" max="1.5" step="0.02" />
-                  <output>{{ saturation.toFixed(2) }}</output>
-                </span>
-              </label>
-              <label class="field" title="负值柔和压制树冠顶部与反光高光溢出，不影响暗部">高光抑制
-                <span class="range-control">
-                  <input v-model.number="highlights" type="range" min="-1.5" max="1.5" step="0.05" />
-                  <output>{{ highlights >= 0 ? '+' + highlights.toFixed(2) : highlights.toFixed(2) }}</output>
-                </span>
-              </label>
-              <label class="field" title="正值轻微提亮暗部细节，避免树冠阴影死黑">阴影提亮
-                <span class="range-control">
-                  <input v-model.number="shadows" type="range" min="-1.5" max="1.5" step="0.05" />
-                  <output>{{ shadows >= 0 ? '+' + shadows.toFixed(2) : shadows.toFixed(2) }}</output>
-                </span>
-              </label>
-              <label class="field" title="CAS 自适应微锐化，补回抗锯齿滤波后的细腻纹理">锐化增强
-                <span class="range-control">
-                  <input v-model.number="sharpness" type="range" min="0" max="0.6" step="0.02" />
-                  <output>{{ sharpness.toFixed(2) }}</output>
-                </span>
-              </label>
-            </div>
-            <div class="settings-group">
-              <div class="settings-group-head">
-                <span>渲染与性能</span>
-              </div>
-              <label class="field">渲染分辨率
-                <select v-model="nativeResolution" :title="renderDimensions ? `当前绘制像素：${renderDimensions}` : undefined">
-                  <option :value="true">原生（高清）</option>
-                  <option :value="false">标准（性能）</option>
-                </select>
-              </label>
-              <label class="field" title="性能刻度尺最右端（精细）对应的高斯点预算上限，单位：万点">性能上限
-                <div class="quality-max-row">
-                  <input v-model.number="qualityMaxMillion" type="number" min="300" max="6000" step="100" />
-                  <span class="quality-max-unit">万</span>
-                  <button v-if="gpuHardwareInfo" type="button" class="mini-reset-btn" title="按当前显卡自动填入推荐上限" @click="resetQualityMaxToHardware">推荐</button>
-                </div>
-              </label>
-              <div v-if="gpuHardwareInfo" class="hw-hint-card">
-                <div class="hw-hint-title">当前硬件</div>
-                <div class="hw-hint-gpu">{{ gpuHardwareInfo.gpu }}</div>
-                <div class="hw-hint-meta">建议上限 {{ gpuHardwareInfo.recommendedMaxMillion }} 万点 · 纹理上限 {{ gpuHardwareInfo.maxTextureSize }}</div>
-              </div>
-              <p v-if="renderQualityHint" class="quality-hint" role="note">{{ renderQualityHint }}</p>
-              <label class="field" title="越小保留的远景细碎枝叶与线缆越多，越大越省性能">细节保留
-                <select v-model.number="minPixelSize">
-                  <option :value="1">精细 · 1 px</option>
-                  <option :value="2">标准 · 2 px</option>
-                  <option :value="3">精简 · 3 px</option>
-                </select>
-              </label>
-              <label class="field" title="高精度模式减少色彩断层与几何抖动，会略增显存占用">缓冲精度
-                <select v-model="highPrecisionBuffer">
-                  <option :value="false">标准（紧凑）</option>
-                  <option :value="true">高精度（32 B）</option>
-                </select>
-              </label>
-              <label class="field" title="调整透视视角宽窄（45° 畸变小更扎实，60° 视野更广）">视角 FOV
-                <span class="range-control">
-                  <input v-model.number="cameraFov" type="range" min="30" max="75" step="1" />
-                  <output>{{ cameraFov }}°</output>
-                </span>
-              </label>
-              <label class="field" title="球谐颜色随视角旋转的重算角度，越小反光过渡越丝滑">SH 刷新
-                <select v-model.number="shUpdateAngle">
-                  <option :value="0">实时 · 0°</option>
-                  <option :value="2">细腻 · 2°</option>
-                  <option :value="10">标准 · 10°</option>
-                </select>
-              </label>
-              <label class="toggle" title="按到相机真实距离排序，大角度旋转环视时减少画面闪烁">径向排序（防旋转闪烁）<input v-model="radialSorting" type="checkbox" /></label>
-            </div>
-            <div class="settings-group">
-              <div class="settings-group-head">
-                <span>场景辅助</span>
-              </div>
-              <label class="field">标注视距
-                <select v-model.number="vectorLabelMaxDist">
-                  <option :value="150">近景 · 150 m</option>
-                  <option :value="400">中景 · 400 m</option>
-                  <option :value="1000">远景 · 1000 m</option>
-                  <option :value="0">不限距离</option>
-                </select>
-              </label>
-              <label class="toggle">XOY 平面网格<input v-model="showGrid" type="checkbox" /></label>
-              <label class="toggle">XYZ 坐标轴<input v-model="showAxes" type="checkbox" /></label>
-            </div>
-          </template>
         </div>
       </section>
     </aside>
@@ -4695,6 +4545,179 @@ onUnmounted(() => {
           <div v-show="managerTab === 'measurements'" id="measure-manager-slot"></div>
         </div>
       </aside>
+      <section v-if="settingsOpen" class="viewer-panel viewer-settings-panel" aria-label="显示设置">
+        <header>
+          <h2>显示设置</h2>
+          <button aria-label="关闭显示设置" @click="settingsOpen = false"><ViewerIcon name="close" /></button>
+        </header>
+        <div class="panel-body">
+          <div class="settings-group">
+            <div class="settings-group-head">
+              <span>本地数据</span>
+            </div>
+            <button type="button" class="apply-origin" @click="sourceRootsOpen = true">设置数据目录</button>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-head">
+              <span>画面效果</span>
+              <button
+                type="button"
+                class="settings-reset-btn"
+                :disabled="isDefaultGaussianDisplay"
+                title="恢复默认画面效果"
+                @click="resetGaussianDisplay"
+              >重置</button>
+            </div>
+            <label class="field">色调映射
+              <select v-model="gaussianToneMapping">
+                <option v-for="(preset, key) in gaussianToneMappings" :key="key" :value="key">
+                  {{ preset.label }}
+                </option>
+              </select>
+            </label>
+            <label class="field" :title="gaussianToneMapping === 'none' ? '原始色彩模式下曝光不生效，请切换色调映射曲线' : '调节整体画面亮度（0.85～0.95 更柔和）'">曝光度
+              <span class="range-control" :class="{ disabled: gaussianToneMapping === 'none' }">
+                <input v-model.number="exposure" type="range" min="0.5" max="1.5" step="0.02" :disabled="gaussianToneMapping === 'none'" />
+                <output>{{ exposure.toFixed(2) }}</output>
+              </span>
+            </label>
+            <label class="field" title="对细小和远景高斯点启用低通滤波透明度补偿，抑制树冠等区域发白发亮">抗锯齿补偿
+              <select v-model="gaussianAntiAlias">
+                <option v-for="(preset, key) in gaussianAntiAliases" :key="key" :value="key">
+                  {{ preset.label }}
+                </option>
+              </select>
+            </label>
+            <label class="field" :title="gaussianAntiAlias === 'off' ? '抗锯齿补偿关闭时不生效' : '滤波方差（0.10 偏锐利，0.15～0.30 更柔和）'">滤波柔和度
+              <span class="range-control" :class="{ disabled: gaussianAntiAlias === 'off' }">
+                <input v-model.number="gaussianAntiAliasFilterSize" type="range" min="0.05" max="0.4" step="0.05" :disabled="gaussianAntiAlias === 'off'" />
+                <output>{{ gaussianAntiAliasFilterSize.toFixed(2) }}</output>
+              </span>
+            </label>
+            <label class="field" title="裁剪低透明度浮尘与半透明毛边，默认 0.004 保留最完整柔和过渡">边缘去噪
+              <span class="range-control">
+                <input v-model.number="alphaClipForward" type="range" min="0.004" max="0.08" step="0.004" />
+                <output>{{ alphaClipForward.toFixed(3) }}</output>
+              </span>
+            </label>
+            <label class="field">背景底色
+              <select v-model="viewerBackground">
+                <option v-for="(preset, key) in viewerBackgrounds" :key="key" :value="key">
+                  {{ preset.label }}
+                </option>
+              </select>
+            </label>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-head">
+              <span>高级调色</span>
+              <button
+                type="button"
+                class="settings-reset-btn"
+                :disabled="isDefaultColorGrading"
+                title="恢复默认高级调色参数"
+                @click="resetColorGrading"
+              >重置</button>
+            </div>
+            <label class="field" title="微降对比度（0.92～0.96）可让亮暗过渡更柔和">对比度
+              <span class="range-control">
+                <input v-model.number="contrast" type="range" min="0.6" max="1.4" step="0.02" />
+                <output>{{ contrast.toFixed(2) }}</output>
+              </span>
+            </label>
+            <label class="field" title="略降饱和度可减少植被和亮部的刺眼感">饱和度
+              <span class="range-control">
+                <input v-model.number="saturation" type="range" min="0.5" max="1.5" step="0.02" />
+                <output>{{ saturation.toFixed(2) }}</output>
+              </span>
+            </label>
+            <label class="field" title="负值柔和压制树冠顶部与反光高光溢出，不影响暗部">高光抑制
+              <span class="range-control">
+                <input v-model.number="highlights" type="range" min="-1.5" max="1.5" step="0.05" />
+                <output>{{ highlights >= 0 ? '+' + highlights.toFixed(2) : highlights.toFixed(2) }}</output>
+              </span>
+            </label>
+            <label class="field" title="正值轻微提亮暗部细节，避免树冠阴影死黑">阴影提亮
+              <span class="range-control">
+                <input v-model.number="shadows" type="range" min="-1.5" max="1.5" step="0.05" />
+                <output>{{ shadows >= 0 ? '+' + shadows.toFixed(2) : shadows.toFixed(2) }}</output>
+              </span>
+            </label>
+            <label class="field" title="CAS 自适应微锐化，补回抗锯齿滤波后的细腻纹理">锐化增强
+              <span class="range-control">
+                <input v-model.number="sharpness" type="range" min="0" max="0.6" step="0.02" />
+                <output>{{ sharpness.toFixed(2) }}</output>
+              </span>
+            </label>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-head">
+              <span>渲染与性能</span>
+            </div>
+            <label class="field">渲染分辨率
+              <select v-model="nativeResolution" :title="renderDimensions ? `当前绘制像素：${renderDimensions}` : undefined">
+                <option :value="true">原生（高清）</option>
+                <option :value="false">标准（性能）</option>
+              </select>
+            </label>
+            <label class="field" title="性能刻度尺最右端（精细）对应的高斯点预算上限，单位：万点">性能上限
+              <div class="quality-max-row">
+                <input v-model.number="qualityMaxMillion" type="number" min="300" max="6000" step="100" />
+                <span class="quality-max-unit">万</span>
+                <button v-if="gpuHardwareInfo" type="button" class="mini-reset-btn" title="按当前显卡自动填入推荐上限" @click="resetQualityMaxToHardware">推荐</button>
+              </div>
+            </label>
+            <div v-if="gpuHardwareInfo" class="hw-hint-card">
+              <div class="hw-hint-title">当前硬件</div>
+              <div class="hw-hint-gpu">{{ gpuHardwareInfo.gpu }}</div>
+              <div class="hw-hint-meta">建议上限 {{ gpuHardwareInfo.recommendedMaxMillion }} 万点 · 纹理上限 {{ gpuHardwareInfo.maxTextureSize }}</div>
+            </div>
+            <p v-if="renderQualityHint" class="quality-hint" role="note">{{ renderQualityHint }}</p>
+            <label class="field" title="越小保留的远景细碎枝叶与线缆越多，越大越省性能">细节保留
+              <select v-model.number="minPixelSize">
+                <option :value="1">精细 · 1 px</option>
+                <option :value="2">标准 · 2 px</option>
+                <option :value="3">精简 · 3 px</option>
+              </select>
+            </label>
+            <label class="field" title="高精度模式减少色彩断层与几何抖动，会略增显存占用">缓冲精度
+              <select v-model="highPrecisionBuffer">
+                <option :value="false">标准（紧凑）</option>
+                <option :value="true">高精度（32 B）</option>
+              </select>
+            </label>
+            <label class="field" title="调整透视视角宽窄（45° 畸变小更扎实，60° 视野更广）">视角 FOV
+              <span class="range-control">
+                <input v-model.number="cameraFov" type="range" min="30" max="75" step="1" />
+                <output>{{ cameraFov }}°</output>
+              </span>
+            </label>
+            <label class="field" title="球谐颜色随视角旋转的重算角度，越小反光过渡越丝滑">SH 刷新
+              <select v-model.number="shUpdateAngle">
+                <option :value="0">实时 · 0°</option>
+                <option :value="2">细腻 · 2°</option>
+                <option :value="10">标准 · 10°</option>
+              </select>
+            </label>
+            <label class="toggle" title="按到相机真实距离排序，大角度旋转环视时减少画面闪烁">径向排序（防旋转闪烁）<input v-model="radialSorting" type="checkbox" /></label>
+          </div>
+          <div class="settings-group">
+            <div class="settings-group-head">
+              <span>场景辅助</span>
+            </div>
+            <label class="field">标注视距
+              <select v-model.number="vectorLabelMaxDist">
+                <option :value="150">近景 · 150 m</option>
+                <option :value="400">中景 · 400 m</option>
+                <option :value="1000">远景 · 1000 m</option>
+                <option :value="0">不限距离</option>
+              </select>
+            </label>
+            <label class="toggle">XOY 平面网格<input v-model="showGrid" type="checkbox" /></label>
+            <label class="toggle">XYZ 坐标轴<input v-model="showAxes" type="checkbox" /></label>
+          </div>
+        </div>
+      </section>
     </div>
     <CoordinateAnnotations
       ref="annotationsRef"
@@ -4868,6 +4891,7 @@ onUnmounted(() => {
       </div>
       <button type="button" class="sem-task-cancel" @click="cancelRunningSemanticTask">取消计算</button>
     </div>
+    <SourceRootsModal :open="sourceRootsOpen" @close="sourceRootsOpen = false" />
     <ViewportWatermark :module="gimMode ? 'gim' : 'viewer'" :bottom-offset="10" :right-offset="12" />
     <footer><span role="status">{{ message || (layers.find(l => l.status === '正在读取本地模型') ? '正在读取本地模型' : '') || stats || '可拖入本地模型文件或文件夹' }}</span>
       <span v-if="mapLoaded && parentVisible">{{ attribution }}</span>
