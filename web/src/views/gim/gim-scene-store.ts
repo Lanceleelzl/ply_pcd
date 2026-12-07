@@ -1,5 +1,5 @@
 import type { TransformParameters } from '../../coordinate-math';
-import type { PickedFileHandle, PickedHandle } from '../../shared/directory-selection';
+import type { PickedDirectoryHandle, PickedFileHandle, PickedHandle } from '../../shared/directory-selection';
 import type { GeoOrigin } from '../viewer/viewer-origin';
 import type { ViewerSection } from '../viewer/viewer-sections';
 import type { VectorData } from '../viewer/vector-data';
@@ -159,15 +159,23 @@ export function sanitizeVectorDataForSave(data: VectorData): VectorData {
 }
 
 const DB_NAME = 'gim-viewer-scenes-v1';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_NAME = 'scenes';
 const MEDIA_HANDLE_STORE = 'annotation_media_handles';
+const HOST_ROOT_HANDLE_STORE = 'host_root_handles';
 const MAX_SAVED_SCENES = 100;
 
 interface StoredMediaHandleRecord {
   id: string;
   name?: string;
   handle: PickedFileHandle;
+  updatedAt: number;
+}
+
+interface StoredHostRootHandleRecord {
+  rootId: string;
+  name?: string;
+  handle: PickedDirectoryHandle;
   updatedAt: number;
 }
 
@@ -181,6 +189,9 @@ function openDb(): Promise<IDBDatabase> {
       }
       if (!db.objectStoreNames.contains(MEDIA_HANDLE_STORE)) {
         db.createObjectStore(MEDIA_HANDLE_STORE, { keyPath: 'id' });
+      }
+      if (!db.objectStoreNames.contains(HOST_ROOT_HANDLE_STORE)) {
+        db.createObjectStore(HOST_ROOT_HANDLE_STORE, { keyPath: 'rootId' });
       }
     };
     req.onsuccess = () => resolve(req.result);
@@ -307,6 +318,48 @@ export async function getAnnotationMediaHandles(
     // IndexedDB unavailable
   }
   return result;
+}
+
+export async function saveHostRootDirectoryHandle(
+  rootId: string,
+  handle: PickedDirectoryHandle,
+): Promise<void> {
+  const key = rootId.trim();
+  if (!key) return;
+  const db = await openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(HOST_ROOT_HANDLE_STORE, 'readwrite');
+    const rec: StoredHostRootHandleRecord = {
+      rootId: key,
+      name: handle.name,
+      handle,
+      updatedAt: Date.now(),
+    };
+    tx.objectStore(HOST_ROOT_HANDLE_STORE).put(rec);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error('保存本地目录句柄失败'));
+  });
+}
+
+export async function getHostRootDirectoryHandle(
+  rootId: string,
+): Promise<PickedDirectoryHandle | undefined> {
+  const key = rootId.trim();
+  if (!key) return undefined;
+  try {
+    const db = await openDb();
+    return await new Promise<PickedDirectoryHandle | undefined>((resolve) => {
+      const tx = db.transaction(HOST_ROOT_HANDLE_STORE, 'readonly');
+      const req = tx.objectStore(HOST_ROOT_HANDLE_STORE).get(key);
+      req.onsuccess = () => {
+        const rec = req.result as StoredHostRootHandleRecord | undefined;
+        resolve(rec?.handle);
+      };
+      req.onerror = () => resolve(undefined);
+    });
+  } catch {
+    return undefined;
+  }
 }
 
 export async function pruneOrphanAnnotationMediaHandles(): Promise<void> {

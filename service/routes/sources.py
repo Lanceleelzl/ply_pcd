@@ -72,9 +72,34 @@ def _verify_media_ticket(secret_key: bytes, ticket: str) -> tuple[str, str]:
     return root_id, relative_path
 
 
-def create_source_router(registry: SourceRegistry, config_dir: Path | None = None) -> APIRouter:
+def _load_or_create_media_ticket_secret(runtime_root: Path | None) -> bytes:
+    if runtime_root is None:
+        return secrets.token_bytes(32)
+    secret_path = runtime_root / ".media-ticket-secret"
+    try:
+        if secret_path.is_file():
+            raw = secret_path.read_text(encoding="ascii").strip()
+            decoded = bytes.fromhex(raw)
+            if len(decoded) == 32:
+                return decoded
+    except (OSError, ValueError):
+        pass
+    secret = secrets.token_bytes(32)
+    try:
+        runtime_root.mkdir(parents=True, exist_ok=True)
+        secret_path.write_text(secret.hex(), encoding="ascii")
+    except OSError:
+        pass
+    return secret
+
+
+def create_source_router(
+    registry: SourceRegistry,
+    config_dir: Path | None = None,
+    runtime_root: Path | None = None,
+) -> APIRouter:
     router = APIRouter(prefix="/api/v2/sources", tags=["sources"])
-    media_ticket_secret = secrets.token_bytes(32)
+    media_ticket_secret = _load_or_create_media_ticket_secret(runtime_root)
 
     @router.get("/roots")
     def list_roots() -> dict:

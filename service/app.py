@@ -100,7 +100,7 @@ _running_processes: dict[str, asyncio.subprocess.Process] = {}
 _object_storage = create_object_storage(OBJECT_STORAGE_SETTINGS)
 _config_dir = resolve_config_dir()
 _source_registry = SourceRegistry(load_source_roots_from_env_and_config(_config_dir))
-app.include_router(create_source_router(_source_registry, config_dir=_config_dir))
+app.include_router(create_source_router(_source_registry, config_dir=_config_dir, runtime_root=RUNTIME_ROOT))
 _streaming_tasks = StreamingTasks(RUNTIME_ROOT, [NODE_PATH, SPLAT_TRANSFORM_PATH], WORKER_PATH, SOURCE_RETENTION_HOURS, source_registry=_source_registry)
 _merge_tasks = MergeTasks(RUNTIME_ROOT, [NODE_PATH, SPLAT_TRANSFORM_PATH], source_registry=_source_registry)
 _editor_tasks = EditorTasks(RUNTIME_ROOT, [NODE_PATH, SPLAT_TRANSFORM_PATH], WORKER_PATH, SOURCE_RETENTION_HOURS, source_registry=_source_registry)

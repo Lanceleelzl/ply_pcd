@@ -63,7 +63,7 @@ async def _asgi_request(
     return status_code, resp_headers, b"".join(chunks)
 
 
-def _build_app(media_root: Path, *, auth_enabled: bool = True):
+def _build_app(media_root: Path, *, auth_enabled: bool = True, runtime_root: Path | None = None):
     api_key = "test-media-key-123"
     digest = hashlib.sha256(api_key.encode("utf-8")).hexdigest()
     app = FastAPI()
@@ -72,7 +72,7 @@ def _build_app(media_root: Path, *, auth_enabled: bool = True):
         authenticator=ApiKeyAuthenticator(auth_enabled, f"tester:user:{digest}" if auth_enabled else ""),
     )
     registry = SourceRegistry([SourceRoot("media", "巡检媒体", media_root)])
-    app.include_router(create_source_router(registry))
+    app.include_router(create_source_router(registry, runtime_root=runtime_root))
     return app, {"X-API-Key": api_key, "Content-Type": "application/json"}
 
 
@@ -185,6 +185,35 @@ class SourceMediaStreamingTests(unittest.TestCase):
                 )
             )
             self.assertEqual(status, 403)
+
+    def test_media_ticket_survives_router_restart_with_persisted_runtime_secret(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            media_dir = tmp_path / "media"
+            runtime_dir = tmp_path / "runtime"
+            media_dir.mkdir()
+            img = media_dir / "photo.png"
+            img_bytes = b"\x89PNG\r\n\x1a\n" + b"Z" * 24
+            img.write_bytes(img_bytes)
+
+            app1, headers = _build_app(media_dir, auth_enabled=True, runtime_root=runtime_dir)
+            status, _, raw = asyncio.run(
+                _asgi_request(
+                    app1,
+                    "POST",
+                    "/api/v2/sources/media-ticket",
+                    headers=headers,
+                    body=json.dumps({"root_id": "media", "relative_path": "photo.png"}).encode(),
+                )
+            )
+            self.assertEqual(status, 200)
+            ticket_url = json.loads(raw.decode("utf-8"))["url"]
+
+            # Simulate backend process restart with the same runtime_root
+            app2, _ = _build_app(media_dir, auth_enabled=True, runtime_root=runtime_dir)
+            status, _, content = asyncio.run(_asgi_request(app2, "GET", ticket_url))
+            self.assertEqual(status, 200)
+            self.assertEqual(content, img_bytes)
 
 
 if __name__ == "__main__":
