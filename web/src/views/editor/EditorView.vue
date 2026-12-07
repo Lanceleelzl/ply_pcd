@@ -1265,8 +1265,8 @@ async function downloadManifest(version: string, level: number, format: 'ply' | 
 .editor-volume-edit h3 { margin: 0; font-size: 14px; }
 .editor-panel label { display: block; margin: 10px 0; }.editor-panel :is(input[type=number], select) { box-sizing: border-box; width: 100%; margin-top: 4px; padding: 7px; border: 1px solid #42617d; border-radius: 5px; background: #091828; color: #edf5ff; }
 .editor-panel input[type=checkbox] { margin-right: 7px; }.editor-panel p { color: #c0d1e0; line-height: 1.45; }
-.editor-size { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }.editor-rule { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 6px; border-top: 1px solid #324b63; border-left: 3px solid transparent; border-radius: 4px; cursor: pointer; }
-.editor-rule.selected { border-left-color: #f6d265; background: #243f58; }
+.editor-size { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }.editor-rule { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 4px 6px; border-top: 1px solid #324b63; border-radius: 4px; cursor: pointer; }
+.editor-rule.selected { background: #243f58; }
 .editor-quaternion { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .editor-clip-row { display: grid; grid-template-columns: 20px 1fr 1fr; gap: 6px; margin: 6px 0; }.editor-clip-row input { min-width: 0; padding: 6px; border: 1px solid #42617d; border-radius: 5px; background: #091828; color: #edf5ff; }
 .editor-vertex-row { grid-template-columns: 20px 1fr 1fr auto; }

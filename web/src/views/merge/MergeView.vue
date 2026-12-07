@@ -1846,7 +1846,7 @@ a { color: #78d6b8; } .merge-workspace { display: grid; grid-template-columns: m
 .model-files { min-width: 0; }
 .model-files input[type=file] { margin-top: 0; }
 .model-files ol { padding-left: 24px; }
-.coordinate-preview { min-width: 0; padding: 8px 12px; border-left: 3px solid #65d9b4; background: #102036; }
+.coordinate-preview { min-width: 0; padding: 8px 12px; border: 1px solid #29394e; border-radius: 6px; background: #102036; }
 .coordinate-table-scroll { max-width: 100%; overflow-x: auto; }
 .coordinate-preview table { width: 100%; border-collapse: collapse; font-size: 12px; }
 .coordinate-preview th, .coordinate-preview td { padding: 6px; border-bottom: 1px solid #385574; text-align: left; white-space: nowrap; }

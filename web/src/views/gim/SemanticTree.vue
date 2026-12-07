@@ -266,7 +266,6 @@ function kindText(kind: SemanticTreeNode['kind']): string {
 .semantic-row.inherited-active {
   background: rgba(6, 182, 212, 0.14);
   color: #e0f2fe;
-  box-shadow: inset 2px 0 0 rgba(34, 211, 238, 0.65);
 }
 .semantic-caret {
   width: 12px;
