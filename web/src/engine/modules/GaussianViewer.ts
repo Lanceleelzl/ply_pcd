@@ -1332,6 +1332,10 @@ export class GaussianViewer {
     const layer = this.layers.get(id);
     const pt = layer?.vector?.getTowerPoint(towerId);
     if (!pt || !this.camera) return false;
+    if (this.scene?.camera.camera?.projection === pc.PROJECTION_PERSPECTIVE) {
+      this.camera.setFocus(new pc.Vec3(pt[0], pt[1], pt[2]), 3);
+      return true;
+    }
     const radius = 6;
     const min = new pc.Vec3(pt[0] - radius, pt[1] - radius, pt[2] - 3.5);
     const max = new pc.Vec3(pt[0] + radius, pt[1] + radius, pt[2] + 3.5);
