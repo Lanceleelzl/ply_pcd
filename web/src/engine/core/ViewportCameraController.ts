@@ -249,7 +249,19 @@ export class ViewportCameraController {
     return clampedDelta > 0 && requested >= limit;
   }
 
-  setProjection(orthographic: boolean): void {
+  setProjection(orthographic: boolean, matchPerspectiveScale = false): void {
+    const camera = this.camera.camera!;
+    if (orthographic && matchPerspectiveScale && camera.projection === pc.PROJECTION_PERSPECTIVE) {
+      const aspect = Math.max(1, this.canvas.clientWidth) / Math.max(1, this.canvas.clientHeight);
+      this.orthoHeight = this.distance * Math.tan(camera.fov * Math.PI / 360)
+        / (camera.horizontalFov ? aspect : 1);
+    }
+    if (!orthographic && camera.projection === pc.PROJECTION_ORTHOGRAPHIC) {
+      const aspect = Math.max(1, this.canvas.clientWidth) / Math.max(1, this.canvas.clientHeight);
+      const halfSpan = this.orthoHeight * (camera.horizontalFov ? aspect : 1);
+      this.distance = halfSpan / Math.tan(camera.fov * Math.PI / 360);
+      this.update();
+    }
     this.camera.camera!.projection = orthographic ? pc.PROJECTION_ORTHOGRAPHIC : pc.PROJECTION_PERSPECTIVE;
     this.camera.camera!.orthoHeight = this.orthoHeight;
   }

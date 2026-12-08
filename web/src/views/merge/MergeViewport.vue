@@ -284,9 +284,11 @@ function selectModel() {
   }
 }
 function top() {
+  const fromPerspective = viewMode.value === '3d';
+  adaptiveNav?.cancelClickMove();
   viewMode.value = '2d';
   topLocked.value = true;
-  camera?.setProjection(true);
+  camera?.setProjection(true, fromPerspective);
   camera?.setViewDirection(new pc.Vec3(0, 0, 1), new pc.Vec3(0, 1, 0));
 }
 function isometric() {
@@ -313,7 +315,6 @@ function perspective() {
   viewMode.value = '3d';
   topLocked.value = false;
   camera?.setProjection(false);
-  camera?.setViewDirection(new pc.Vec3(1, -1, 1), new pc.Vec3(0, 0, 1));
 }
 function cycleViewMode() {
   if (viewMode.value === '2d') isometric();

@@ -40,8 +40,16 @@ test('camera direction, orbit and projection work without view controls or DOM q
   assert.ok(camera.getPosition().equals(position));
   controller.setProjection(false);
   assert.equal(camera.camera!.projection, pc.PROJECTION_PERSPECTIVE);
+  assert.ok(camera.forward.dot(direction) < -0.99999);
+  assert.ok(controller.observationCenter.equals(pc.Vec3.ZERO));
+  assert.ok(Math.abs(controller.navigationDistance * Math.tan(camera.camera!.fov * Math.PI / 360)
+    - camera.camera!.orthoHeight) < 1e-6);
   controller.zoom(100);
   assert.ok(camera.getPosition().distance(position) > 0.1);
+  const expectedHeight = controller.navigationDistance * Math.tan(camera.camera!.fov * Math.PI / 360);
+  controller.setProjection(true, true);
+  assert.ok(Math.abs(camera.camera!.orthoHeight - expectedHeight) < 1e-6);
+  controller.setProjection(false);
   const radius = camera.getPosition().length();
   for (const [yaw, pitch] of [[35, 20], [70, 130], [-50, -220]]) {
     controller.orbit(yaw, pitch);
