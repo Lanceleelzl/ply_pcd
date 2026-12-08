@@ -58,6 +58,7 @@ import {
   listSavedScenes,
   parseSceneConfig,
   sanitizeAnnotationMedia,
+  sanitizeTowerOverrides,
   sanitizeVectorDataForSave,
   saveAnnotationMediaHandles,
   saveSceneRecord,
@@ -3218,6 +3219,7 @@ function buildCurrentSceneRecord(name: string): SavedSceneRecord {
     clampFrameToSlope: v.clampFrameToSlope,
     elevationFileName: v.elevationFileName,
     elevationSummary: v.elevationSummary,
+    towerOverrides: sanitizeTowerOverrides(toRaw(v.towerOverrides)),
     data: sanitizeVectorDataForSave(toRaw(v.data)),
   }));
   return {
@@ -3611,6 +3613,7 @@ async function loadSceneWithItems(
             : [firstPoint[0], firstPoint[1], firstShape.mode === '绝对高度' ? firstPoint[2] : 0],
         };
       const id = nextLayerId++;
+      const restoredTowerOverrides = sanitizeTowerOverrides(vecRec.towerOverrides) ?? {};
       const vecOptions = {
         projectToGaussian: vecRec.projectionMode !== 'off',
         projectionMode: vecRec.projectionMode,
@@ -3626,6 +3629,7 @@ async function loadSceneWithItems(
         showOuterAuxPoints: vecRec.showOuterAuxPoints ?? false,
         heightOffset: vecRec.heightOffset ?? 0,
         clampFrameToSlope: vecRec.clampFrameToSlope ?? false,
+        towerOverrides: { ...restoredTowerOverrides },
       };
       try {
         await viewer.addVector(id, data, origin, vecOptions);
@@ -3656,7 +3660,7 @@ async function loadSceneWithItems(
           clampFrameToSlope: vecOptions.clampFrameToSlope,
           elevationFileName: vecRec.elevationFileName,
           elevationSummary: vecRec.elevationSummary,
-          towerOverrides: {},
+          towerOverrides: restoredTowerOverrides,
           isTowerList: towerInfo.isTowerList,
           towers: towerInfo.items,
           towersExpanded: true,

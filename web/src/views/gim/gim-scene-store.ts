@@ -8,6 +8,8 @@ import type {
   CoordLabelMode,
   GaussianProjectionMode,
   LabelLeaderMode,
+  TowerLabelStyle,
+  TowerOverride,
 } from '../viewer/vector-projection';
 
 export interface SavedLayerRecord {
@@ -120,7 +122,31 @@ export interface SavedVectorRecord {
   clampFrameToSlope?: boolean;
   elevationFileName?: string;
   elevationSummary?: string;
+  towerOverrides?: Record<string, TowerOverride>;
   data: VectorData;
+}
+
+const TOWER_LABEL_STYLES = new Set<TowerLabelStyle>(['inherit', 'side', 'pole', 'above', 'hidden']);
+
+export function sanitizeTowerOverrides(raw: unknown): Record<string, TowerOverride> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const result: Record<string, TowerOverride> = {};
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    const id = key.trim();
+    if (!id || !val || typeof val !== 'object' || Array.isArray(val)) continue;
+    const item = val as Record<string, unknown>;
+    const cleaned: TowerOverride = {};
+    if (typeof item.visible === 'boolean') cleaned.visible = item.visible;
+    if (typeof item.labelStyle === 'string' && TOWER_LABEL_STYLES.has(item.labelStyle as TowerLabelStyle)) {
+      cleaned.labelStyle = item.labelStyle as TowerLabelStyle;
+    }
+    if (typeof item.labelOffset === 'number' && Number.isFinite(item.labelOffset) && item.labelOffset > 0) {
+      cleaned.labelOffset = item.labelOffset;
+    }
+    if (typeof item.showFrameVertices === 'boolean') cleaned.showFrameVertices = item.showFrameVertices;
+    if (Object.keys(cleaned).length > 0) result[id] = cleaned;
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
 }
 
 export interface SavedSceneRecord {
@@ -458,7 +484,15 @@ export function serializeSceneConfig(record: SavedSceneRecord): string {
     sceneSections: record.sceneSections,
     layers: record.layers.map(({ handle: _handle, ...rest }) => rest),
     vectors: record.vectors?.length
-      ? record.vectors.map((v) => ({ ...v, data: sanitizeVectorDataForSave(v.data) }))
+      ? record.vectors.map((v) => {
+          const towerOverrides = sanitizeTowerOverrides(v.towerOverrides);
+          const { towerOverrides: _origOverrides, ...rest } = v;
+          return {
+            ...rest,
+            ...(towerOverrides ? { towerOverrides } : {}),
+            data: sanitizeVectorDataForSave(v.data),
+          };
+        })
       : undefined,
     annotations: record.annotations?.length
       ? record.annotations.map((a) => {
@@ -761,6 +795,7 @@ export function parseSceneConfig(raw: string): SavedSceneRecord {
             clampFrameToSlope: v.clampFrameToSlope === true,
             elevationFileName: typeof v.elevationFileName === 'string' && v.elevationFileName ? v.elevationFileName : undefined,
             elevationSummary: typeof v.elevationSummary === 'string' && v.elevationSummary ? v.elevationSummary : undefined,
+            towerOverrides: sanitizeTowerOverrides(v.towerOverrides),
             data: sanitizeVectorDataForSave(rawData),
           },
         ];

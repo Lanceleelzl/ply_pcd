@@ -94,6 +94,14 @@ test('serialize and parse scene config preserves KML vector layers and display o
         sideLabel: true,
         sideLabelOffset: 80,
         showLineLabels: true,
+        heightOffset: 12.3,
+        clampFrameToSlope: true,
+        elevationFileName: 'control.dat',
+        elevationSummary: '匹配 12 个点位 / 12 个控制点',
+        towerOverrides: {
+          J23: { visible: false, labelStyle: 'side', labelOffset: 96, showFrameVertices: true },
+          Z3: { labelStyle: 'hidden' },
+        },
         data: {
           name: '陶桐220奥维KML.kml',
           format: 'KML',
@@ -126,7 +134,71 @@ test('serialize and parse scene config preserves KML vector layers and display o
   assert.equal(parsed.vectors?.[0].name, '陶桐220奥维KML.kml');
   assert.equal(parsed.vectors?.[0].projectionMode, 'points-and-smooth-lines');
   assert.equal(parsed.vectors?.[0].sideLabelOffset, 80);
+  assert.equal(parsed.vectors?.[0].heightOffset, 12.3);
+  assert.equal(parsed.vectors?.[0].clampFrameToSlope, true);
+  assert.equal(parsed.vectors?.[0].elevationFileName, 'control.dat');
+  assert.equal(parsed.vectors?.[0].elevationSummary, '匹配 12 个点位 / 12 个控制点');
+  assert.deepEqual(parsed.vectors?.[0].towerOverrides, {
+    J23: { visible: false, labelStyle: 'side', labelOffset: 96, showFrameVertices: true },
+    Z3: { labelStyle: 'hidden' },
+  });
   assert.equal(parsed.vectors?.[0].data.features[0].name, 'J23');
+});
+
+test('parseSceneConfig sanitizes invalid vector heightOffset and towerOverrides', () => {
+  const raw = JSON.stringify({
+    ...makeBaseScene(),
+    vectors: [
+      {
+        name: '边界测试.kml',
+        format: 'KML',
+        crs: 'WGS 84',
+        visible: true,
+        overlay: true,
+        projectToGaussian: false,
+        projectionMode: 'off',
+        coordLabelMode: 'tower-default',
+        coordFormat: 'auto',
+        sideLabel: false,
+        sideLabelOffset: 64,
+        showLineLabels: true,
+        heightOffset: 'not-a-number',
+        towerOverrides: {
+          '': { visible: false },
+          Z1: { visible: 'yes', labelStyle: 'invalid-style', labelOffset: -10, showFrameVertices: 1 },
+          Z2: { visible: true, labelStyle: 'pole', labelOffset: 48, showFrameVertices: false },
+          Z3: null,
+        },
+        data: {
+          name: '边界测试.kml',
+          format: 'KML',
+          crs: 'WGS 84',
+          features: [
+            {
+              name: 'Z2',
+              attributes: {},
+              shapes: [
+                {
+                  kind: 'Point',
+                  rings: [[[120.5, 27.8, 10]]],
+                  mode: '绝对高度',
+                  color: '#56d9ffff',
+                  fill: '#00000000',
+                },
+              ],
+            },
+          ],
+        },
+      },
+    ],
+  });
+
+  const parsed = parseSceneConfig(raw);
+  assert.equal(parsed.vectors?.length, 1);
+  assert.equal(parsed.vectors?.[0].heightOffset, 0);
+  assert.deepEqual(parsed.vectors?.[0].towerOverrides, {
+    Z2: { visible: true, labelStyle: 'pole', labelOffset: 48, showFrameVertices: false },
+  });
 });
 
 test('serialize and parse scene config preserves gaussian display settings and legacy boolean tonemap', () => {

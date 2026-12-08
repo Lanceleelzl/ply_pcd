@@ -30,7 +30,7 @@
 .viewer :deep(.clip-handle-label.axis-y) { color: #6af5a4; }
 .viewer :deep(.clip-handle-label.axis-z) { color: #99b6ff; }
 .dock { z-index: 2; }
-.bars { position: absolute; inset: 8px 10px auto; display: flex; align-items: start; justify-content: space-between; gap: 6px; pointer-events: none; z-index: 3; }
+.bars { position: absolute; inset: 8px 10px auto; display: flex; align-items: start; justify-content: space-between; gap: 6px; pointer-events: none; z-index: 6; }
 .bar, .viewer-panel, .choices, footer, .world-limit {
   background: var(--surface);
   border: 1px solid var(--line);
