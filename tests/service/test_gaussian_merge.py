@@ -274,3 +274,120 @@ class GaussianMergeTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "逐模型"):
             validate_regions([{"kind": "per_model", "actions": ["remove_inside"],
                                "polygon": [[0, 0], [1, 0], [0, 1]]}], 2)
+
+    def test_cpp_and_python_engines_match_on_mixed_schema_and_transforms(self):
+        from service.gaussian_merge import find_merge_worker
+        if find_merge_worker() is None:
+            self.skipTest("gaussian_merge_worker binary not built")
+        first = self.root / "sh0.ply"
+        second = self.root / "sh1.ply"
+        out_py = self.root / "merged_py.ply"
+        out_cpp = self.root / "merged_cpp.ply"
+        sample(first, (1000, 2000, 10), [(0, 0, 0), (3, 1, -2), (10, 10, 5)])
+        sh1_header = (
+            "ply\nformat binary_little_endian 1.0\n"
+            "comment epsg 32650\ncomment offsetx 1004\ncomment offsety 2002\ncomment offsetz 12\n"
+            "element vertex 3\n"
+            "property float x\nproperty float y\nproperty float z\n"
+            "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+            "property float opacity\n"
+            "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
+            + "".join(f"property float f_rest_{i}\n" for i in range(9))
+            + "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\nend_header\n"
+        )
+        with second.open("wb") as handle:
+            handle.write(sh1_header.encode("ascii"))
+            for idx, pt in enumerate([(0, 0, 0), (1, -1, 2), (5, 5, 0)]):
+                handle.write(struct.pack("<23f", *pt, 0.5, 0.6, 0.7, 0.8, 0.1, 0.2, 0.3,
+                                         *[float(idx + j) for j in range(9)], 1, 0, 0, 0))
+        half = math.sqrt(0.5)
+        regions = [
+            {"kind": "per_model", "actions": ["remove_inside", "none"],
+             "polygon": [[9, 9], [11, 9], [11, 11], [9, 11]]},
+            {"kind": "per_model", "actions": ["none", "remove_outside"],
+             "polygon": [[-5, -5], [8, -5], [8, 8], [-5, 8]]},
+        ]
+        kwargs = dict(
+            correction=[(0, 0, 0), (1.5, -0.5, 2.0)],
+            rotations=[(1, 0, 0, 0), (half, 0, 0, half)],
+            axes=(1, -3, 2),
+        )
+        res_py = merge_level([first, second], out_py, regions, engine="python", max_sh_degree=1, **kwargs)
+        progress_events = []
+        res_cpp = merge_level([first, second], out_cpp, regions, engine="cpp", max_sh_degree=1,
+                              progress=lambda p, t: progress_events.append((p, t)), **kwargs)
+        # Also verify default mixed-SH alignment drops to lowest (SH0, 14 floats = 56B)
+        out_default = self.root / "merged_default.ply"
+        merge_level([first, second], out_default, regions, engine="cpp", **kwargs)
+        self.assertEqual(read_layout(out_default).stride, 56)
+        self.assertEqual(res_py["count"], res_cpp["count"])
+        self.assertEqual(res_py["by_model"], res_cpp["by_model"])
+        for a, b in zip(res_py["bounds"]["min"], res_cpp["bounds"]["min"]):
+            self.assertAlmostEqual(a, b, places=6)
+        for a, b in zip(res_py["bounds"]["max"], res_cpp["bounds"]["max"]):
+            self.assertAlmostEqual(a, b, places=6)
+        self.assertTrue(progress_events and progress_events[-1][0] == progress_events[-1][1])
+        layout_py = read_layout(out_py)
+        layout_cpp = read_layout(out_cpp)
+        self.assertEqual(layout_py.count, layout_cpp.count)
+        self.assertEqual(layout_py.stride, layout_cpp.stride)
+        with out_py.open("rb") as fp, out_cpp.open("rb") as fc:
+            fp.seek(layout_py.data_start)
+            fc.seek(layout_cpp.data_start)
+            for _ in range(layout_py.count):
+                row_py = struct.unpack("<23f", fp.read(layout_py.stride))
+                row_cpp = struct.unpack("<23f", fc.read(layout_cpp.stride))
+                for v1, v2 in zip(row_py, row_cpp):
+                    self.assertAlmostEqual(v1, v2, places=5)
+
+    def test_cpp_engine_cancellation_cleans_output(self):
+        from service.gaussian_merge import find_merge_worker
+        if find_merge_worker() is None:
+            self.skipTest("gaussian_merge_worker binary not built")
+        src, dst = self.root / "src.ply", self.root / "cancelled.ply"
+        sample(src, (1000, 2000, 10), [(float(i), 0.0, 0.0) for i in range(1000)])
+
+        class StopMerge(Exception):
+            pass
+
+        def cancel_immediately(_p, _t):
+            raise StopMerge()
+
+        with self.assertRaises(StopMerge):
+            merge_level([src], dst, [], engine="cpp", progress=cancel_immediately)
+        self.assertFalse(dst.exists())
+
+    def test_max_sh_degree_zero_strips_sh_rest_for_both_engines(self):
+        from service.gaussian_merge import find_merge_worker, sh_degree_from_fields
+        sh1 = self.root / "sh1_in.ply"
+        sh1_header = (
+            "ply\nformat binary_little_endian 1.0\n"
+            "comment epsg 32650\ncomment offsetx 1000\ncomment offsety 2000\ncomment offsetz 10\n"
+            "element vertex 2\n"
+            "property float x\nproperty float y\nproperty float z\n"
+            "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+            "property float opacity\n"
+            "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
+            + "".join(f"property float f_rest_{i}\n" for i in range(9))
+            + "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\nend_header\n"
+        )
+        with sh1.open("wb") as handle:
+            handle.write(sh1_header.encode("ascii"))
+            handle.write(struct.pack("<23f", 1, 2, 3, 0.5, 0.6, 0.7, 0.8, 0.1, 0.2, 0.3,
+                                     *[9.0] * 9, 1, 0, 0, 0))
+            handle.write(struct.pack("<23f", 4, 5, 6, 0.5, 0.6, 0.7, 0.8, 0.4, 0.5, 0.6,
+                                     *[9.0] * 9, 1, 0, 0, 0))
+        engines = ["python", "cpp"] if find_merge_worker() is not None else ["python"]
+        for eng in engines:
+            out = self.root / f"out_sh0_{eng}.ply"
+            summary = merge_level([sh1], out, [], engine=eng, max_sh_degree=0)
+            self.assertEqual(summary["count"], 2)
+            layout = read_layout(out)
+            self.assertEqual(sh_degree_from_fields(layout.fields), 0)
+            self.assertEqual(layout.stride, 56)
+            with out.open("rb") as f:
+                f.seek(layout.data_start)
+                row = struct.unpack("<14f", f.read(56))
+            self.assertAlmostEqual(row[0], 1.0)
+            self.assertAlmostEqual(row[7], 0.1)
+            self.assertAlmostEqual(row[10], 1.0)

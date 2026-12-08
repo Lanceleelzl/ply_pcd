@@ -1,5 +1,21 @@
 # Roadmap
 
+## 待优化清单
+
+- 2026-12-07 23:09 高斯合并多模型任务首次打开／重启后抽稀点云与边界加载慢（长时间黑屏）：
+  - **现象与根因**：多模型大任务（如 31 模型、单模型 2~6 GB）在服务重启后首次打开时，后端 `service/routes/gaussian_merge.py:_sample_preview_from_sources` 的原始采样缓存仅驻留进程内存，重启后需对全部大 PLY 串行执行约 93 万次随机磁盘 `seek + read`；同时每模型固定抽样 30,000 点（合计约 93 万点），全精度 JSON 响应体积达 40~50 MB，序列化、传输、解析与前端逐点构包围盒均较耗时；且 `web/src/views/merge/MergeViewport.vue` 需等待 `samples` 返回后才执行首次 `camera.fit()`，导致已随任务加载好的边界也长期停留在视野外表现为全黑。
+  - **待优化项（暂不实施，择机处理）**：
+    1. 持久化每模型轻量原始采样缓存：按 `(绝对路径, 文件大小, mtime)` 将每模型 30,000 点以紧凑 float32 二进制（约 360 KB／模型）落盘至任务预览缓存目录，服务重启后直接毫秒级读取复用，避免重复随机扫盘。
+    2. 多模型预览点数自适应与响应瘦身：按模型数量自适应控制总预览点数（如总计约 20~30 万点）并精简坐标序列化小数位，将预览响应从数十 MB 降至数 MB 级。
+    3. 边界优先居中显示：打开已有边界的任务时，在点云返回前先按现有边界包围盒自动居中相机，立即呈现已绘制边界，消除长时间全黑等待感。
+
+- 2026-12-07 23:08 高斯合并运行期间新开同源标签页持续转圈白屏（浏览器 6 条 HTTP/1.1 连接池被慢轮询打满）：
+  - **现象与根因**：大任务（如 30 模型、约 6.76 亿点）执行合并时，`service/routes/gaussian_merge.py` 通过 `asyncio.to_thread` 在主 Python 进程内跑纯 Python 逐点循环 `service/gaussian_merge.py:merge_level`，持续占满 GIL；同时同步路由 `list_merges` / `get_merge` 每次在 `_present_merge` 中重复遍历全部模型并读取 PLY 文件头计算未落盘的 `sh_degree`，导致单次状态查询超过 5 秒超时；前端 `web/src/views/merge/MergeView.vue` 的 3 秒 `setInterval` 轮询缺少防重入互斥锁且每次全量请求 `listMerges()` + `loadMerge(id)`，挂起请求迅速占满同源 6 条 HTTP/1.1 连接，导致新标签页无法建立请求。
+  - **待优化项（待合并任务完成后择机处理）**：
+    1. 前端轮询止血：`web/src/views/merge/MergeView.vue` 的 `refresh()` 增加防重入锁（或改为请求完成后再调度下一次 `setTimeout`），合并进度轮询时仅拉取当前任务 `loadMerge(id)`，不再每 3 秒全量拉取 `listMerges()`。
+    2. 后端状态查询减负：`service/routes/gaussian_merge.py` 将 `sh_degree` 持久化写入 `status.json`，避免 `_present_merge()` 每次轮询重复打开全部大 PLY 读头。
+    3. 后端合并计算脱离主进程 GIL：将 `service/gaussian_merge.py:merge_level` 迁移至独立子进程执行（绕开 GIL，同时可评估 NumPy / C++ 加速以缩短合并耗时）。
+
 ## GIM 模型浏览与内嵌 IFC 支持
 
 - 2026-12-01 12:50 完成 GIM 模型浏览工具（`/gim`）及内嵌 IFC 按需加载收尾与验证：补装 `web-ifc` 依赖，完成 `POST /api/v2/gim/parse` 对 `cbm/dev/phm/prop/fam/mod/stl/ifc` 的流式解包，前端支持装配树浏览、构件显隐与点击拾取、MOD/STL/IFC 几何渲染、工程属性分组展示、坐标与变换本地保存恢复及与高斯图层同场叠加；修复 IFC 范围下拉重复文案、属性栏长字段重叠、内部引用句柄过滤、跨范围 `skipped` 提示残留及 IFC 顶点明暗着色。后端 3 项 GIM 单测（含 IFC 打包）、前端类型检查、生产构建及 Edge 浏览器加载真实 `01.gim`（含 26 项中文名内嵌 IFC）端到端视觉验收均通过。

@@ -15,7 +15,7 @@ import shutil
 from typing import Any
 from urllib.parse import unquote, urlparse
 
-from service.gaussian_merge import read_layout
+from service.gaussian_merge import read_layout, sh_degree_from_fields
 from service.ply_coordinates import read_ply_coordinates
 
 
@@ -428,6 +428,7 @@ class SourceRegistry:
             "name": path.name,
             "bytes": path.stat().st_size,
             "count": layout.count,
+            "sh_degree": sh_degree_from_fields(layout.fields),
             "epsg": coords.get("epsg", ""),
             "offset": coords.get("offset", [None, None, None]),
             "source": coords.get("source", ""),

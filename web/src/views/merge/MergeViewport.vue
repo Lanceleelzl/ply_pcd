@@ -68,9 +68,9 @@ let editingVertex: number | null = null;
 let last = new pc.Vec3();
 let lastRotation = new pc.Quat();
 let fitted = false;
+let fittedFromRegions = false;
 const topLocked = ref(true);
 const compassDegrees = ref(0);
-const originAxisLabels = ref<Array<{ text: string; x: number; y: number; color: string }>>([]);
 const selectedVertex = ref<number | null>(null);
 const selectedVertexScreen = ref<[number, number]>([0, 0]);
 const editHover = ref<{ kind: 'vertex' | 'edge'; index: number; screen: [number, number] } | null>(null);
@@ -118,6 +118,20 @@ function clearEditHover(event: PointerEvent) {
 }
 const colors = MERGE_MODEL_COLORS.map((_, index) => new pc.Color(...mergeModelColorRgb(index)));
 
+function computeRegionBounds() {
+  const min = new pc.Vec3(Infinity, Infinity, -1);
+  const max = new pc.Vec3(-Infinity, -Infinity, 1);
+  for (const region of props.regions) {
+    for (const point of region.polygon) {
+      if (point[0] < min.x) min.x = point[0];
+      if (point[1] < min.y) min.y = point[1];
+      if (point[0] > max.x) max.x = point[0];
+      if (point[1] > max.y) max.y = point[1];
+    }
+  }
+  if (!Number.isFinite(min.x)) return null;
+  return { min, max };
+}
 function computeBounds() {
   const min = new pc.Vec3(Infinity, Infinity, Infinity);
   const max = new pc.Vec3(-Infinity, -Infinity, -Infinity);
@@ -125,8 +139,22 @@ function computeBounds() {
     min.min(new pc.Vec3(point[0], point[1], point[2]));
     max.max(new pc.Vec3(point[0], point[1], point[2]));
   }
-  if (!Number.isFinite(min.x)) return { min: new pc.Vec3(-1, -1, -1), max: new pc.Vec3(1, 1, 1) };
+  if (!Number.isFinite(min.x)) {
+    const regionBounds = computeRegionBounds();
+    if (regionBounds) return regionBounds;
+    return { min: new pc.Vec3(-1, -1, -1), max: new pc.Vec3(1, 1, 1) };
+  }
   return { min, max };
+}
+function fitRegionsEarly() {
+  if (fitted || fittedFromRegions || !camera) return;
+  const regionBounds = computeRegionBounds();
+  if (!regionBounds) return;
+  sceneBounds = regionBounds;
+  vertexMarkSize = Math.max(sceneBounds.max.clone().sub(sceneBounds.min).length() / 120, 0.05);
+  camera.fit();
+  top();
+  fittedFromRegions = true;
 }
 function bounds() { return sceneBounds; }
 function replaceModels() {
@@ -153,12 +181,28 @@ function replaceModels() {
     roots[index] = root;
     materials.push(child.render!.meshInstances[0].material as PointCloudMaterial);
   });
+  ensureGaussianSlots();
+  updateGaussianTransforms();
   selectModel();
-  if (!fitted && props.samples.some(points => points.length)) { camera?.fit(); top(); fitted = true; }
+  if (!props.samples.some(points => points.length)) {
+    fitted = false;
+    fittedFromRegions = false;
+    fitRegionsEarly();
+  } else if (!fitted) {
+    camera?.fit();
+    top();
+    fitted = true;
+  }
 }
 function ensureGaussianSlots() {
   const current = application;
   if (!current) return;
+  while (gaussianDisplays.length > props.gaussianUrls.length) {
+    gaussianDisplays.pop()?.destroy();
+    gaussianParents.pop()?.destroy();
+    loadedGaussianUrls.pop();
+    gaussianLoadTokens.pop();
+  }
   while (gaussianDisplays.length < props.gaussianUrls.length) {
     const index = gaussianDisplays.length;
     const parent = new pc.Entity(`Merge Gaussian ${index + 1}`);
@@ -225,7 +269,6 @@ async function updateDisplay() {
 function selectModel() {
   gizmo?.detach();
   rotateGizmo?.detach();
-  if (props.selected < 0) originAxisLabels.value = [];
   const root = roots[props.selected];
   if (root && props.visibleModels[props.selected] !== false && props.selected !== props.targetModel &&
       !props.drawingMode && props.editingRegion === null) {
@@ -267,7 +310,6 @@ function perspective() {
 defineExpose({ top, centerModels, resetView });
 function drawRegions() {
   if (!application) return;
-  drawSelectedOrigin();
   const draw = (points: number[][], color: pc.Color, closed: boolean) => {
     for (let index = 1; index < points.length; index++)
       application!.app.drawLine(new pc.Vec3(points[index - 1][0], points[index - 1][1], 0),
@@ -303,41 +345,6 @@ function drawRegions() {
           Math.abs(screen[1] - selectedVertexScreen.value[1]) > 1)) selectedVertexScreen.value = screen;
     }
   }
-}
-function drawSelectedOrigin() {
-  const index = props.selected;
-  if (!application || !canvas.value || index < 0 || !props.samples[index]?.length) return;
-  const origin = new pc.Vec3(...(props.modelTranslations[index] ?? [0, 0, 0]));
-  const length = Math.max(sceneBounds.max.clone().sub(sceneBounds.min).length() * 0.12, 0.5);
-  const [w, x, y, z] = props.modelRotations[index] ?? [1, 0, 0, 0];
-  const rotation = new pc.Quat(x, y, z, w);
-  const labels: Array<{ text: string; x: number; y: number; color: string }> = [];
-  const label = (point: pc.Vec3, text: string, color: string) => {
-    const cameraComponent = application!.camera.camera!;
-    const screen = cameraComponent.worldToScreen(point);
-    if (point.clone().sub(application!.camera.getPosition()).dot(application!.camera.forward) <= 0) return;
-    const rect = canvas.value!.getBoundingClientRect();
-    const sx = screen.x;
-    const sy = screen.y;
-    if (sx >= 0 && sx <= rect.width && sy >= 0 && sy <= rect.height)
-      labels.push({ text, x: sx, y: sy, color });
-  };
-  label(origin, 'O', '#edf5ff');
-  for (const [axis, color, css] of [
-    ['X', pc.Color.RED, '#ff7777'], ['Y', pc.Color.GREEN, '#78e6a2'], ['Z', pc.Color.BLUE, '#85a6ff'],
-  ] as const) {
-    const fileAxis = 'XYZ'.indexOf(axis) + 1;
-    const projected = props.modelAxes[index]?.findIndex(value => Math.abs(value) === fileAxis) ?? fileAxis - 1;
-    const direction = new pc.Vec3();
-    direction.set(projected === 0 ? 1 : 0, projected === 1 ? 1 : 0, projected === 2 ? 1 : 0);
-    direction.mulScalar(Math.sign(props.modelAxes[index]?.[projected] ?? 1) * length);
-    const end = origin.clone().add(rotation.transformVector(direction));
-    application.app.drawLine(origin, end, color, false);
-    label(end, `＋${axis}`, css);
-  }
-  if (labels.length !== originAxisLabels.value.length || labels.some((item, i) =>
-    item.text !== originAxisLabels.value[i]?.text || Math.abs(item.x - originAxisLabels.value[i].x) > 1 ||
-    Math.abs(item.y - originAxisLabels.value[i].y) > 1)) originAxisLabels.value = labels;
 }
 function planePoint(event: PointerEvent): [number, number] | null {
   if (!canvas.value || !application) return null;
@@ -573,7 +580,10 @@ onMounted(() => {
   } catch (reason) { error.value = String(reason); }
 });
 watch(() => props.samples, replaceModels);
-watch([() => props.regions, () => props.trimmed], updateMergeClips, { deep: true });
+watch([() => props.regions, () => props.trimmed], () => {
+  updateMergeClips();
+  fitRegionsEarly();
+}, { deep: true });
 watch([() => props.displays, () => props.gaussianUrls, () => props.gaussianFilenames], () => { void updateDisplay(); }, { deep: true });
 watch([() => props.modelTranslations, () => props.modelRotations, () => props.modelAxes, () => props.modelScales], updateGaussianTransforms, { deep: true });
 watch(() => props.visibleModels, () => {
@@ -607,8 +617,6 @@ onUnmounted(() => {
 <template>
   <div ref="viewport" class="merge-viewport" :class="{ 'has-operation-hint': !!operationHint }">
     <canvas ref="canvas" aria-label="高斯合并三维预览" :class="{ 'drawing-cursor': drawingMode }"></canvas>
-    <span v-for="label in originAxisLabels" :key="label.text" class="merge-origin-axis-label"
-      :style="{ left: `${label.x}px`, top: `${label.y}px`, color: label.color }">{{ label.text }}</span>
     <template v-if="snapIndicator">
       <svg class="snap-guide" aria-hidden="true"><line :x1="snapIndicator.pointer[0]" :y1="snapIndicator.pointer[1]"
         :x2="snapIndicator.screen[0]" :y2="snapIndicator.screen[1]" /></svg>
@@ -623,14 +631,16 @@ onUnmounted(() => {
         <span v-else class="snap-symbol"></span><span class="snap-label">{{ snapIndicator.kind === 'vertex' ? '端点' : snapIndicator.kind === 'midpoint' ? '中点' : snapIndicator.kind === 'close' ? '闭合' : '边线最近点' }}</span>
       </div>
     </template>
-    <div class="merge-viewport-toolbar">
-      <button type="button" :class="{ active: topLocked }" @click="fit">俯视正交</button>
-      <button type="button" :class="{ active: !topLocked }" @click="perspective">三维透视</button>
-      <MergeReferences :app="referenceApp" :origin="referenceOrigin" :task-id="taskId" @notify="emit('notify', $event)" />
-      <slot name="tools" />
-      <ViewportPerfControls align="left" />
+    <div class="merge-viewport-top-stack">
+      <div class="merge-viewport-toolbar">
+        <button type="button" :class="{ active: topLocked }" @click="fit">俯视正交</button>
+        <button type="button" :class="{ active: !topLocked }" @click="perspective">三维透视</button>
+        <MergeReferences :app="referenceApp" :origin="referenceOrigin" :task-id="taskId" @notify="emit('notify', $event)" />
+        <slot name="tools" />
+        <ViewportPerfControls align="right" />
+      </div>
+      <div class="merge-viewport-preview-toolbar" @wheel.stop><slot name="preview-tools" /></div>
     </div>
-    <div class="merge-viewport-preview-toolbar"><slot name="preview-tools" /></div>
     <button class="merge-compass" type="button" aria-label="指北针：点击切换为俯视正北朝上"
       title="俯视正北朝上" @click="top">
       <svg viewBox="0 0 64 64" aria-hidden="true">
@@ -668,7 +678,6 @@ onUnmounted(() => {
 .merge-viewport { position: relative; min-height: 0; overflow: hidden; background: #08111d; container-type: inline-size; }
 .merge-viewport canvas { display: block; width: 100%; height: 100%; }
 .merge-viewport canvas.drawing-cursor { cursor: crosshair; }
-.merge-origin-axis-label { position: absolute; z-index: 2; pointer-events: none; font-size: 12px; font-weight: 700; text-shadow: 0 1px 3px #08111d; transform: translate(4px, -50%); }
 .snap-guide { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 3; pointer-events: none; }
 .snap-guide line { stroke: #ffe16a; stroke-width: 1.5; stroke-dasharray: 3 3; }
 .snap-marker { position: absolute; z-index: 4; pointer-events: none; color: #ffe16a; }
@@ -682,16 +691,16 @@ onUnmounted(() => {
 .edit-edge-hint small, .edit-vertex-hint { white-space: nowrap; padding: 3px 6px; border: 1px solid #c7a932; border-radius: 3px; background: #101b2ded; font-size: 12px; }
 .edit-edge-hint small { position: absolute; left: 14px; top: -13px; }
 .edit-vertex-hint { transform: translate(18px, 14px); }
-.merge-viewport-toolbar, .merge-viewport-preview-toolbar { position: absolute; z-index: 4; left: 12px; display: flex; flex-wrap: nowrap; align-items: center; gap: 8px; max-width: calc(100% - 24px); overflow-x: auto; }
-.merge-viewport-toolbar { top: 12px; max-width: calc(100% - 96px); }
-.merge-viewport-preview-toolbar { top: 58px; flex-direction: column; align-items: flex-start; gap: 8px; }
-@container (max-width: 1220px) {
-  .merge-viewport { --merge-toolbar-extra: 46px; }
-  .merge-viewport-toolbar { flex-wrap: wrap; max-width: calc(100% - 96px); overflow: visible; }
-  .merge-viewport-preview-toolbar { top: 104px; }
-}
+.merge-viewport-top-stack { position: absolute; z-index: 6; top: 12px; right: 12px; bottom: 12px; left: 12px; display: flex; flex-direction: column; align-items: flex-start; gap: 8px; pointer-events: none; }
+.has-operation-hint .merge-viewport-top-stack { bottom: 52px; }
+.merge-viewport-toolbar, .merge-viewport-preview-toolbar { position: relative; display: flex; align-items: center; gap: 5px; pointer-events: auto; }
+.merge-viewport-toolbar { z-index: 2; flex: none; flex-wrap: wrap; max-width: calc(100% - 72px); overflow: visible; }
+.merge-viewport-preview-toolbar { z-index: 1; flex: 0 1 auto; min-height: 0; max-width: 100%; flex-direction: column; align-items: flex-start; gap: 8px; padding-right: 6px; overflow-y: auto; overflow-x: auto; scrollbar-width: thin; scrollbar-color: #48617b #132235; }
+.merge-viewport-preview-toolbar::-webkit-scrollbar { width: 6px; height: 6px; }
+.merge-viewport-preview-toolbar::-webkit-scrollbar-track { background: #13223588; border-radius: 6px; }
+.merge-viewport-preview-toolbar::-webkit-scrollbar-thumb { background: #48617b; border-radius: 6px; }
 .merge-viewport-toolbar > *, .merge-viewport-preview-toolbar > * { flex: none; }
-.merge-viewport-toolbar button, .merge-viewport-toolbar :deep(button), .merge-viewport-toolbar :deep(select), .merge-viewport-preview-toolbar :deep(button), .merge-viewport-preview-toolbar :deep(select) { margin: 0; min-height: 38px; padding: 8px; color: #edf5ff; background: #17283d; border: 1px solid #385574; border-radius: 6px; cursor: pointer; font: inherit; font-size: 14px; }
+.merge-viewport-toolbar button, .merge-viewport-toolbar :deep(button), .merge-viewport-toolbar :deep(select), .merge-viewport-preview-toolbar :deep(button), .merge-viewport-preview-toolbar :deep(select) { margin: 0; min-height: 34px; padding: 5px 6px; color: #edf5ff; background: #17283d; border: 1px solid #385574; border-radius: 6px; cursor: pointer; font: inherit; font-size: 13px; }
 @media (hover: hover) { .merge-viewport-toolbar > button:not(:disabled):hover, .vertex-delete:hover { border-color: #65d9b4; background-color: #1b3a4b; box-shadow: 0 0 0 1px #65d9b43d, 0 3px 10px #0004; transform: translateY(-1px); } }
 .merge-viewport-toolbar :deep(button:disabled), .merge-viewport-toolbar :deep(select:disabled), .merge-viewport-preview-toolbar :deep(button:disabled), .merge-viewport-preview-toolbar :deep(select:disabled) { opacity: .5; cursor: default; }
 .merge-viewport-toolbar button.active { border-color: #65d9b4; color: #65d9b4; }

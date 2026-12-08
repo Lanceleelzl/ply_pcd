@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "platform": "win32-x64",
-  "worker_sha256": "d627df0471ed06287ae00d335bda258706df4a2a7aacc23c5676aa0aa3ab0a1b",
-  "source_sha256": "4223dfcd778dc5ef48b46b3938b36b9e6875f061523849e4f1927ee394dab4c0",
+  "worker_sha256": "1d52c1e43cd5a77217c6bc5e9cbdd249fd363c588ba488e638c7e6a7db427f3c",
+  "source_sha256": "238ec6c318633194aef89a5e8c615cc8da6df6047d3c3a396a4c2c1b44927524",
   "build": "Visual Studio 2022 Release, static MSVC runtime"
 }

@@ -14,6 +14,7 @@ from fastapi import HTTPException
 
 from service.routes.gaussian_merge import MergeCancelled, MergeTasks, create_merge_router, create_merge_resource_router, restore_completed_merge, validate_merged_levels
 from service.gaussian_merge import read_layout
+from service.source_registry import SourceRoot
 from service.storage import write_status
 
 
@@ -685,3 +686,223 @@ class MergeRouteTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(HTTPException) as raised:
             await self.routes["add_merge_model"](status["task_id"], [gaussian("c-0.ply", 1010)])
         self.assertEqual(raised.exception.status_code, 422)
+
+    async def test_add_merge_model_from_sources_links_host_file_and_merges(self):
+        status = await self.routes["create_merge"](str(uuid.uuid4()), "[1,1]", [
+            gaussian("a-0.ply", 1000), gaussian("b-0.ply", 1004)])
+        task_id = status["task_id"]
+        with self.assertRaises(HTTPException) as disabled:
+            await self.routes["add_merge_model_from_sources"](task_id, {
+                "lods": [{"root_id": "data", "relative_path": "c-0.ply"}],
+            })
+        self.assertEqual(disabled.exception.status_code, 403)
+
+        host_dir = Path(self.temporary.name) / "host-root"
+        host_dir.mkdir(parents=True, exist_ok=True)
+        host_ply = host_dir / "c-0.ply"
+        host_ply.write_bytes(gaussian("c-0.ply", 1010).file.read())
+        self.tasks.source_registry.replace_roots([SourceRoot("data", "测试数据", host_dir)])
+
+        with self.assertRaises(HTTPException) as bad_count:
+            await self.routes["add_merge_model_from_sources"](task_id, {"lods": []})
+        self.assertEqual(bad_count.exception.status_code, 422)
+
+        self.routes["save_regions"](task_id, {
+            "axes": [1, 2, 3],
+            "units_confirmed": True,
+            "corrections": [[0, 0, 0], [0, 0, 0]],
+            "regions": [{"kind": "per_model", "actions": ["none", "remove_inside"],
+                         "polygon": [[3, -1], [5, -1], [5, 1], [3, 1]]}],
+        })
+        updated = await self.routes["add_merge_model_from_sources"](task_id, {
+            "lods": [{"root_id": "data", "relative_path": "c-0.ply"}],
+        })
+        self.assertEqual(len(updated["models"]), 3)
+        self.assertEqual(updated["models"][2]["lods"][0]["source_kind"], "host")
+        self.assertTrue(updated["models"][2]["lods"][0]["file_available"])
+        self.assertEqual(updated["regions"][0]["actions"], ["none", "remove_inside", "none"])
+        self.assertEqual((await self.routes["preview"](task_id))["models"],
+                         [[[0, 0, 0]], [[4, 0, 0]], [[10, 0, 0]]])
+        await self.routes["start_merge"](task_id)
+        await asyncio.wait_for(self.tasks.running[task_id], 5)
+        result = self.tasks.read(task_id)[1]
+        self.assertEqual(result["merge_status"], "ready")
+        self.assertEqual(result["merged_lods"][0]["count"], 2)
+
+    async def test_delete_merge_model_updates_regions_cleans_local_files_and_rebases_target(self):
+        host_dir = Path(self.temporary.name) / "host-root-del"
+        host_dir.mkdir(parents=True, exist_ok=True)
+        host_ply = host_dir / "c-0.ply"
+        host_ply.write_bytes(gaussian("c-0.ply", 1010).file.read())
+        self.tasks.source_registry.replace_roots([SourceRoot("data", "测试数据", host_dir)])
+
+        created = await self.routes["create_merge"](str(uuid.uuid4()), "[1,1]", [
+            gaussian("a-0.ply", 1000), gaussian("b-0.ply", 1004)])
+        task_id = created["task_id"]
+        await self.routes["add_merge_model_from_sources"](task_id, {
+            "lods": [{"root_id": "data", "relative_path": "c-0.ply"}],
+        })
+        self.routes["save_regions"](task_id, {
+            "axes": [1, 2, 3],
+            "units_confirmed": True,
+            "corrections": [[0, 0, 0], [0, 0, 0], [0, 0, 0]],
+            "regions": [{"kind": "per_model", "actions": ["none", "remove_inside", "remove_outside"],
+                         "polygon": [[-1, -1], [5, -1], [5, 1], [-1, 1]]}],
+        })
+        directory, before = self.tasks.read(task_id)
+        uploaded_b_path = directory / before["models"][1]["lods"][0]["path"]
+        self.assertTrue(uploaded_b_path.is_file())
+
+        after_delete_b = await self.routes["delete_merge_model"](task_id, 1)
+        self.assertEqual(len(after_delete_b["models"]), 2)
+        self.assertEqual(after_delete_b["regions"][0]["actions"], ["none", "remove_outside"])
+        self.assertFalse(uploaded_b_path.exists())
+        self.assertTrue(host_ply.is_file())
+
+        with self.assertRaises(HTTPException) as too_few:
+            await self.routes["delete_merge_model"](task_id, 1)
+        self.assertEqual(too_few.exception.status_code, 422)
+
+        await self.routes["add_merge_model"](task_id, [gaussian("d-0.ply", 1020)])
+        after_delete_target = await self.routes["delete_merge_model"](task_id, 0)
+        self.assertEqual(len(after_delete_target["models"]), 2)
+        self.assertEqual(after_delete_target["target_model"], 0)
+        self.assertEqual(after_delete_target["models"][0]["lods"][0]["name"], "c-0.ply")
+        self.assertTrue(host_ply.is_file())
+        self.assertEqual((await self.routes["preview"](task_id))["models"],
+                         [[[0, 0, 0]], [[10, 0, 0]]])
+
+    async def test_mixed_sh_degree_models_preserve_sh3_and_zero_pad_sh0(self):
+        def make_sh_ply(name: str, offset: float, *, sh_rest_count: int, dc: tuple[float, float, float],
+                        sh_rest_val: float = 0.0, opacity: float = 0.75) -> bytes:
+            rest_props = "".join(f"property float f_rest_{i}\n" for i in range(sh_rest_count))
+            header = (
+                "ply\nformat binary_little_endian 1.0\n"
+                f"comment epsg 32650\ncomment offsetx {offset}\ncomment offsety 2000\ncomment offsetz 10\n"
+                "element vertex 1\n"
+                "property float x\nproperty float y\nproperty float z\n"
+                "property float nx\nproperty float ny\nproperty float nz\n"
+                "property float f_dc_0\nproperty float f_dc_1\nproperty float f_dc_2\n"
+                f"{rest_props}"
+                "property float opacity\n"
+                "property float scale_0\nproperty float scale_1\nproperty float scale_2\n"
+                "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
+                "end_header\n"
+            ).encode("ascii")
+            values = [0.0, 0.0, 0.0, 0.0, 0.0, 1.0, *dc, *([sh_rest_val] * sh_rest_count),
+                      opacity, 0.2, 0.3, 0.4, 1.0, 0.0, 0.0, 0.0]
+            return header + struct.pack(f"<{len(values)}f", *values)
+
+        sh3_bytes = make_sh_ply("sh3.ply", 1000, sh_rest_count=45, dc=(0.1, 0.2, 0.3), sh_rest_val=0.42, opacity=0.8)
+        sh0_bytes = make_sh_ply("sh0.ply", 1005, sh_rest_count=0, dc=(0.5, 0.6, 0.7), opacity=0.6)
+
+        host_dir = Path(self.temporary.name) / "host-sh-mix"
+        host_dir.mkdir(parents=True, exist_ok=True)
+        (host_dir / "sh0.ply").write_bytes(sh0_bytes)
+        self.tasks.source_registry.replace_roots([SourceRoot("data", "SH测试", host_dir)])
+
+        created = await self.routes["create_merge"](str(uuid.uuid4()), "[1,1]", [
+            UploadFile(filename="sh3-a.ply", file=io.BytesIO(sh3_bytes)),
+            UploadFile(filename="sh3-b.ply", file=io.BytesIO(sh3_bytes)),
+        ])
+        task_id = created["task_id"]
+        added = await self.routes["add_merge_model_from_sources"](task_id, {
+            "lods": [{"root_id": "data", "relative_path": "sh0.ply"}],
+        })
+        self.assertEqual(len(added["models"]), 3)
+
+        self.routes["save_regions"](task_id, {
+            "axes": [1, 2, 3],
+            "units_confirmed": True,
+            "target_model": 2,  # Even when SH0 is target_model, SH3 fields must be preserved
+            "corrections": [[0, 0, 0], [0, 0, 0], [0, 0, 0]],
+            "regions": [],
+        })
+        # Default mixed-SH merge aligns to lowest SH degree (SH0 -> 17 fields)
+        await self.routes["start_merge"](task_id)
+        await asyncio.wait_for(self.tasks.running[task_id], 5)
+        default_result = self.tasks.read(task_id)[1]
+        self.assertEqual(default_result["merge_status"], "ready")
+        default_layout = read_layout(self.tasks.directory(task_id) / default_result["merged_lods"][0]["path"])
+        self.assertEqual(len(default_layout.fields), 17)
+        self.assertEqual(default_layout.count, 3)
+
+        # Explicit output_sh_degree=3 preserves SH3 and zero-pads SH0 records
+        await self.routes["start_merge"](task_id, {"levels": [0], "output_sh_degree": 3})
+        await asyncio.wait_for(self.tasks.running[task_id], 5)
+        result = self.tasks.read(task_id)[1]
+        self.assertEqual(result["merge_status"], "ready")
+        merged_path = self.tasks.directory(task_id) / result["merged_lods"][0]["path"]
+        merged_layout = read_layout(merged_path)
+        self.assertEqual(len(merged_layout.fields), 62)
+        self.assertEqual(merged_layout.count, 3)
+
+        with merged_path.open("rb") as f:
+            f.seek(merged_layout.data_start)
+            rec_sh3 = struct.unpack("<62f", f.read(merged_layout.stride))
+            f.read(merged_layout.stride)
+            rec_sh0 = struct.unpack("<62f", f.read(merged_layout.stride))
+
+        # SH3 record keeps all 45 f_rest values and opacity/scale/rot intact
+        self.assertAlmostEqual(rec_sh3[0], -5.0, places=5)
+        self.assertAlmostEqual(rec_sh3[9], 0.42, places=5)
+        self.assertAlmostEqual(rec_sh3[53], 0.42, places=5)
+        self.assertAlmostEqual(rec_sh3[54], 0.8, places=5)
+        # SH0 record keeps its own DC/opacity/scale/rot and zero-fills f_rest_0..44
+        self.assertAlmostEqual(rec_sh0[0], 0.0, places=5)
+        self.assertAlmostEqual(rec_sh0[6], 0.5, places=5)
+        self.assertTrue(all(v == 0.0 for v in rec_sh0[9:54]))
+        self.assertAlmostEqual(rec_sh0[54], 0.6, places=5)
+        self.assertAlmostEqual(rec_sh0[55], 0.2, places=5)
+        self.assertAlmostEqual(rec_sh0[58], 1.0, places=5)
+
+    async def test_replace_merge_model_preserves_regions_and_cleans_old_local_file(self):
+        host_dir = Path(self.temporary.name) / "host-replace"
+        host_dir.mkdir(parents=True, exist_ok=True)
+        host_ply = host_dir / "b-v2.ply"
+        host_ply.write_bytes(gaussian("b-v2.ply", 1012).file.read())
+        self.tasks.source_registry.replace_roots([SourceRoot("data", "替换测试", host_dir)])
+
+        created = await self.routes["create_merge"](str(uuid.uuid4()), "[1,1]", [
+            gaussian("a.ply", 1000), gaussian("b-v1.ply", 1004)])
+        task_id = created["task_id"]
+        self.routes["save_regions"](task_id, {
+            "axes": [1, 2, 3],
+            "units_confirmed": True,
+            "corrections": [[0, 0, 0], [2, 0, 0]],
+            "regions": [{"kind": "per_model", "actions": ["none", "remove_inside"],
+                         "polygon": [[10, -1], [16, -1], [16, 1], [10, 1]]}],
+        })
+        directory, before = self.tasks.read(task_id)
+        old_b_path = directory / before["models"][1]["lods"][0]["path"]
+        self.assertTrue(old_b_path.is_file())
+
+        with self.assertRaises(HTTPException) as bad_idx:
+            await self.routes["replace_merge_model_from_sources"](task_id, 5, {
+                "lods": [{"root_id": "data", "relative_path": "b-v2.ply"}],
+            })
+        self.assertEqual(bad_idx.exception.status_code, 404)
+
+        replaced = await self.routes["replace_merge_model_from_sources"](task_id, 1, {
+            "lods": [{"root_id": "data", "relative_path": "b-v2.ply"}],
+        })
+        self.assertEqual(len(replaced["models"]), 2)
+        self.assertEqual(replaced["models"][1]["lods"][0]["name"], "b-v2.ply")
+        self.assertEqual(replaced["models"][1]["lods"][0]["source_kind"], "host")
+        self.assertEqual(replaced["models"][1]["correction"], [2, 0, 0])
+        self.assertEqual(replaced["regions"][0]["actions"], ["none", "remove_inside"])
+        self.assertFalse(old_b_path.exists())
+        self.assertTrue(host_ply.is_file())
+        self.assertEqual((await self.routes["preview"](task_id))["models"],
+                         [[[0, 0, 0]], [[14, 0, 0]]])
+
+        # Also verify upload replacement keeps host file untouched and re-merges cleanly
+        replaced_upload = await self.routes["replace_merge_model"](task_id, 1, [gaussian("b-v3.ply", 1002)])
+        self.assertEqual(replaced_upload["models"][1]["lods"][0]["name"], "b-v3.ply")
+        self.assertEqual(replaced_upload["models"][1]["lods"][0]["source_kind"], "local")
+        self.assertTrue(host_ply.is_file())
+        await self.routes["start_merge"](task_id)
+        await asyncio.wait_for(self.tasks.running[task_id], 5)
+        result = self.tasks.read(task_id)[1]
+        self.assertEqual(result["merge_status"], "ready")
+        self.assertEqual(result["merged_lods"][0]["count"], 2)

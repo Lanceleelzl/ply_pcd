@@ -5,8 +5,20 @@ export type PlyHeader = {
   count: number;
   format: string;
   fields: string[];
+  shDegree?: number;
   error?: string;
 };
+
+export function shDegreeFromFields(fields: string[]): number {
+  let restCount = 0;
+  for (const name of fields) {
+    if (name.startsWith('f_rest_')) restCount += 1;
+  }
+  if (restCount >= 45) return 3;
+  if (restCount >= 24) return 2;
+  if (restCount >= 9) return 1;
+  return 0;
+}
 
 const required = ['x', 'y', 'z', 'opacity', 'f_dc_0', 'f_dc_1', 'f_dc_2',
   'scale_0', 'scale_1', 'scale_2', 'rot_0', 'rot_1', 'rot_2', 'rot_3'];
@@ -38,6 +50,7 @@ export async function readPlyHeader(file: File): Promise<PlyHeader> {
     if (result.format !== 'binary_little_endian 1.0') result.error = '需要二进制小端 PLY';
     else if (!Number.isSafeInteger(result.count) || result.count <= 0) result.error = 'vertex 数量无效';
     else if (required.some(field => !result.fields.includes(field))) result.error = '缺少 Gaussian 必要属性';
+    result.shDegree = shDegreeFromFields(result.fields);
     return result;
   }
   result.error = '未在前 1 MB 找到完整 PLY 文件头';
