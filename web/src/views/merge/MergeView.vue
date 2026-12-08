@@ -2165,7 +2165,7 @@ onUnmounted(() => {
                     </span>
                     <span v-if="index === targetModel" class="mini-badge target">目标</span>
                     <span v-if="modelMissingLevels(model).length > 0" class="mini-badge missing" title="存在已释放的源 PLY 文件">缺源</span>
-                    <span v-if="gaussianLoading[index]" class="mini-badge loading">加载中</span>
+                    <span v-if="gaussianLoading[index]" class="mini-badge gaussian-loading">加载中</span>
                   </button>
                   <button
                     type="button"

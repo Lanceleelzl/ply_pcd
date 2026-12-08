@@ -516,7 +516,7 @@
   color: #fde68a;
 }
 
-.merge-stage .mini-badge.loading {
+.merge-stage .mini-badge.gaussian-loading {
   background: rgba(185, 210, 240, 0.14);
   color: #b9d2f0;
 }
