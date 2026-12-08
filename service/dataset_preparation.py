@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any
 
 from service.dataset_formats import DatasetFormatError, DatasetProbe
+from service.gaussian_lod import find_lod_worker, generate_lods_cpp
+from service.gaussian_sog import encode_streamed_sog
 from service.ply_coordinates import read_model_coordinates, write_streamed_origin
 from service.dataset_formats import MAX_DATASET_FILES, MAX_DATASET_UNCOMPRESSED_BYTES, MAX_ZIP_COMPRESSION_RATIO
 
@@ -95,33 +97,142 @@ def _ply_vertex_count(source: Path) -> int:
     raise DatasetFormatError("Gaussian PLY has no positive vertex count")
 
 
-def _generate_streamed_sog(source: Path, destination: Path, converter: list[str], run: RunCommand) -> str | None:
-    build_directory = destination.parent.with_name(f"{destination.parent.name}-build")
+def is_standard_binary_le_gaussian_ply(path: Path) -> bool:
+    """Return True iff `path` is a binary_little_endian PLY with standard Gaussian vertex fields."""
+    required = {
+        "x", "y", "z",
+        "rot_0", "rot_1", "rot_2", "rot_3",
+        "scale_0", "scale_1", "scale_2",
+        "opacity", "f_dc_0", "f_dc_1", "f_dc_2",
+    }
+    try:
+        with path.open("rb") as handle:
+            first = handle.readline(64).decode("ascii", errors="ignore").strip()
+            if first != "ply":
+                return False
+            is_binary_le = False
+            in_vertex = False
+            found: set[str] = set()
+            for _ in range(512):
+                raw = handle.readline(512)
+                if not raw:
+                    return False
+                line = raw.decode("ascii", errors="ignore").strip()
+                if line == "end_header":
+                    break
+                if line.startswith("format binary_little_endian"):
+                    is_binary_le = True
+                elif line.startswith("element "):
+                    parts = line.split()
+                    in_vertex = len(parts) >= 3 and parts[1] == "vertex"
+                elif in_vertex and line.startswith("property "):
+                    parts = line.split()
+                    if len(parts) >= 3 and parts[1] != "list":
+                        found.add(parts[2])
+            return is_binary_le and required.issubset(found)
+    except OSError:
+        return False
+
+
+def _generate_streamed_sog(
+    source: Path,
+    destination: Path,
+    converter: list[str],
+    run: RunCommand,
+    *,
+    lod_levels: int = 4,
+    backend: str | None = None,
+    quality: str | None = None,
+    progress_callback=None,
+    result_info: dict[str, Any] | None = None,
+    build_root: Path | None = None,
+) -> str | None:
+    import uuid as _uuid
+
+    target_levels = max(1, min(8, int(lod_levels)))
+    parent_for_build = build_root if build_root is not None else destination.parent.parent
+    build_directory = parent_for_build / f".lod-build-{_uuid.uuid4().hex}"
     build_directory.mkdir(parents=True, exist_ok=True)
     count = _ply_vertex_count(source)
     targets: list[int] = []
-    for ratio in (0.5, 0.25, 0.1):
-        target = max(1, int(count * ratio))
-        if target < count and target not in targets:
+    if target_levels >= 2:
+        for level in range(1, target_levels):
+            target = max(1, (count + (1 << level) - 1) // (1 << level))
             targets.append(target)
     lods = [(str(target), build_directory / f"lod-{level}.ply")
             for level, target in enumerate(targets, start=1)]
     try:
-        for target, path in lods:
-            result = run(
-                [converter[0], str(Path(__file__).with_name("decimate_cpu.mjs")), str(source), target, str(path)],
-                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800, check=False,
-            )
-            if result.returncode != 0 or not path.is_file() or path.stat().st_size == 0:
-                return result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
-        command = [*converter, "--overwrite", "--gpu", "cpu", str(source), "--tag-lod", "0"]
-        for level, (_, path) in enumerate(lods, start=1):
+        lod_engine = os.getenv("GAUSSIAN_LOD_ENGINE", "auto").strip().lower()
+        standard_ply = is_standard_binary_le_gaussian_ply(source)
+        use_cpp_lod = (
+            target_levels >= 2
+            and lod_engine in {"auto", "cpp"}
+            and find_lod_worker() is not None
+            and standard_ply
+            and run is subprocess.run
+        )
+
+        level_paths: list[Path] | None = None
+        if target_levels == 1:
+            level_paths = [source]
+        elif use_cpp_lod:
+            if progress_callback is not None:
+                progress_callback("生成多级 LOD", 5)
+            cpp_paths, cpp_error = generate_lods_cpp(source, build_directory, levels=target_levels, run=run)
+            if cpp_paths is not None and cpp_error is None:
+                level_paths = cpp_paths
+            elif lod_engine == "cpp":
+                return cpp_error or "C++ LOD generation failed"
+
+        if level_paths is None:
+            if progress_callback is not None and lods:
+                progress_callback("生成多级 LOD", 5)
+            for target, path in lods:
+                result = run(
+                    [converter[0], str(Path(__file__).with_name("decimate_cpu.mjs")), str(source), target, str(path)],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800, check=False,
+                )
+                if result.returncode != 0 or not path.is_file() or path.stat().st_size == 0:
+                    return result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
+            level_paths = [source, *(path for _, path in lods)]
+
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if run is subprocess.run:
+            effective_backend = backend
+            if not all(is_standard_binary_le_gaussian_ply(p) for p in level_paths):
+                if effective_backend in {None, "auto"}:
+                    effective_backend = "js-gpu"
+                elif effective_backend in {"cpp", "cpp-cuda", "cpp-cpu"}:
+                    return "当前输入不是标准二进制小端高斯 PLY，原生 C++ 编码器暂不支持，请改选「自动推荐」或「splat-transform WebGPU」"
+            try:
+                used_backend = encode_streamed_sog(
+                    level_paths,
+                    destination,
+                    fallback_converter=converter,
+                    progress_callback=progress_callback,
+                    backend=effective_backend,
+                    quality=quality,
+                    timeout=7200,
+                )
+            except ValueError as error:
+                return str(error)
+            if result_info is not None:
+                result_info["backend"] = used_backend
+                result_info["lod_levels"] = len(level_paths)
+                result_info["counts"] = [_ply_vertex_count(p) for p in level_paths]
+            return None
+
+        # Custom injected `run` (unit test path): preserve direct invocation contract.
+        command = [*converter, "--overwrite", "--gpu", "cpu"]
+        for level, path in enumerate(level_paths):
             command.extend([str(path), "--tag-lod", str(level)])
         command.append(str(destination))
-        destination.parent.mkdir(parents=True, exist_ok=True)
         result = run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1800, check=False)
         if result.returncode != 0 or not destination.is_file() or destination.stat().st_size == 0:
             return result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}"
+        if result_info is not None:
+            result_info["backend"] = "js-cpu"
+            result_info["lod_levels"] = len(level_paths)
         return None
     finally:
         shutil.rmtree(build_directory, ignore_errors=True)

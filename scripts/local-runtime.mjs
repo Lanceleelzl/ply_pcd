@@ -208,6 +208,16 @@ async function buildNative() {
   const target = prebuiltPaths();
   await mkdir(dirname(target.binary), { recursive: true });
   await copyFile(built, target.binary);
+  for (const extraName of [
+    "gaussian_merge_worker.exe",
+    "gaussian_lod_worker.exe",
+    "gaussian_sog_worker.exe",
+  ]) {
+    const extraBuilt = join(root, "build", "windows-release", "Release", extraName);
+    if (existsSync(extraBuilt)) {
+      await copyFile(extraBuilt, join(dirname(target.binary), extraName));
+    }
+  }
   await writeNativeManifest(target.binary, target.manifest, await nativeSourceHash());
   console.log(`[native] Updated ${relative(root, target.binary)} and manifest.json`);
 }

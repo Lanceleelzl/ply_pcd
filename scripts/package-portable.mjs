@@ -221,10 +221,21 @@ async function copyWorker(destBinDir) {
   if (hash !== manifest.worker_sha256) {
     throw new Error("Prebuilt registration_worker.exe SHA-256 verification failed.");
   }
-  console.log("[package] Copying prebuilt C++ registration_worker.exe...");
+  console.log("[package] Copying prebuilt C++ workers...");
   await mkdir(destBinDir, { recursive: true });
   await copyFile(binary, join(destBinDir, "registration_worker.exe"));
   await copyFile(manifestPath, join(destBinDir, "manifest.json"));
+  for (const extraName of [
+    "gaussian_merge_worker.exe",
+    "gaussian_lod_worker.exe",
+    "gaussian_sog_worker.exe",
+  ]) {
+    const extraSrc = join(prebuiltDir, extraName);
+    if (!existsSync(extraSrc)) {
+      throw new Error(`Prebuilt C++ worker missing under runtime-bin/win32-x64: ${extraName}. Run pnpm run build:native first.`);
+    }
+    await copyFile(extraSrc, join(destBinDir, extraName));
+  }
 }
 
 async function copyCopcRuntime(destCopcDir) {

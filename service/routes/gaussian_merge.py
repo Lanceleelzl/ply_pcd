@@ -2,8 +2,10 @@
 """Independent Gaussian merge tasks; source PLYs remain available after encoding."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import asyncio
 import hashlib
+import threading
 import hmac
 import json
 import math
@@ -19,18 +21,36 @@ from pathlib import Path
 from typing import Annotated
 from urllib.parse import quote
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pyproj import CRS, Transformer
 from pyproj.exceptions import CRSError, ProjError
 
 from service.auth import authorize_resource, current_principal
 from service.dataset_formats import DatasetFormatError, probe_dataset, validate_streamed_sog_directory
+from service.gaussian_lod import generate_lods_cpp
+from service.gaussian_sog import encode_streamed_sog, parse_generate_options
 from service.dataset_preparation import _safe_extract
-from service.gaussian_merge import merge_level, read_layout, rotate_point, validate_regions, model_transform, scene_vector, file_vector, registration_components, apply_registration
+from service.gaussian_merge import merge_level, read_layout, rotate_point, validate_regions, model_transform, scene_vector, file_vector, registration_components, apply_registration, sh_degree_from_fields
 from service.merge_reprojection import projection, reproject_lod
 from service.ply_coordinates import read_ply_coordinates
 from service.boundary_recipe import apply_merge_recipe_to_status, export_merge_recipe
+from service.merge_output_store import (
+    OutputDirectoryGrants,
+    check_directory_writable,
+    collect_streamed_sog_manifest_files,
+    create_exclusive_batch_dir,
+    create_local_subdirectory,
+    external_batch_info,
+    is_external_logical_path,
+    is_local_desktop_request,
+    list_local_directories,
+    record_batch_files,
+    register_output_batch,
+    registered_batch_files,
+    resolve_output_path,
+    split_external_logical_path,
+)
 from service.source_registry import SourceAccessError, SourceRegistry
 from service.storage import read_status, workspace_id, write_status
 from service.task_archive import (
@@ -77,7 +97,10 @@ def validate_merged_levels(directory: Path, status: dict) -> list[dict]:
     first = None
     previous_count = None
     for item in levels:
-        path = directory / item["path"]
+        try:
+            path = resolve_output_path(directory, item["path"])
+        except (OSError, ValueError) as error:
+            raise ValueError(f"LOD {item['level']} 合并 PLY 路径无效：{error}") from error
         if not path.is_file():
             raise ValueError(f"LOD {item['level']} 合并 PLY 文件缺失")
         layout = read_layout(path)
@@ -112,7 +135,8 @@ def matching_completed_levels(directory: Path, status: dict) -> list[dict]:
                     manifest.get("axes") != status["axes"] or
                     manifest.get("target_model") != target or
                     manifest.get("scene_origin") != origin or
-                    manifest.get("source_epsg") != (epsg or None)):
+                    manifest.get("source_epsg") != (epsg or None) or
+                    manifest.get("output_sh_degree") != status.get("output_sh_degree")):
                 continue
             for item in manifest["merged_lods"]:
                 level = item["level"]
@@ -132,8 +156,8 @@ def matching_completed_levels(directory: Path, status: dict) -> list[dict]:
             level = item["level"]
             if type(level) is not int or not 0 <= level < status["level_count"]:
                 continue
-            source = (directory / item["path"]).resolve()
-            if not source.is_relative_to(root.resolve()) or not source.is_file():
+            source = resolve_output_path(directory, item["path"])
+            if not source.is_file():
                 continue
             layout = read_layout(source)
             if layout.count == item["count"] and layout.count > 0 and \
@@ -165,7 +189,8 @@ def restore_completed_merge(directory: Path, status: dict) -> bool:
                     manifest.get("axes") != status["axes"] or
                     manifest.get("target_model") != target or
                     manifest.get("scene_origin") != origin or
-                    manifest.get("source_epsg") != (epsg or None)):
+                    manifest.get("source_epsg") != (epsg or None) or
+                    manifest.get("output_sh_degree") != status.get("output_sh_degree")):
                 continue
             levels = manifest["merged_lods"]
             if not levels or any(item["level"] < 0 or item["level"] >= status["level_count"] or
@@ -295,14 +320,19 @@ class MergeTasks:
                 if status.get("merge_status") in {"queued", "running"}:
                     self.start(task_id, "merge")
                 elif status.get("cache_status") in {"queued", "running"}:
-                    relative = status.get("cache_path")
-                    if relative:
+                    pending = status.get("pending_cache_path")
+                    if isinstance(pending, str) and pending:
                         try:
-                            validate_streamed_sog_directory(directory / relative)
-                        except (OSError, DatasetFormatError):
+                            target_entry = resolve_output_path(directory, pending)
+                            validate_streamed_sog_directory(target_entry)
+                            if is_external_logical_path(pending):
+                                ext_batch_id = split_external_logical_path(pending)[0]
+                                record_batch_files(directory, ext_batch_id, collect_streamed_sog_manifest_files(target_entry))
+                        except (OSError, ValueError, DatasetFormatError):
                             pass
                         else:
-                            status["cache_status"] = "ready"
+                            status.update(cache_status="ready", cache_path=pending, cache_error=None,
+                                          pending_cache_path=None, pending_cache_options=None)
                             write_status(directory, status)
                             continue
                     self.start(task_id, "generate")
@@ -326,9 +356,19 @@ class MergeTasks:
                     status = read_status(directory)
                     status.update(merge_status="ready", merged_lods=result, merge_error=None)
                 else:
-                    relative = await asyncio.to_thread(self._encode, directory, status)
+                    encode_info: dict = {}
+                    relative = await asyncio.to_thread(self._encode, directory, status, encode_info)
                     status = read_status(directory)
-                    status.update(cache_status="ready", cache_path=relative, cache_error=None)
+                    status.update(
+                        cache_status="ready",
+                        cache_path=relative,
+                        cache_error=None,
+                        cache_backend=encode_info.get("backend"),
+                        cache_quality=encode_info.get("quality"),
+                        cache_lod_levels=encode_info.get("lod_levels"),
+                        pending_cache_path=None,
+                        pending_cache_options=None,
+                    )
                 write_status(directory, status)
             except MergeCancelled:
                 status = read_status(directory)
@@ -353,13 +393,16 @@ class MergeTasks:
         selected = status.get("selected_levels", list(range(status["level_count"])))
         status.setdefault("level_progress", [{"level": level, "status": "queued", "processed": 0, "total": 0}
                                              for level in range(status["level_count"])])
-        required = sum(model["lods"][level]["bytes"] for model in status["models"] for level in selected
-                       if status["level_progress"][level]["status"] != "ready")
-        if shutil.disk_usage(directory).free < required:
-            raise ValueError("可用磁盘空间不足以写入合并 PLY 文件组")
-        result = list(status.get("merged_lods", []))
-        root = directory / status.get("merge_path", "merged")
+        merge_path_logical = status.get("merge_path", "merged")
+        is_external = is_external_logical_path(merge_path_logical)
+        ext_batch_id = split_external_logical_path(merge_path_logical)[0] if is_external else None
+        root = resolve_output_path(directory, merge_path_logical)
         root.mkdir(parents=True, exist_ok=True)
+        required = sum(model["lods"][level]["bytes"] for model in status["models"] for level in selected
+                       if is_external or status["level_progress"][level]["status"] != "ready")
+        if shutil.disk_usage(root).free < required:
+            raise ValueError("目标磁盘可用空间不足以写入合并 PLY 文件组")
+        result = [] if is_external else list(status.get("merged_lods", []))
         target_model = status.get("target_model", 0)
         geography = {"epsg": status.get("scene_epsg", status["models"][target_model]["epsg"]),
                      "offset": status.get("scene_origin", status["models"][target_model]["offset"])}
@@ -369,10 +412,13 @@ class MergeTasks:
                         "coordinate_mode": "projected" if geography["offset"] is not None else "relative_local",
                         "source_epsg": geography["epsg"] or None, "scene_origin": geography["offset"],
                         "target_model": target_model, "axes": status["axes"],
+                        "output_sh_degree": status.get("output_sh_degree"),
                         "models": status["models"], "regions": status["regions"], "merged_lods": result}
             temporary = root / f"merge-manifest.{uuid.uuid4().hex}.tmp"
             temporary.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
             temporary.replace(root / "merge-manifest.json")
+            if ext_batch_id is not None:
+                record_batch_files(directory, ext_batch_id, ["merge-manifest.json"])
 
         for level in selected:
             if cancellation is not None and cancellation.is_set():
@@ -380,8 +426,9 @@ class MergeTasks:
             inputs = [self.resolve_lod_path(directory, model["lods"][level], verify_unchanged=True) for model in status["models"]]
             completed = next((item for item in status.get("merged_lods", []) if item["level"] == level), None)
             output = root / f"lod-{level}.ply"
-            existing = directory / completed["path"] if completed else output
-            if status["level_progress"][level]["status"] == "ready" and existing.is_file():
+            logical_output = f"external/{ext_batch_id}/lod-{level}.ply" if ext_batch_id else output.relative_to(directory).as_posix()
+            existing = resolve_output_path(directory, completed["path"]) if completed else output
+            if not is_external and status["level_progress"][level]["status"] == "ready" and existing.is_file():
                 layout = read_layout(existing)
                 if layout.count > 0 and existing.stat().st_size == layout.data_start + layout.count * layout.stride and \
                         (completed is None or layout.count == completed["count"]):
@@ -406,8 +453,11 @@ class MergeTasks:
                                   tuple(status["axes"]), target_model, status["models"], geography,
                                   update_progress,
                                   [tuple(model.get("rotation", [1, 0, 0, 0])) for model in status["models"]],
-                                  [model.get("registration_matrix") for model in status["models"]])
-            completed = {"level": level, "path": output.relative_to(directory).as_posix(), **summary}
+                                  [model.get("registration_matrix") for model in status["models"]],
+                                  max_sh_degree=status.get("output_sh_degree"))
+            completed = {"level": level, "path": logical_output, **summary}
+            if ext_batch_id is not None:
+                record_batch_files(directory, ext_batch_id, [f"lod-{level}.ply"])
             result = [item for item in result if item["level"] != level] + [completed]
             result.sort(key=lambda item: item["level"])
             status["merged_lods"] = [item for item in status.get("merged_lods", []) if item["level"] != level] + [completed]
@@ -418,24 +468,97 @@ class MergeTasks:
         write_manifest(True)
         return result
 
-    def _encode(self, directory: Path, status: dict) -> str:
-        destination = directory / "streamed" / uuid.uuid4().hex / "lod-meta.json"
+    def _encode(self, directory: Path, status: dict, encode_info: dict | None = None) -> str:
+        pending = status.get("pending_cache_path")
+        pending_opts = status.get("pending_cache_options") or {}
+        if is_external_logical_path(pending):
+            assert isinstance(pending, str)
+            ext_batch_id = split_external_logical_path(pending)[0]
+            destination = resolve_output_path(directory, pending)
+            logical_dest = pending
+        elif isinstance(pending, str) and pending:
+            ext_batch_id = None
+            destination = resolve_output_path(directory, pending)
+            logical_dest = pending
+        else:
+            ext_batch_id = None
+            destination = directory / "streamed" / uuid.uuid4().hex / "lod-meta.json"
+            logical_dest = destination.relative_to(directory).as_posix()
         levels = validate_merged_levels(directory, status)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        command = [*self.converter, "--gpu", "cpu"]
-        for index, level in enumerate(levels):
-            command.extend([str(directory / level["path"]), "--tag-lod", str(index)])
-        command.append(str(destination))
-        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
-                                errors="replace", timeout=7200, check=False)
-        if result.returncode:
-            raise DatasetFormatError(result.stderr.strip() or result.stdout.strip() or "流式生成失败")
+        level_paths = [resolve_output_path(directory, level["path"]) for level in levels]
+        expected_counts = [int(item["count"]) for item in levels]
+
+        requested_lod_levels = pending_opts.get("lod_levels")
+        derived_dir: Path | None = None
+        try:
+            # Only derive additional LODs when the sole completed merge result is LOD 0.
+            if (len(levels) == 1 and int(levels[0]["level"]) == 0
+                    and isinstance(requested_lod_levels, int) and requested_lod_levels >= 2):
+                derived_dir = directory / f".lod-derive-{uuid.uuid4().hex}"
+                cpp_paths, cpp_error = generate_lods_cpp(
+                    level_paths[0], derived_dir, levels=requested_lod_levels
+                )
+                if cpp_paths is None or cpp_error is not None:
+                    raise DatasetFormatError(f"C++ 自动生成多级 LOD 失败：{cpp_error or '未知错误'}")
+                level_paths = cpp_paths
+                expected_counts = [read_layout(p).count for p in cpp_paths]
+
+            try:
+                used_backend = encode_streamed_sog(
+                    level_paths,
+                    destination,
+                    fallback_converter=self.converter,
+                    backend=pending_opts.get("backend"),
+                    quality=pending_opts.get("quality"),
+                    timeout=7200,
+                )
+            except ValueError as error:
+                raise DatasetFormatError(str(error)) from error
+        finally:
+            if derived_dir is not None:
+                shutil.rmtree(derived_dir, ignore_errors=True)
+
         validate_streamed_sog_directory(destination)
-        return destination.relative_to(directory).as_posix()
+        meta = json.loads(destination.read_text(encoding="utf-8"))
+        meta_counts = meta.get("counts")
+        if isinstance(meta_counts, list) and [int(c) for c in meta_counts] != expected_counts:
+            raise DatasetFormatError("流式成果各层高斯数量与合并 PLY 成果不一致")
+        if encode_info is not None:
+            encode_info["backend"] = used_backend
+            encode_info["quality"] = pending_opts.get("quality") or "balanced"
+            encode_info["lod_levels"] = len(level_paths)
+        if ext_batch_id is not None:
+            rel_files = collect_streamed_sog_manifest_files(destination)
+            record_batch_files(directory, ext_batch_id, rel_files)
+        return logical_dest
 
 
 def create_merge_router(tasks: MergeTasks) -> APIRouter:
     router = APIRouter(prefix="/api/v2/gaussian-merges")
+    output_grants = OutputDirectoryGrants()
+
+    @router.get("/local-dirs")
+    def browse_local_dirs(request: Request, path: str = "") -> dict:
+        if not is_local_desktop_request(request):
+            return {"supported": False, "path": "", "parent": None, "free_gb": None, "drives": [], "entries": []}
+        try:
+            listing = list_local_directories(path)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        return {"supported": True, **listing}
+
+    @router.post("/local-dirs/mkdir")
+    def mkdir_local_dir(request: Request, payload: dict) -> dict:
+        if not is_local_desktop_request(request):
+            raise HTTPException(status_code=403, detail="仅本机模式支持创建本地目录")
+        parent = str((payload or {}).get("parent") or "")
+        name = str((payload or {}).get("name") or "")
+        try:
+            created = create_local_subdirectory(parent, name)
+        except (OSError, ValueError) as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        return {"path": str(created), "name": created.name}
 
     @router.get("/coordinate-preview")
     def coordinate_preview(epsg: int, x: float, y: float, z: float, target_epsg: int | None = None) -> dict:
@@ -582,10 +705,8 @@ def create_merge_router(tasks: MergeTasks) -> APIRouter:
                 status["models"][model_number]["stream_path"] = path.relative_to(directory).as_posix()
                 status["models"][model_number]["stream_entrypoint"] = probe.entrypoint
             for level in range(levels[0]):
-                layouts = [read_layout(tasks.resolve_lod_path(directory, model["lods"][level]))
-                           for model in status["models"]]
-                if any(item.fields != layouts[0].fields for item in layouts):
-                    raise ValueError("对应 LOD 的 Gaussian 属性结构不一致")
+                for model in status["models"]:
+                    read_layout(tasks.resolve_lod_path(directory, model["lods"][level]))
             known = {model["epsg"] for model in status["models"] if model["offset"] is not None}
             if any(not CRS.from_epsg(code).is_projected for code in known):
                 raise ValueError("已确认 EPSG 必须是投影坐标系")
@@ -662,12 +783,10 @@ def create_merge_router(tasks: MergeTasks) -> APIRouter:
                 layout = read_layout(path)
                 if size == 0 or layout.count == 0:
                     raise ValueError("LOD PLY 为空")
-                reference_layout = read_layout(tasks.resolve_lod_path(directory, status["models"][0]["lods"][level]))
-                if layout.fields != reference_layout.fields:
-                    raise ValueError("对应 LOD 的 Gaussian 属性结构不一致")
                 lods.append({"level": level, "name": Path(upload.filename or "").name,
                              "path": path.relative_to(directory).as_posix(), "bytes": size,
-                             "sha256": digest, "count": layout.count})
+                             "sha256": digest, "count": layout.count,
+                             "sh_degree": sh_degree_from_fields(layout.fields)})
             header_geo = read_ply_coordinates(directory / lods[0]["path"])
             confirmed = supplied.get("confirmed") if "confirmed" in supplied else bool(
                 header_geo["epsg"] and all(value is not None for value in header_geo["offset"]))
@@ -728,9 +847,483 @@ def create_merge_router(tasks: MergeTasks) -> APIRouter:
             status.update(merge_status="editing", merged_lods=[], level_progress=[],
                           cache_status="not_requested", cache_path=None)
             write_status(directory, status)
-            return status
+            return _present_merge(directory, status, [])
         except (OSError, ValueError, ProjError, OverflowError, struct.error, DatasetFormatError) as error:
             shutil.rmtree(model_dir, ignore_errors=True)
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    @router.post("/{task_id}/models/from-sources", status_code=200)
+    async def add_merge_model_from_sources(task_id: str, payload: dict) -> dict:
+        directory, status = tasks.read(task_id)
+        if status["merge_status"] in {"queued", "running", "cancelling"} or status["cache_status"] in {"queued", "running"}:
+            raise HTTPException(status_code=409, detail="处理期间不能添加模型")
+        if task_id in tasks.readers:
+            raise HTTPException(status_code=409, detail="成果下载期间不能添加模型")
+        if not tasks.source_registry.enabled:
+            raise HTTPException(status_code=403, detail="服务端未配置受控只读数据根目录")
+        level_count = status["level_count"]
+        if len(status["models"]) >= 32:
+            raise HTTPException(status_code=422, detail="单个合并任务最多支持 32 个模型")
+        raw_lods = payload.get("lods")
+        if not isinstance(raw_lods, list) or len(raw_lods) != level_count:
+            raise HTTPException(status_code=422, detail=f"新增模型需提供 {level_count} 个对应的 LOD PLY 文件")
+        supplied = payload.get("coordinate") or {}
+        if not isinstance(supplied, dict):
+            raise HTTPException(status_code=400, detail="模型坐标输入无效")
+
+        model_number = len(status["models"])
+        projected_dir = directory / "projected" / f"model-{model_number}"
+        while (directory / "input" / f"model-{model_number}").exists() or projected_dir.exists():
+            model_number += 1
+            projected_dir = directory / "projected" / f"model-{model_number}"
+
+        try:
+            lods = []
+            for level, lod_spec in enumerate(raw_lods):
+                if not isinstance(lod_spec, dict):
+                    raise ValueError("LOD 引用格式无效")
+                root_id = str(lod_spec.get("root_id") or "")
+                rel_path = str(lod_spec.get("relative_path") or "")
+                source_ref, real_path = tasks.source_registry.build_source_ref(root_id, rel_path)
+                if real_path.suffix.lower() != ".ply":
+                    raise ValueError("仅接收 Gaussian PLY 层级文件")
+                layout = read_layout(real_path)
+                size = real_path.stat().st_size
+                if size == 0 or layout.count == 0:
+                    raise ValueError("LOD PLY 为空")
+                lods.append({
+                    "level": level,
+                    "name": real_path.name,
+                    "path": "",
+                    "source_ref": source_ref,
+                    "bytes": size,
+                    "count": layout.count,
+                    "sh_degree": sh_degree_from_fields(layout.fields),
+                })
+            header_geo = read_ply_coordinates(tasks.resolve_lod_path(directory, lods[0]))
+            confirmed = supplied.get("confirmed") if "confirmed" in supplied else bool(
+                header_geo["epsg"] and all(value is not None for value in header_geo["offset"]))
+            epsg = supplied.get("epsg") if "epsg" in supplied else header_geo["epsg"]
+            offset = supplied.get("offset") if "offset" in supplied else header_geo["offset"]
+            if not isinstance(confirmed, bool) or not isinstance(epsg, str) or \
+                    not isinstance(offset, list) or len(offset) != 3:
+                raise ValueError("模型坐标输入无效")
+            if confirmed:
+                try:
+                    resolved_offset = [float(value) if value is not None and str(value).strip() else math.nan
+                                       for value in offset]
+                except (TypeError, ValueError) as error:
+                    raise ValueError("已确认模型的 offset 无效") from error
+                if not epsg.isdecimal() or not 0 < int(epsg) < 1000000 or any(
+                        not math.isfinite(value) for value in resolved_offset):
+                    raise ValueError("已确认模型必须填写有效 EPSG 和完整 offset")
+                if not CRS.from_epsg(epsg).is_projected:
+                    raise ValueError("已确认 EPSG 必须是投影坐标系")
+            else:
+                resolved_offset = None
+                epsg = ""
+            model: dict = {
+                "name": str(payload.get("name") or lods[0]["name"]),
+                "lods": lods,
+                "epsg": epsg,
+                "offset": resolved_offset,
+                "source": header_geo["source"],
+                "correction": [0, 0, 0],
+                "rotation": [1, 0, 0, 0],
+                "axes": [1, 2, 3],
+                "unit": "m",
+                "scale": 1.0,
+                "confirmed": False,
+            }
+            target_model_index = status.get("target_model", 0)
+            target = status["models"][target_model_index]
+            target_epsg = str(status.get("scene_epsg") or target.get("epsg") or "")
+            if model["epsg"] and target_epsg and model["epsg"] != target_epsg:
+                if supplied.get("convert_to") != target_epsg:
+                    raise ValueError("模型 EPSG 不一致，请确认自动转换到目标 EPSG")
+                settings = supplied.get("source_settings", {})
+                if not isinstance(settings, dict):
+                    raise ValueError("源模型轴向和单位无效")
+                model_transform(settings)
+                transform = projection(model["epsg"], target_epsg)
+                projected = [*transform.transform(*model["offset"][:2], errcheck=True), model["offset"][2]]
+                model["source_geography"] = {"epsg": model["epsg"], "offset": model["offset"], "settings": settings}
+                for level_idx, level_item in enumerate(model["lods"]):
+                    source = tasks.resolve_lod_path(directory, level_item)
+                    output = projected_dir / f"lod-{level_idx}.projected.ply"
+                    output.parent.mkdir(parents=True, exist_ok=True)
+                    size, digest = await asyncio.to_thread(
+                        reproject_lod, source, output, transform,
+                        model["offset"], projected, target_epsg, settings,
+                    )
+                    level_item.update(
+                        source_bytes=level_item.get("bytes"),
+                        source_sha256=level_item.get("sha256"),
+                        path=output.relative_to(directory).as_posix(),
+                        bytes=size,
+                        sha256=digest,
+                    )
+                model.update(epsg=target_epsg, offset=projected)
+            elif model["epsg"] and not target_epsg and any(
+                    item.get("epsg") and item["epsg"] != model["epsg"] for item in status["models"]):
+                raise ValueError("请先指定目标模型的投影 EPSG 和原点")
+            status["models"].append(model)
+            for region in status.get("regions", []):
+                if isinstance(region.get("actions"), list):
+                    region["actions"].append("none")
+            status.update(merge_status="editing", merged_lods=[], level_progress=[],
+                          cache_status="not_requested", cache_path=None)
+            write_status(directory, status)
+            return _present_merge(directory, status, [])
+        except SourceAccessError as error:
+            shutil.rmtree(projected_dir, ignore_errors=True)
+            raise HTTPException(status_code=403, detail=str(error)) from error
+        except (OSError, ValueError, ProjError, OverflowError, struct.error, DatasetFormatError) as error:
+            shutil.rmtree(projected_dir, ignore_errors=True)
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    @router.delete("/{task_id}/models/{model_index}", status_code=200)
+    async def delete_merge_model(task_id: str, model_index: int) -> dict:
+        directory, status = tasks.read(task_id)
+        if status["merge_status"] in {"queued", "running", "cancelling"} or status["cache_status"] in {"queued", "running"}:
+            raise HTTPException(status_code=409, detail="处理期间不能删除模型")
+        if task_id in tasks.readers:
+            raise HTTPException(status_code=409, detail="成果下载期间不能删除模型")
+        models = status.get("models", [])
+        if not 0 <= model_index < len(models):
+            raise HTTPException(status_code=404, detail="模型索引超出范围")
+        if len(models) <= 2:
+            raise HTTPException(status_code=422, detail="合并任务至少需要保留 2 个模型")
+
+        previous_target = status.get("target_model", 0)
+        axes = list(status.get("axes") or [1, 2, 3])
+        regions = status.get("regions", [])
+        if model_index == previous_target:
+            candidate_target = next(
+                (idx for idx, item in enumerate(models) if idx != model_index and not item.get("registration_matrix")),
+                None,
+            )
+            if candidate_target is None:
+                raise HTTPException(status_code=422, detail="剩余模型均绑定了配准矩阵，请先清除某个模型的配准矩阵或切换合并目标后再删除")
+            status.pop("scene_origin", None)
+            status.pop("scene_epsg", None)
+
+            def projected_shift(idx: int, ref_idx: int) -> list[float]:
+                model_offset = models[idx].get("offset")
+                ref_offset = models[ref_idx].get("offset")
+                if model_offset is None or ref_offset is None:
+                    return [0.0, 0.0, 0.0]
+                return [model_offset[axis] - ref_offset[axis] for axis in range(3)]
+
+            old_positions = []
+            for idx, item in enumerate(models):
+                model_axes, factor = model_transform(item, tuple(axes))
+                shift = scene_vector(item["correction"], model_axes, factor)
+                old_positions.append([shift[axis] + projected_shift(idx, previous_target)[axis] for axis in range(3)])
+            base = old_positions[candidate_target]
+            for idx, item in enumerate(models):
+                corrected = [
+                    old_positions[idx][axis] - base[axis] - projected_shift(idx, candidate_target)[axis]
+                    for axis in range(3)
+                ]
+                model_axes, factor = model_transform(item, tuple(axes))
+                item["correction"] = file_vector(corrected, model_axes, factor)
+            east, north = base[:2]
+            regions = [
+                dict(region, polygon=[[point[0] - east, point[1] - north] for point in region["polygon"]])
+                for region in regions
+            ]
+            new_target = candidate_target - 1 if candidate_target > model_index else candidate_target
+        else:
+            new_target = previous_target - 1 if model_index < previous_target else previous_target
+
+        removed = models.pop(model_index)
+        task_root = directory.resolve()
+        removed_dirs: set[Path] = set()
+        for lod in removed.get("lods", []):
+            for key in ("path", "source_path"):
+                rel = lod.get(key)
+                if isinstance(rel, str) and rel.strip():
+                    target_path = (directory / rel).resolve()
+                    if target_path.is_relative_to(task_root) and target_path.is_file():
+                        target_path.unlink(missing_ok=True)
+                        removed_dirs.add(target_path.parent)
+        for parent in removed_dirs:
+            if parent.is_relative_to(task_root) and parent != task_root:
+                try:
+                    if parent.is_dir() and not any(parent.iterdir()):
+                        parent.rmdir()
+                except OSError:
+                    pass
+
+        updated_regions = []
+        for region in regions:
+            if isinstance(region.get("actions"), list):
+                actions = list(region["actions"])
+                if model_index < len(actions):
+                    actions.pop(model_index)
+                updated_regions.append({**region, "actions": actions})
+            else:
+                updated_regions.append(region)
+        status["regions"] = updated_regions
+        status["target_model"] = new_target
+        status["axes"] = list(model_transform(models[new_target])[0])
+        status.update(
+            merge_status="editing",
+            merged_lods=[],
+            level_progress=[],
+            cache_status="not_requested",
+            cache_path=None,
+        )
+        write_status(directory, status)
+        return _present_merge(directory, status, [])
+
+    def _cleanup_model_local_files(directory: Path, model_entry: dict) -> None:
+        task_root = directory.resolve()
+        removed_dirs: set[Path] = set()
+        for lod in model_entry.get("lods", []):
+            for key in ("path", "source_path"):
+                rel = lod.get(key)
+                if isinstance(rel, str) and rel.strip():
+                    target_path = (directory / rel).resolve()
+                    if target_path.is_relative_to(task_root) and target_path.is_file():
+                        target_path.unlink(missing_ok=True)
+                        removed_dirs.add(target_path.parent)
+        for parent in removed_dirs:
+            if parent.is_relative_to(task_root) and parent != task_root:
+                try:
+                    if parent.is_dir() and not any(parent.iterdir()):
+                        parent.rmdir()
+                except OSError:
+                    pass
+
+    async def _apply_model_replacement(
+        directory: Path,
+        status: dict,
+        model_index: int,
+        lods: list[dict],
+        supplied: dict,
+        projected_dir: Path,
+        name: str | None = None,
+    ) -> dict:
+        previous = status["models"][model_index]
+        header_geo = read_ply_coordinates(tasks.resolve_lod_path(directory, lods[0]))
+        confirmed = supplied.get("confirmed") if "confirmed" in supplied else bool(
+            header_geo["epsg"] and all(value is not None for value in header_geo["offset"]))
+        epsg = supplied.get("epsg") if "epsg" in supplied else header_geo["epsg"]
+        offset = supplied.get("offset") if "offset" in supplied else header_geo["offset"]
+        if not isinstance(confirmed, bool) or not isinstance(epsg, str) or \
+                not isinstance(offset, list) or len(offset) != 3:
+            raise ValueError("模型坐标输入无效")
+        if confirmed:
+            try:
+                resolved_offset = [float(value) if value is not None and str(value).strip() else math.nan
+                                   for value in offset]
+            except (TypeError, ValueError) as error:
+                raise ValueError("已确认模型的 offset 无效") from error
+            if not epsg.isdecimal() or not 0 < int(epsg) < 1000000 or any(
+                    not math.isfinite(value) for value in resolved_offset):
+                raise ValueError("已确认模型必须填写有效 EPSG 和完整 offset")
+            if not CRS.from_epsg(epsg).is_projected:
+                raise ValueError("已确认 EPSG 必须是投影坐标系")
+        else:
+            resolved_offset = None
+            epsg = ""
+
+        replaced: dict = {
+            "name": str(name or lods[0]["name"]),
+            "lods": lods,
+            "epsg": epsg,
+            "offset": resolved_offset,
+            "source": header_geo["source"],
+            "correction": list(previous.get("correction") or [0, 0, 0]),
+            "rotation": list(previous.get("rotation") or [1, 0, 0, 0]),
+            "axes": list(previous.get("axes") or status.get("axes") or [1, 2, 3]),
+            "unit": previous.get("unit", "m"),
+            "scale": previous.get("scale", 1.0),
+            "confirmed": bool(previous.get("confirmed", False)),
+        }
+        if resolved_offset is None and previous.get("registration_matrix") is not None:
+            replaced["registration_matrix"] = previous["registration_matrix"]
+
+        target_model_index = status.get("target_model", 0)
+        if model_index == target_model_index:
+            other_epsgs = {
+                str(item.get("epsg") or "")
+                for idx, item in enumerate(status["models"])
+                if idx != model_index and item.get("epsg")
+            }
+            if replaced["epsg"] and any(code != replaced["epsg"] for code in other_epsgs):
+                raise ValueError("新目标模型的 EPSG 与其他模型不一致，请先确认坐标投影一致")
+            status.pop("scene_origin", None)
+            status.pop("scene_epsg", None)
+        else:
+            target = status["models"][target_model_index]
+            target_epsg = str(status.get("scene_epsg") or target.get("epsg") or "")
+            if replaced["epsg"] and target_epsg and replaced["epsg"] != target_epsg:
+                if supplied.get("convert_to") != target_epsg:
+                    raise ValueError("模型 EPSG 不一致，请确认自动转换到目标 EPSG")
+                settings = supplied.get("source_settings", {})
+                if not isinstance(settings, dict):
+                    raise ValueError("源模型轴向和单位无效")
+                model_transform(settings)
+                transform = projection(replaced["epsg"], target_epsg)
+                projected = [*transform.transform(*replaced["offset"][:2], errcheck=True), replaced["offset"][2]]
+                replaced["source_geography"] = {"epsg": replaced["epsg"], "offset": replaced["offset"], "settings": settings}
+                for level_idx, level_item in enumerate(replaced["lods"]):
+                    source = tasks.resolve_lod_path(directory, level_item)
+                    output = projected_dir / f"lod-{level_idx}.projected.ply"
+                    output.parent.mkdir(parents=True, exist_ok=True)
+                    size, digest = await asyncio.to_thread(
+                        reproject_lod, source, output, transform,
+                        replaced["offset"], projected, target_epsg, settings,
+                    )
+                    level_item.update(
+                        source_path=level_item.get("path"),
+                        source_bytes=level_item.get("bytes"),
+                        source_sha256=level_item.get("sha256"),
+                        path=output.relative_to(directory).as_posix(),
+                        bytes=size,
+                        sha256=digest,
+                    )
+                replaced.update(epsg=target_epsg, offset=projected)
+            elif replaced["epsg"] and not target_epsg and any(
+                    item.get("epsg") and item["epsg"] != replaced["epsg"]
+                    for idx, item in enumerate(status["models"]) if idx != model_index):
+                raise ValueError("请先指定目标模型的投影 EPSG 和原点")
+
+        status["models"][model_index] = replaced
+        status.update(
+            merge_status="editing",
+            merged_lods=[],
+            level_progress=[],
+            cache_status="not_requested",
+            cache_path=None,
+        )
+        write_status(directory, status)
+        _cleanup_model_local_files(directory, previous)
+        return _present_merge(directory, status, [])
+
+    @router.put("/{task_id}/models/{model_index}", status_code=200)
+    async def replace_merge_model(
+        task_id: str,
+        model_index: int,
+        files: Annotated[list[UploadFile], File()],
+        coordinate: Annotated[str, Form()] = "{}",
+    ) -> dict:
+        directory, status = tasks.read(task_id)
+        if status["merge_status"] in {"queued", "running", "cancelling"} or status["cache_status"] in {"queued", "running"}:
+            raise HTTPException(status_code=409, detail="处理期间不能替换模型")
+        if task_id in tasks.readers:
+            raise HTTPException(status_code=409, detail="成果下载期间不能替换模型")
+        if not 0 <= model_index < len(status.get("models", [])):
+            raise HTTPException(status_code=404, detail="模型索引超出范围")
+        level_count = status["level_count"]
+        if len(files) != level_count:
+            raise HTTPException(status_code=422, detail=f"替换模型需提供 {level_count} 个对应的 LOD PLY 文件")
+        try:
+            supplied = json.loads(coordinate) if coordinate else {}
+            if not isinstance(supplied, dict):
+                raise ValueError("模型坐标输入无效")
+        except (ValueError, TypeError) as error:
+            raise HTTPException(status_code=400, detail=str(error)) from error
+
+        slot_number = len(status["models"])
+        model_dir = directory / "input" / f"model-{slot_number}"
+        projected_dir = directory / "projected" / f"model-{slot_number}"
+        while model_dir.exists() or projected_dir.exists():
+            slot_number += 1
+            model_dir = directory / "input" / f"model-{slot_number}"
+            projected_dir = directory / "projected" / f"model-{slot_number}"
+
+        try:
+            lods = []
+            for level, upload in enumerate(files):
+                if Path(upload.filename or "").suffix.lower() != ".ply":
+                    raise ValueError("仅接收 Gaussian PLY 层级文件")
+                path = model_dir / f"lod-{level}.ply"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                size, digest = await save_upload_with_sha256(upload, path)
+                layout = read_layout(path)
+                if size == 0 or layout.count == 0:
+                    raise ValueError("LOD PLY 为空")
+                lods.append({
+                    "level": level,
+                    "name": Path(upload.filename or "").name,
+                    "path": path.relative_to(directory).as_posix(),
+                    "bytes": size,
+                    "sha256": digest,
+                    "count": layout.count,
+                    "sh_degree": sh_degree_from_fields(layout.fields),
+                })
+            return await _apply_model_replacement(directory, status, model_index, lods, supplied, projected_dir)
+        except (OSError, ValueError, ProjError, OverflowError, struct.error, DatasetFormatError) as error:
+            shutil.rmtree(model_dir, ignore_errors=True)
+            shutil.rmtree(projected_dir, ignore_errors=True)
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    @router.put("/{task_id}/models/{model_index}/from-sources", status_code=200)
+    async def replace_merge_model_from_sources(task_id: str, model_index: int, payload: dict) -> dict:
+        directory, status = tasks.read(task_id)
+        if status["merge_status"] in {"queued", "running", "cancelling"} or status["cache_status"] in {"queued", "running"}:
+            raise HTTPException(status_code=409, detail="处理期间不能替换模型")
+        if task_id in tasks.readers:
+            raise HTTPException(status_code=409, detail="成果下载期间不能替换模型")
+        if not tasks.source_registry.enabled:
+            raise HTTPException(status_code=403, detail="服务端未配置受控只读数据根目录")
+        if not 0 <= model_index < len(status.get("models", [])):
+            raise HTTPException(status_code=404, detail="模型索引超出范围")
+        level_count = status["level_count"]
+        raw_lods = payload.get("lods")
+        if not isinstance(raw_lods, list) or len(raw_lods) != level_count:
+            raise HTTPException(status_code=422, detail=f"替换模型需提供 {level_count} 个对应的 LOD PLY 文件")
+        supplied = payload.get("coordinate") or {}
+        if not isinstance(supplied, dict):
+            raise HTTPException(status_code=400, detail="模型坐标输入无效")
+
+        slot_number = len(status["models"])
+        projected_dir = directory / "projected" / f"model-{slot_number}"
+        while (directory / "input" / f"model-{slot_number}").exists() or projected_dir.exists():
+            slot_number += 1
+            projected_dir = directory / "projected" / f"model-{slot_number}"
+
+        try:
+            lods = []
+            for level, lod_spec in enumerate(raw_lods):
+                if not isinstance(lod_spec, dict):
+                    raise ValueError("LOD 引用格式无效")
+                root_id = str(lod_spec.get("root_id") or "")
+                rel_path = str(lod_spec.get("relative_path") or "")
+                source_ref, real_path = tasks.source_registry.build_source_ref(root_id, rel_path)
+                if real_path.suffix.lower() != ".ply":
+                    raise ValueError("仅接收 Gaussian PLY 层级文件")
+                layout = read_layout(real_path)
+                size = real_path.stat().st_size
+                if size == 0 or layout.count == 0:
+                    raise ValueError("LOD PLY 为空")
+                lods.append({
+                    "level": level,
+                    "name": real_path.name,
+                    "path": "",
+                    "source_ref": source_ref,
+                    "bytes": size,
+                    "count": layout.count,
+                    "sh_degree": sh_degree_from_fields(layout.fields),
+                })
+            return await _apply_model_replacement(
+                directory,
+                status,
+                model_index,
+                lods,
+                supplied,
+                projected_dir,
+                name=payload.get("name"),
+            )
+        except SourceAccessError as error:
+            shutil.rmtree(projected_dir, ignore_errors=True)
+            raise HTTPException(status_code=403, detail=str(error)) from error
+        except (OSError, ValueError, ProjError, OverflowError, struct.error, DatasetFormatError) as error:
+            shutil.rmtree(projected_dir, ignore_errors=True)
             raise HTTPException(status_code=422, detail=str(error)) from error
 
     def _reconcile_merge_result_state(
@@ -746,7 +1339,8 @@ def create_merge_router(tasks: MergeTasks) -> APIRouter:
         cache_active = target.get("cache_status") in {"queued", "running"}
         completed_levels = {item["level"] for item in completed_items}
 
-        if not merge_active and not completed_items and target.get("merge_status") == "ready":
+        merge_external = is_external_logical_path(target.get("merge_path"))
+        if not merge_active and not completed_items and target.get("merge_status") == "ready" and not merge_external:
             target.update(
                 merge_status="editing",
                 merge_path=None,
@@ -759,7 +1353,7 @@ def create_merge_router(tasks: MergeTasks) -> APIRouter:
             )
             return target
 
-        if not merge_active and target.get("level_progress"):
+        if not merge_active and target.get("level_progress") and not merge_external:
             reconciled_progress = []
             for item in target["level_progress"]:
                 entry = dict(item)
@@ -768,16 +1362,40 @@ def create_merge_router(tasks: MergeTasks) -> APIRouter:
                 reconciled_progress.append(entry)
             target["level_progress"] = reconciled_progress
 
-        if not merge_active and not completed_items:
+        if not merge_active and not completed_items and not merge_external:
             target["merged_lods"] = []
             if target.get("merge_path") and not (directory / target["merge_path"]).is_dir():
                 target["merge_path"] = None
 
         cache_path = target.get("cache_path")
-        cache_present = isinstance(cache_path, str) and bool(cache_path) and (directory / cache_path).is_file()
-        if not cache_active and target.get("cache_status") == "ready" and (not cache_present or not completed_items):
+        cache_external = is_external_logical_path(cache_path)
+        try:
+            cache_present = isinstance(cache_path, str) and bool(cache_path) and resolve_output_path(directory, cache_path).is_file()
+        except (OSError, ValueError):
+            cache_present = False
+        if not cache_active and target.get("cache_status") == "ready" and not cache_external and (not cache_present or not completed_items):
             target.update(cache_status="not_requested", cache_path=None, cache_error=None)
         return target
+
+    _SH_DEGREE_CACHE: dict[tuple[str, int, int], int] = {}
+
+    def _cached_sh_degree(resolved: Path) -> int | None:
+        try:
+            st = resolved.stat()
+            key = (str(resolved.resolve()), st.st_size, st.st_mtime_ns)
+        except OSError:
+            return None
+        cached = _SH_DEGREE_CACHE.get(key)
+        if cached is not None:
+            return cached
+        try:
+            degree = sh_degree_from_fields(read_layout(resolved).fields)
+        except Exception:
+            return None
+        if len(_SH_DEGREE_CACHE) > 2048:
+            _SH_DEGREE_CACHE.clear()
+        _SH_DEGREE_CACHE[key] = degree
+        return degree
 
     def _present_merge(directory: Path, status: dict, completed_list: list[dict] | None = None) -> dict:
         completed_items = matching_completed_levels(directory, status) if completed_list is None else completed_list
@@ -799,12 +1417,26 @@ def create_merge_router(tasks: MergeTasks) -> APIRouter:
                     source_kind = "editor"
                 else:
                     source_kind = "local"
-                enriched_lods.append({**lod, "file_available": available, "source_kind": source_kind})
+                sh_degree = lod.get("sh_degree")
+                if sh_degree is None and available and resolved is not None:
+                    sh_degree = _cached_sh_degree(resolved)
+                enriched_lods.append({
+                    **lod,
+                    "file_available": available,
+                    "source_kind": source_kind,
+                    **({"sh_degree": sh_degree} if sh_degree is not None else {}),
+                })
             enriched_models.append({**model, "lods": enriched_lods})
         presented = {**presented, "models": enriched_models}
         archive = read_merge_archive(directory)
+        ext_merge = external_batch_info(directory, presented.get("merge_path"))
+        ext_cache = external_batch_info(directory, presented.get("cache_path"))
         return {
             **presented,
+            "external_merge_dir": ext_merge["root"] if ext_merge else None,
+            "external_merge_available": ext_merge["available"] if ext_merge else None,
+            "external_cache_dir": ext_cache["root"] if ext_cache else None,
+            "external_cache_available": ext_cache["available"] if ext_cache else None,
             "capabilities": compute_merge_capabilities(
                 directory,
                 presented,
@@ -1031,9 +1663,8 @@ def create_merge_router(tasks: MergeTasks) -> APIRouter:
                 })
             status["level_count"] = level_count
             for level in range(level_count):
-                layouts = [read_layout(tasks.resolve_lod_path(directory, model["lods"][level])) for model in status["models"]]
-                if any(item.fields != layouts[0].fields for item in layouts):
-                    raise ValueError("对应 LOD 的 Gaussian 属性结构不一致")
+                for model in status["models"]:
+                    read_layout(tasks.resolve_lod_path(directory, model["lods"][level]))
             known = {model["epsg"] for model in status["models"] if model["offset"] is not None}
             if any(not CRS.from_epsg(code).is_projected for code in known):
                 raise ValueError("已确认 EPSG 必须是投影坐标系")
@@ -1105,13 +1736,23 @@ def create_merge_router(tasks: MergeTasks) -> APIRouter:
                 item["status"] = "ready"
             elif not merge_active and level not in completed and item["status"] == "ready":
                 item["status"] = "not_selected"
+        cache_ready_file = False
+        if presented.get("cache_status") == "ready" and presented.get("cache_path"):
+            try:
+                cache_ready_file = resolve_output_path(directory, presented["cache_path"]).is_file()
+            except (OSError, ValueError):
+                cache_ready_file = False
         cache_url = (f"/merge-resources/{task_id}/{status['resource_token']}/{presented['cache_path']}"
-                     if presented.get("cache_status") == "ready" and presented.get("cache_path")
-                     and (directory / presented["cache_path"]).is_file() else None)
+                     if cache_ready_file else None)
+        sorted_completed = [completed[level] for level in sorted(completed)]
+        can_derive_lods = len(sorted_completed) == 1 and int(sorted_completed[0]["level"]) == 0
         return {**presented,
-                "merged_lods": [completed[level] for level in sorted(completed)],
+                "merged_lods": sorted_completed,
                 "level_progress": [progress[level] for level in range(status["level_count"])],
-                "partial_lod_downloads": True, "cache_url": cache_url}
+                "partial_lod_downloads": True,
+                "cache_url": cache_url,
+                "existing_lod_count": len(sorted_completed),
+                "can_derive_lods": can_derive_lods}
 
     @router.get("/{task_id}/origin")
     def get_origin(task_id: str) -> dict:
@@ -1317,9 +1958,73 @@ def create_merge_router(tasks: MergeTasks) -> APIRouter:
         write_status(directory, status)
         return status
 
+    _RAW_SAMPLE_CACHE: OrderedDict[tuple[str, int, int], list[tuple[float, float, float]]] = OrderedDict()
+    _RAW_SAMPLE_CACHE_LOCK = threading.Lock()
+    _RAW_SAMPLE_CACHE_LIMIT = 128
+
+    def _sample_cache_file(cache_key: tuple[str, int, int]) -> Path:
+        digest = hashlib.sha256(f"{cache_key[0]}|{cache_key[1]}|{cache_key[2]}".encode("utf-8")).hexdigest()
+        return tasks.root / ".preview-sample-cache" / f"{digest}.f32"
+
+    def _read_raw_preview_samples(source_path: Path) -> list[tuple[float, float, float]]:
+        stat = source_path.stat()
+        cache_key = (str(source_path.resolve()), stat.st_size, stat.st_mtime_ns)
+        with _RAW_SAMPLE_CACHE_LOCK:
+            cached = _RAW_SAMPLE_CACHE.get(cache_key)
+            if cached is not None:
+                _RAW_SAMPLE_CACHE.move_to_end(cache_key)
+                return cached
+        disk_cache = _sample_cache_file(cache_key)
+        if disk_cache.is_file():
+            try:
+                blob = disk_cache.read_bytes()
+                if len(blob) % 12 == 0:
+                    raw_points = list(struct.iter_unpack("<3f", blob))
+                    with _RAW_SAMPLE_CACHE_LOCK:
+                        _RAW_SAMPLE_CACHE[cache_key] = raw_points
+                        if len(_RAW_SAMPLE_CACHE) > _RAW_SAMPLE_CACHE_LIMIT:
+                            _RAW_SAMPLE_CACHE.popitem(last=False)
+                    return raw_points
+            except OSError:
+                pass
+        layout = read_layout(source_path, require_geo=False)
+        xyz = [layout.field(axis) for axis in "xyz"]
+        count = min(layout.count, 30000)
+        raw_points: list[tuple[float, float, float]] = []
+        with layout.path.open("rb") as source:
+            for index in range(count):
+                row = index * layout.count // count
+                source.seek(layout.data_start + row * layout.stride)
+                raw = source.read(layout.stride)
+                x = struct.unpack_from("<" + xyz[0][0], raw, xyz[0][1])[0]
+                y = struct.unpack_from("<" + xyz[1][0], raw, xyz[1][1])[0]
+                z = struct.unpack_from("<" + xyz[2][0], raw, xyz[2][1])[0]
+                if math.isfinite(x) and math.isfinite(y) and math.isfinite(z):
+                    raw_points.append((x, y, z))
+        try:
+            disk_cache.parent.mkdir(parents=True, exist_ok=True)
+            tmp_cache = disk_cache.with_suffix(f".{uuid.uuid4().hex}.tmp")
+            buf = bytearray(len(raw_points) * 12)
+            for idx, (x, y, z) in enumerate(raw_points):
+                struct.pack_into("<3f", buf, idx * 12, x, y, z)
+            tmp_cache.write_bytes(buf)
+            tmp_cache.replace(disk_cache)
+        except OSError:
+            pass
+        with _RAW_SAMPLE_CACHE_LOCK:
+            _RAW_SAMPLE_CACHE[cache_key] = raw_points
+            if len(_RAW_SAMPLE_CACHE) > _RAW_SAMPLE_CACHE_LIMIT:
+                _RAW_SAMPLE_CACHE.popitem(last=False)
+        return raw_points
+
+    _MAX_TOTAL_PREVIEW_POINTS = 240_000
+    _MIN_MODEL_PREVIEW_POINTS = 3_000
+
     def _sample_preview_from_sources(directory: Path, status: dict, level: int | None = None) -> dict:
         origin = status["models"][status.get("target_model", 0)]["offset"]
         axes = status["axes"]
+        model_count = max(1, len(status["models"]))
+        per_model_limit = max(_MIN_MODEL_PREVIEW_POINTS, min(30000, _MAX_TOTAL_PREVIEW_POINTS // model_count))
         models = []
         for model_number, model in enumerate(status["models"]):
             model_axes, factor = model_transform(model, tuple(axes))
@@ -1342,26 +2047,30 @@ def create_merge_router(tasks: MergeTasks) -> APIRouter:
                     if result.returncode:
                         raise ValueError(result.stderr.strip() or "流式预览解码失败")
                 source_path = preview_path
-            layout = read_layout(source_path, require_geo=False)
-            xyz = [layout.field(axis) for axis in "xyz"]
+            raw_points = _read_raw_preview_samples(source_path)
+            if len(raw_points) > per_model_limit:
+                total_raw = len(raw_points)
+                raw_points = [raw_points[i * total_raw // per_model_limit] for i in range(per_model_limit)]
             shift = scene_vector(model["correction"], model_axes, factor)
             if registration_matrix is None and model["offset"] is not None and origin is not None:
                 shift = [value + model["offset"][axis] - origin[axis]
                          for axis, value in enumerate(shift)]
-            count = min(layout.count, 30000)
-            points = []
-            with layout.path.open("rb") as source:
-                for index in range(count):
-                    row = index * layout.count // count
-                    source.seek(layout.data_start + row * layout.stride)
-                    raw = source.read(layout.stride)
-                    source_point = [struct.unpack_from("<" + code, raw, position)[0]
-                                    for code, position in xyz]
-                    if all(math.isfinite(value) for value in source_point):
-                        scene_point = rotate_point(model.get("rotation", [1, 0, 0, 0]),
-                                                   apply_registration(registration_matrix,
-                                                                      scene_vector(source_point, model_axes, factor)))
-                        points.append([scene_point[axis] + shift[axis] for axis in range(3)])
+            rotation = model.get("rotation", [1, 0, 0, 0])
+            identity_rot = tuple(rotation) == (1, 0, 0, 0) or tuple(rotation) == (1.0, 0.0, 0.0, 0.0)
+            sx, sy, sz = shift
+            if registration_matrix is None and identity_rot and model_axes == (1, 2, 3) and factor == 1.0:
+                points = [[round(px + sx, 3), round(py + sy, 3), round(pz + sz, 3)] for px, py, pz in raw_points]
+            else:
+                points = []
+                for source_point in raw_points:
+                    scene_point = rotate_point(rotation,
+                                               apply_registration(registration_matrix,
+                                                                  scene_vector(source_point, model_axes, factor)))
+                    points.append([
+                        round(scene_point[0] + sx, 3),
+                        round(scene_point[1] + sy, 3),
+                        round(scene_point[2] + sz, 3),
+                    ])
             models.append(points)
         return {"models": models}
 
@@ -1552,7 +2261,7 @@ def create_merge_router(tasks: MergeTasks) -> APIRouter:
         entry = next((item for item in matching_completed_levels(directory, status) if item["level"] == level), None)
         if status["merge_status"] != "ready" or entry is None:
             raise HTTPException(status_code=404, detail="合并 LOD 尚未就绪")
-        layout = read_layout(directory / entry["path"])
+        layout = read_layout(resolve_output_path(directory, entry["path"]))
         xyz = [layout.field(axis) for axis in "xyz"]
         axes, factor = model_transform(status["models"][status.get("target_model", 0)],
                                        tuple(status["axes"]))
@@ -1847,6 +2556,31 @@ def create_merge_router(tasks: MergeTasks) -> APIRouter:
         finally:
             shutil.rmtree(staging_dir, ignore_errors=True)
 
+    @router.post("/{task_id}/pick-output-dir")
+    async def pick_output_dir(task_id: str, request: Request, payload: dict | None = None) -> dict:
+        tasks.read(task_id)
+        body = payload or {}
+        operation = str(body.get("operation") or "merge")
+        if operation not in {"merge", "generate"}:
+            raise HTTPException(status_code=422, detail="无效的输出操作类型")
+        if not is_local_desktop_request(request):
+            return {"supported": False, "cancelled": False}
+        raw_dir = str(body.get("directory") or "").strip()
+        if not raw_dir:
+            return {"supported": True, "cancelled": False}
+        picked = Path(raw_dir)
+        try:
+            check_directory_writable(picked)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        grant = output_grants.issue(task_id, operation, picked)
+        return {
+            "supported": True,
+            "cancelled": False,
+            "grant_token": grant.token,
+            "display_dir": str(grant.directory),
+        }
+
     @router.post("/{task_id}/merge", status_code=202)
     async def start_merge(task_id: str, payload: dict | None = None) -> dict:
         async with tasks.task_lock(task_id):
@@ -1863,6 +2597,10 @@ def create_merge_router(tasks: MergeTasks) -> APIRouter:
             if not isinstance(selected, list) or not selected or any(type(level) is not int or
                     level < 0 or level >= status["level_count"] for level in selected) or len(set(selected)) != len(selected):
                 raise HTTPException(status_code=422, detail="请选择有效的合并层级")
+            raw_sh_degree = (payload or {}).get("output_sh_degree")
+            if raw_sh_degree is not None and (type(raw_sh_degree) is not int or raw_sh_degree not in {0, 1, 2, 3}):
+                raise HTTPException(status_code=422, detail="输出 SH 阶数仅支持 0、1、2 或 3")
+            output_grant = (payload or {}).get("output_grant")
             selected.sort()
             for level in selected:
                 for model in status["models"]:
@@ -1875,15 +2613,32 @@ def create_merge_router(tasks: MergeTasks) -> APIRouter:
                             status_code=422,
                             detail=f"LOD {level} 原始输入文件已释放或不可用，无法重新合并：{error}",
                         ) from error
-            completed = matching_completed_levels(directory, status)
-            ready_levels = {item["level"] for item in completed}
-            status["selected_levels"] = selected
-            status["level_progress"] = [{"level": level, "status": "ready" if level in ready_levels else
-                                         "queued" if level in selected else "not_selected",
-                                         "processed": 0, "total": 0} for level in range(status["level_count"])]
-            status["merge_path"] = f"merged/{uuid.uuid4().hex}"
+            if output_grant:
+                try:
+                    parent_dir = output_grants.consume(str(output_grant), task_id, "merge")
+                    batch_id, batch_dir = create_exclusive_batch_dir(parent_dir, "merge", task_id)
+                except (ValueError, OSError) as error:
+                    raise HTTPException(status_code=422, detail=str(error)) from error
+                register_output_batch(directory, batch_id, "merge", batch_dir)
+                status["output_sh_degree"] = raw_sh_degree
+                completed = []
+                status["selected_levels"] = selected
+                status["level_progress"] = [{"level": level, "status": "queued" if level in selected else "not_selected",
+                                             "processed": 0, "total": 0} for level in range(status["level_count"])]
+                status["merge_path"] = f"external/{batch_id}"
+            else:
+                if status.get("output_sh_degree") != raw_sh_degree:
+                    status["merged_lods"] = []
+                status["output_sh_degree"] = raw_sh_degree
+                completed = matching_completed_levels(directory, status)
+                ready_levels = {item["level"] for item in completed}
+                status["selected_levels"] = selected
+                status["level_progress"] = [{"level": level, "status": "ready" if level in ready_levels else
+                                             "queued" if level in selected else "not_selected",
+                                             "processed": 0, "total": 0} for level in range(status["level_count"])]
+                status["merge_path"] = f"merged/{uuid.uuid4().hex}"
             status.update(merge_status="queued", merge_error=None, merged_lods=completed,
-                          cache_status="not_requested", cache_path=None)
+                          cache_status="not_requested", cache_path=None, pending_cache_path=None)
             write_status(directory, status)
             tasks.start(task_id, "merge")
             return _present_merge(directory, status, completed)
@@ -1906,47 +2661,85 @@ def create_merge_router(tasks: MergeTasks) -> APIRouter:
         return status
 
     @router.post("/{task_id}/generate", status_code=202)
-    async def generate(task_id: str) -> dict:
-        directory, status = tasks.read(task_id)
-        if status["merge_status"] != "ready":
-            raise HTTPException(status_code=409, detail="请先完成 PLY 合并")
-        completed_list = matching_completed_levels(directory, status)
-        if not completed_list:
-            raise HTTPException(status_code=409, detail="合并成果已释放或不存在，请先重新合并 PLY")
-        completed = {item["level"]: item for item in completed_list}
-        if len(completed) > len(status.get("merged_lods", [])):
-            status["merged_lods"] = [completed[level] for level in sorted(completed)]
-            for item in status.get("level_progress", []):
-                if item["level"] in completed:
-                    item["status"] = "ready"
+    async def generate(task_id: str, payload: dict | None = None) -> dict:
+        async with tasks.task_lock(task_id):
+            directory, status = tasks.read(task_id)
+            if status["merge_status"] != "ready":
+                raise HTTPException(status_code=409, detail="请先完成 PLY 合并")
+            completed_list = matching_completed_levels(directory, status)
+            if not completed_list:
+                raise HTTPException(status_code=409, detail="合并成果已释放或不存在，请先重新合并 PLY")
+            completed = {item["level"]: item for item in completed_list}
+            if len(completed) > len(status.get("merged_lods", [])):
+                status["merged_lods"] = [completed[level] for level in sorted(completed)]
+                for item in status.get("level_progress", []):
+                    if item["level"] in completed:
+                        item["status"] = "ready"
+                write_status(directory, status)
+            try:
+                validate_merged_levels(directory, status)
+            except (OSError, ValueError) as error:
+                raise HTTPException(status_code=422, detail=f"流式生成前校验失败：{error}") from error
+            if status["cache_status"] in {"queued", "running"}:
+                return _present_merge(directory, status, completed_list)
+            try:
+                parsed = parse_generate_options(payload, allow_lod_levels=True)
+            except ValueError as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
+            output_grant = (payload or {}).get("output_grant") if isinstance(payload, dict) else None
+            if output_grant:
+                try:
+                    parent_dir = output_grants.consume(str(output_grant), task_id, "generate")
+                    batch_id, batch_dir = create_exclusive_batch_dir(parent_dir, "streamed", task_id)
+                except (ValueError, OSError) as error:
+                    raise HTTPException(status_code=422, detail=str(error)) from error
+                register_output_batch(directory, batch_id, "streamed", batch_dir)
+                status["pending_cache_path"] = f"external/{batch_id}/lod-meta.json"
+            else:
+                status["pending_cache_path"] = f"streamed/{uuid.uuid4().hex}/lod-meta.json"
+            status["pending_cache_options"] = {
+                "backend": parsed["backend"],
+                "quality": parsed["quality"],
+                "lod_levels": parsed["lod_levels"],
+            }
+            status.update(cache_status="queued", cache_error=None)
             write_status(directory, status)
-        try:
-            validate_merged_levels(directory, status)
-        except (OSError, ValueError) as error:
-            raise HTTPException(status_code=422, detail=f"流式生成前校验失败：{error}") from error
-        if status["cache_status"] in {"queued", "running"}:
-            return status
-        status.update(cache_status="queued", cache_error=None)
-        write_status(directory, status)
-        tasks.start(task_id, "generate")
-        return _present_merge(directory, status, completed_list)
+            tasks.start(task_id, "generate")
+            return _present_merge(directory, status, completed_list)
 
     @router.get("/{task_id}/download/{kind}")
     def download(task_id: str, kind: str) -> StreamingResponse:
         directory, status = tasks.read(task_id)
+        allowed_files: list[str] | None = None
         if kind == "ply" and status["merge_status"] == "ready":
-            root = directory / (status.get("merge_path") or "merged")
+            try:
+                merge_path = status.get("merge_path") or "merged"
+                root = resolve_output_path(directory, merge_path)
+                if is_external_logical_path(merge_path):
+                    allowed_files = registered_batch_files(directory, merge_path)
+            except (OSError, ValueError) as error:
+                raise HTTPException(status_code=404, detail="合并成果已释放或不可访问") from error
             if not root.is_dir() or not matching_completed_levels(directory, status):
                 raise HTTPException(status_code=404, detail="合并成果已释放或尚未就绪")
         elif kind == "streamed" and status["cache_status"] == "ready" and status.get("cache_path"):
-            cache_entry = directory / status["cache_path"]
+            try:
+                cache_path = status["cache_path"]
+                is_ext = is_external_logical_path(cache_path)
+                cache_entry = resolve_output_path(directory, cache_path, require_registered_file=is_ext)
+                if is_ext:
+                    allowed_files = registered_batch_files(directory, cache_path)
+            except (OSError, ValueError) as error:
+                raise HTTPException(status_code=404, detail="流式缓存已释放或不可访问") from error
             if not cache_entry.is_file():
                 raise HTTPException(status_code=404, detail="流式缓存已释放或尚未就绪")
             root = cache_entry.parent
         else:
             raise HTTPException(status_code=404, detail="成果尚未就绪")
-        count, size = directory_zip_metadata(root)
-        return _ProtectedMergeResponse(stream_directory_zip(root), tasks=tasks, task_id=task_id,
+        try:
+            count, size = directory_zip_metadata(root, allowed_files)
+        except (OSError, ValueError) as error:
+            raise HTTPException(status_code=404, detail="成果文件不可访问") from error
+        return _ProtectedMergeResponse(stream_directory_zip(root, allowed_files), tasks=tasks, task_id=task_id,
                                       media_type="application/zip", headers={
             "Content-Disposition": f"attachment; filename*=UTF-8''{quote('gaussian-merge-' + kind + '.zip')}",
             "X-Cache-File-Count": str(count), "X-Cache-Source-Bytes": str(size),
@@ -1958,7 +2751,10 @@ def create_merge_router(tasks: MergeTasks) -> APIRouter:
         entry = next((item for item in matching_completed_levels(directory, status) if item["level"] == level), None)
         if entry is None:
             raise HTTPException(status_code=404, detail="合并 LOD 尚未就绪")
-        source = directory / entry["path"]
+        try:
+            source = resolve_output_path(directory, entry["path"], require_registered_file=is_external_logical_path(entry["path"]))
+        except (OSError, ValueError) as error:
+            raise HTTPException(status_code=404, detail="合并 PLY 文件不存在") from error
         if not source.is_file():
             raise HTTPException(status_code=404, detail="合并 PLY 文件不存在")
         layout = read_layout(source)
@@ -1982,8 +2778,12 @@ def create_merge_resource_router(tasks: MergeTasks) -> APIRouter:
         if not hmac.compare_digest(token, status.get("resource_token", "")) or \
                 status.get("cache_status") != "ready" or not status.get("cache_path"):
             raise HTTPException(status_code=404, detail="流式缓存不存在")
-        root = (directory / status["cache_path"]).parent.resolve()
-        path = (directory / resource_path.replace("\\", "/")).resolve()
+        try:
+            root = resolve_output_path(directory, status["cache_path"]).parent.resolve()
+            norm_req = resource_path.replace("\\", "/")
+            path = resolve_output_path(directory, norm_req, require_registered_file=is_external_logical_path(norm_req))
+        except (OSError, ValueError) as error:
+            raise HTTPException(status_code=404, detail="流式缓存文件不存在") from error
         if (path != root and root not in path.parents) or not path.is_file() or \
                 path.suffix.lower() not in {".json", ".webp", ".bin"}:
             raise HTTPException(status_code=404, detail="流式缓存文件不存在")

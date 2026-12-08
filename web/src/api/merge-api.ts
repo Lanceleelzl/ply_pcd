@@ -1,4 +1,5 @@
 import { apiFetch, authenticateRequest } from './api-auth';
+import type { StreamedSogGenerateOptions } from './sog-api';
 
 export type RegionAction = 'none' | 'remove_inside' | 'remove_outside';
 export type Region = { kind: 'per_model'; actions: RegionAction[]; polygon: [number, number][] };
@@ -19,14 +20,24 @@ export type MergeTaskCapabilities = {
 };
 export type MergeTask = {
   task_id: string; created_at_unix?: number; updated_at_unix?: number;
-  models: ({ lods: { name: string; count: number; bytes?: number; source_bytes?: number; file_available?: boolean; source_kind?: 'host' | 'editor' | 'local' | 'missing' }[]; epsg: string; offset: number[] | null; source?: string; source_geography?: { epsg: string }; correction: number[]; rotation?: number[]; registration_matrix?: number[][] | null } & Partial<MergeModelSetting>)[];
+  models: ({ lods: { name: string; count: number; bytes?: number; source_bytes?: number; file_available?: boolean; source_kind?: 'host' | 'editor' | 'local' | 'missing'; sh_degree?: number }[]; epsg: string; offset: number[] | null; source?: string; source_geography?: { epsg: string }; correction: number[]; rotation?: number[]; registration_matrix?: number[][] | null } & Partial<MergeModelSetting>)[];
   regions: (Region | LegacyRegion)[]; axes: number[]; units_confirmed: boolean; target_model?: number;
   merge_status: string; merge_error?: string; cache_status: string; cache_error?: string;
+  cache_backend?: string | null;
+  cache_quality?: string | null;
+  cache_lod_levels?: number | null;
+  existing_lod_count?: number;
+  can_derive_lods?: boolean;
   cache_url?: string | null;
   merge_path?: string;
+  external_merge_dir?: string | null;
+  external_merge_available?: boolean | null;
+  external_cache_dir?: string | null;
+  external_cache_available?: boolean | null;
   partial_lod_downloads?: boolean;
   level_progress?: { level: number; status: string; processed: number; total: number; error?: string }[];
   selected_levels?: number[];
+  output_sh_degree?: number | null;
   merged_lods?: { level: number; count: number; by_model: number[] }[];
   capabilities?: MergeTaskCapabilities;
   archived_batches?: { batch_name: string; mtime_unix: number; manifest: Record<string, unknown> }[];
@@ -112,6 +123,73 @@ export function addMergeModel(id: string, files: File[],
   });
 }
 
+export async function addMergeModelFromSources(
+  id: string,
+  payload: {
+    name?: string;
+    lods: { root_id: string; relative_path: string }[];
+    coordinate?: { epsg: string; offset: string[]; confirmed: boolean; convert_to?: string };
+  },
+): Promise<MergeTask> {
+  return json<MergeTask>(await apiFetch(`/api/v2/gaussian-merges/${encodeURIComponent(id)}/models/from-sources`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  }));
+}
+
+export async function deleteMergeModel(id: string, modelIndex: number): Promise<MergeTask> {
+  return json<MergeTask>(await apiFetch(`/api/v2/gaussian-merges/${encodeURIComponent(id)}/models/${modelIndex}`, {
+    method: 'DELETE',
+  }));
+}
+
+export function replaceMergeModel(
+  id: string,
+  modelIndex: number,
+  files: File[],
+  coordinate?: { epsg: string; offset: string[]; confirmed: boolean; convert_to?: string },
+  onProgress: (event: MergeUploadProgress) => void = () => {},
+): Promise<MergeTask> {
+  const form = new FormData();
+  if (coordinate) form.append('coordinate', JSON.stringify(coordinate));
+  files.forEach(file => form.append('files', file));
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open('PUT', `/api/v2/gaussian-merges/${encodeURIComponent(id)}/models/${modelIndex}`);
+    authenticateRequest(request);
+    request.upload.addEventListener('loadstart', () => onProgress({ phase: 'upload', loaded: 0, total: null }));
+    request.upload.addEventListener('progress', event => onProgress({ phase: 'upload', loaded: event.loaded,
+      total: event.lengthComputable ? event.total : null }));
+    request.upload.addEventListener('load', () => onProgress({ phase: 'processing' }));
+    request.addEventListener('load', () => {
+      let body: (MergeTask & { detail?: string }) | null = null;
+      try { body = JSON.parse(request.responseText) as MergeTask & { detail?: string }; } catch { /* handled below */ }
+      if (request.status >= 200 && request.status < 300 && body?.task_id) resolve(body);
+      else reject(new Error(body?.detail ?? `HTTP ${request.status}`));
+    });
+    request.addEventListener('error', () => reject(new Error('上传连接中断，请检查网络后重试')));
+    request.addEventListener('abort', () => reject(new Error('上传已中断')));
+    request.send(form);
+  });
+}
+
+export async function replaceMergeModelFromSources(
+  id: string,
+  modelIndex: number,
+  payload: {
+    name?: string;
+    lods: { root_id: string; relative_path: string }[];
+    coordinate?: { epsg: string; offset: string[]; confirmed: boolean; convert_to?: string };
+  },
+): Promise<MergeTask> {
+  return json<MergeTask>(await apiFetch(`/api/v2/gaussian-merges/${encodeURIComponent(id)}/models/${modelIndex}/from-sources`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  }));
+}
+
 export async function loadMerge(id: string): Promise<MergeTask> {
   return json<MergeTask>(await apiFetch(`/api/v2/gaussian-merges/${encodeURIComponent(id)}`));
 }
@@ -160,11 +238,59 @@ export async function resetMergeOrigin(id: string): Promise<MergeOrigin> {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: 'reset' }),
   }));
 }
-export async function startMerge(id: string, operation: 'merge' | 'generate', levels?: number[]): Promise<MergeTask> {
+export type LocalDirListing = {
+  supported: boolean;
+  path: string;
+  parent: string | null;
+  free_gb: number | null;
+  drives: { name: string; path: string; free_gb: number | null; total_gb: number | null }[];
+  entries: { name: string; path: string }[];
+};
+export async function listLocalMergeDirs(path = '', apiPrefix = '/api/v2/gaussian-merges'): Promise<LocalDirListing> {
+  return json<LocalDirListing>(await apiFetch(`${apiPrefix}/local-dirs?path=${encodeURIComponent(path)}`));
+}
+export async function mkdirLocalMergeDir(parent: string, name: string, apiPrefix = '/api/v2/gaussian-merges'): Promise<{ path: string; name: string }> {
+  return json<{ path: string; name: string }>(await apiFetch(`${apiPrefix}/local-dirs/mkdir`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ parent, name }),
+  }));
+}
+export type PickOutputDirResult = {
+  supported: boolean;
+  cancelled: boolean;
+  grant_token?: string;
+  display_dir?: string;
+};
+export async function pickMergeOutputDir(id: string, operation: 'merge' | 'generate', directory?: string): Promise<PickOutputDirResult> {
+  return json<PickOutputDirResult>(await apiFetch(`/api/v2/gaussian-merges/${encodeURIComponent(id)}/pick-output-dir`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ operation, ...(directory ? { directory } : {}) }),
+  }));
+}
+export async function startMerge(
+  id: string,
+  operation: 'merge' | 'generate',
+  levels?: number[],
+  outputShDegree?: number | null,
+  outputGrant?: string | null,
+  sogOptions?: StreamedSogGenerateOptions,
+): Promise<MergeTask> {
+  const payload: Record<string, unknown> = {};
+  if (operation === 'merge') {
+    payload.levels = levels;
+    if (outputShDegree !== undefined && outputShDegree !== null) payload.output_sh_degree = outputShDegree;
+  } else if (sogOptions) {
+    if (sogOptions.backend) payload.backend = sogOptions.backend;
+    if (sogOptions.quality) payload.quality = sogOptions.quality;
+    if (sogOptions.lod_levels !== undefined) payload.lod_levels = sogOptions.lod_levels;
+  }
+  if (outputGrant) payload.output_grant = outputGrant;
+  const hasBody = Object.keys(payload).length > 0;
   return json<MergeTask>(await apiFetch(`/api/v2/gaussian-merges/${encodeURIComponent(id)}/${operation}`, {
-    method: 'POST', ...(operation === 'merge' ? {
-      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ levels }),
-    } : {}),
+    method: 'POST',
+    ...(hasBody ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) } : {}),
   }));
 }
 
@@ -277,6 +403,7 @@ export type SourcePlyHeader = {
   name: string;
   bytes: number;
   count: number;
+  sh_degree?: number;
   epsg: string;
   offset: [number | null, number | null, number | null];
   source: string;

@@ -25,6 +25,7 @@ from pyproj.exceptions import CRSError
 
 from service.auth import current_principal
 from service.dataset_formats import DatasetFormatError, probe_dataset, validate_streamed_sog_directory
+from service.gaussian_sog import encode_streamed_sog
 from service.dataset_preparation import _convert_to_ply, _ply_vertex_count
 from service.gaussian_editor_rules import clip_ply, convert_ascii_gaussian_ply, validate_rules
 from service.geographic_query import GeographicOrigin, GeographicQuery, project_origin, query_coordinates
@@ -754,17 +755,26 @@ class EditorTasks(StreamingTasks):
                 group = next(item for item in status["versions"] if item["version"] == version)
                 levels = validate_streamed_editor_levels(directory, group["levels"])
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                command = [*self.converter, "--gpu", "cpu"]
-                for index, level in enumerate(levels):
-                    command.extend([str(directory / level["path"]), "--tag-lod", str(index)])
-                command.append(str(destination))
-                status.update(streamed_export_phase="构建流式分块")
+                level_paths = [directory / level["path"] for level in levels]
+                status.update(streamed_export_phase="构建流式分块", streamed_export_progress=5)
                 write_status(directory, status)
-                result = await asyncio.to_thread(subprocess.run, command, capture_output=True, text=True,
-                                                 encoding="utf-8", errors="replace", timeout=7200, check=False)
-                if result.returncode:
-                    raise ValueError(result.stderr.strip() or result.stdout.strip() or "流式生成失败")
-                status.update(streamed_export_phase="校验流式目录")
+
+                def _on_progress(phase: str, percent: int) -> None:
+                    status.update(
+                        streamed_export_phase=phase,
+                        streamed_export_progress=min(95, max(5, percent)),
+                    )
+                    write_status(directory, status)
+
+                await asyncio.to_thread(
+                    encode_streamed_sog,
+                    level_paths,
+                    destination,
+                    fallback_converter=self.converter,
+                    progress_callback=_on_progress,
+                    timeout=7200,
+                )
+                status.update(streamed_export_phase="校验流式目录", streamed_export_progress=96)
                 write_status(directory, status)
                 validate_streamed_sog_directory(destination)
                 counts = await asyncio.to_thread(read_streamed_sog_level_counts, destination)

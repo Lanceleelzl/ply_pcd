@@ -44,6 +44,7 @@ from service.routes.registrations import create_registration_router
 from service.routes.coarse_registrations import create_coarse_registration_router
 from service.routes.sessions import create_session_router
 from service.routes.streaming import StreamingTasks, create_streaming_resource_router, create_streaming_router
+from service.gaussian_sog import probe_sog_capabilities
 from service.routes.gaussian_merge import MergeTasks, create_merge_router, create_merge_resource_router
 from service.routes.gaussian_editor import EditorTasks, create_editor_router, create_editor_resource_router
 from service.routes.web import create_web_router
@@ -175,6 +176,15 @@ if "merge" in ENABLED_MODULES:
 if "editor" in ENABLED_MODULES:
     app.include_router(create_editor_resource_router(_editor_tasks))
     app.include_router(create_editor_router(_editor_tasks, resolve_merge_lod=_merge_tasks.resolve_lod_path))
+
+
+@app.get("/api/v2/sog-capabilities")
+async def get_sog_capabilities(refresh: bool = False) -> dict[str, Any]:
+    return await asyncio.to_thread(
+        probe_sog_capabilities,
+        has_fallback_converter=bool(NODE_PATH and SPLAT_TRANSFORM_PATH),
+        force_refresh=refresh,
+    )
 
 
 def _write_v2_history(session_directory: Path, session_status: dict[str, Any]) -> dict[str, Any] | None:

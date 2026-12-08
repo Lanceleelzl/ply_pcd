@@ -13,11 +13,28 @@ from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import quote
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 
 from service.auth import authorize_resource, current_principal
 from service.dataset_formats import DatasetFormatError, probe_dataset, validate_streamed_sog_directory
+from service.gaussian_sog import parse_generate_options
+from service.merge_output_store import (
+    OutputDirectoryGrants,
+    check_directory_writable,
+    collect_streamed_sog_manifest_files,
+    create_exclusive_batch_dir,
+    create_local_subdirectory,
+    external_batch_info,
+    is_external_logical_path,
+    is_local_desktop_request,
+    list_local_directories,
+    record_batch_files,
+    register_output_batch,
+    registered_batch_files,
+    resolve_output_path,
+    split_external_logical_path,
+)
 from service.schemas import TransformParameters
 from service.source_registry import SourceAccessError, SourceRegistry, link_or_copy_source_file
 from service.storage import read_status, workspace_id as parse_workspace_id, write_status
@@ -91,13 +108,42 @@ class StreamingTasks:
         authorize_resource(status)
         return directory, status
 
-    def present(self, status: dict[str, Any]) -> dict[str, Any]:
+    def present(self, status: dict[str, Any], directory: Path | None = None) -> dict[str, Any]:
         result = dict(status)
         task_id, token = status["task_id"], status["resource_token"]
         prefix = f"/streaming-resources/{task_id}/{token}/"
         result["gaussian_url"] = prefix + status["gaussian_path"] if status.get("gaussian_path") else None
-        result["cache_url"] = prefix + status["cache_path"] if status.get("cache_status") == "ready" else None
+        cache_path = status.get("cache_path")
+        ext_info = external_batch_info(directory, cache_path) if directory is not None else None
+        cache_available = True
+        if status.get("cache_status") == "ready" and isinstance(cache_path, str) and cache_path:
+            if ext_info is not None:
+                cache_available = bool(ext_info.get("available"))
+            elif directory is not None:
+                cache_available = (directory / cache_path).is_file()
+        result["cache_url"] = (
+            prefix + cache_path
+            if status.get("cache_status") == "ready" and isinstance(cache_path, str) and cache_path and cache_available
+            else None
+        )
+        result["cache_external"] = ext_info is not None
+        result["cache_available"] = cache_available
+        if ext_info is not None and ext_info.get("root"):
+            result["cache_output_dir"] = ext_info["root"]
         result["lods"] = [dict(item, gaussian_url=prefix + item["path"]) for item in status.get("lods", [])]
+        input_kind = status.get("input_kind")
+        fmt = status.get("format")
+        if input_kind == "lod_group":
+            existing_count = len(status.get("lods", []))
+            can_derive = existing_count == 1
+        elif fmt in {"streamed_sog", "lcc", "lcc2"}:
+            existing_count = int(status.get("cache_lod_levels") or 0)
+            can_derive = False
+        else:
+            existing_count = 1
+            can_derive = True
+        result["existing_lod_count"] = existing_count
+        result["can_derive_lods"] = can_derive
         return result
 
     def start(self, task_id: str, operation: str) -> None:
@@ -136,11 +182,58 @@ class StreamingTasks:
                 else:
                     status["cache_status"] = "converting"
                     status["cache_progress"] = None
+                    status["cache_phase"] = "准备生成"
                     write_status(directory, status)
-                    relative = await asyncio.to_thread(generate_streaming_cache, directory, status, self.converter)
+                    pending = status.get("pending_cache_path")
+                    pending_opts = status.get("pending_cache_options") or {}
+                    ext_batch_id: str | None = None
+                    if isinstance(pending, str) and is_external_logical_path(pending):
+                        ext_batch_id = split_external_logical_path(pending)[0]
+                        destination = resolve_output_path(directory, pending)
+                        logical_dest = pending
+                    elif isinstance(pending, str) and pending:
+                        destination = resolve_output_path(directory, pending)
+                        logical_dest = pending
+                    else:
+                        logical_dest = f"output/{uuid.uuid4().hex}/lod-meta.json"
+                        destination = directory / logical_dest
+                        status["pending_cache_path"] = logical_dest
+                        write_status(directory, status)
+
+                    def report_cache_progress(phase: str, percent: int) -> None:
+                        cur = read_status(directory)
+                        cur.update(cache_phase=phase, cache_progress=min(98, max(0, percent)))
+                        write_status(directory, cur)
+
+                    result_info: dict[str, Any] = {}
+                    await asyncio.to_thread(
+                        generate_streaming_cache,
+                        directory,
+                        status,
+                        self.converter,
+                        destination=destination,
+                        backend=pending_opts.get("backend"),
+                        quality=pending_opts.get("quality"),
+                        lod_levels=pending_opts.get("lod_levels"),
+                        progress_callback=report_cache_progress,
+                        result_info=result_info,
+                    )
+                    if ext_batch_id is not None:
+                        manifest_files = collect_streamed_sog_manifest_files(destination)
+                        record_batch_files(directory, ext_batch_id, manifest_files)
                     current = read_status(directory)
-                    current.update(cache_status="ready", cache_progress=100, cache_path=relative,
-                                   cache_error=None)
+                    current.update(
+                        cache_status="ready",
+                        cache_progress=100,
+                        cache_phase="完成",
+                        cache_path=logical_dest,
+                        cache_error=None,
+                        cache_backend=result_info.get("backend"),
+                        cache_quality=pending_opts.get("quality") or "balanced",
+                        cache_lod_levels=result_info.get("lod_levels"),
+                        pending_cache_path=None,
+                        pending_cache_options=None,
+                    )
                     write_status(directory, current)
             except Exception as error:
                 current = read_status(directory)
@@ -163,22 +256,39 @@ class StreamingTasks:
             if status.get("status") in {"queued", "preparing"}:
                 self.start(status["task_id"], "prepare")
             elif status.get("cache_status") in {"queued", "converting"}:
-                relative = status.get("cache_path") or "output/lod-meta.json"
-                if isinstance(relative, str):
+                pending = status.get("pending_cache_path")
+                if isinstance(pending, str) and pending:
                     try:
-                        validate_streamed_sog_directory(directory / relative)
-                    except (OSError, DatasetFormatError):
+                        target_entry = resolve_output_path(directory, pending)
+                        validate_streamed_sog_directory(target_entry)
+                        if is_external_logical_path(pending):
+                            ext_batch_id = split_external_logical_path(pending)[0]
+                            record_batch_files(directory, ext_batch_id, collect_streamed_sog_manifest_files(target_entry))
+                    except (OSError, ValueError, DatasetFormatError):
                         pass
                     else:
-                        status.update(cache_status="ready", cache_progress=100, cache_path=relative,
-                                      cache_error=None)
+                        status.update(
+                            cache_status="ready",
+                            cache_progress=100,
+                            cache_phase="完成",
+                            cache_path=pending,
+                            cache_error=None,
+                            pending_cache_path=None,
+                            pending_cache_options=None,
+                        )
                         write_status(directory, status)
                         continue
+                if not status.get("source_available", True):
+                    status.update(cache_status="failed", cache_error="源数据已释放，无法恢复未完成的流式生成",
+                                  cache_progress=None, pending_cache_path=None, pending_cache_options=None)
+                    write_status(directory, status)
+                    continue
                 self.start(status["task_id"], "generate")
 
     def release_source(self, task_id: str, directory: Path, status: dict[str, Any]) -> None:
         current = self.running.get(task_id)
-        if (current is not None and not current.done()) or task_id in self.readers:
+        if (current is not None and not current.done()) or task_id in self.readers or \
+                status.get("cache_status") in {"queued", "converting"}:
             raise HTTPException(status_code=409, detail="Streaming task is currently in use")
         relative = status.get("cache_path")
         if (status.get("cache_status") == "ready" and isinstance(relative, str)
@@ -212,6 +322,49 @@ class StreamingTasks:
 
 def create_streaming_router(tasks: StreamingTasks) -> APIRouter:
     router = APIRouter(prefix="/api/v2/streaming-tasks")
+    output_grants = OutputDirectoryGrants()
+
+    @router.get("/local-dirs")
+    async def streaming_local_dirs(request: Request, path: str | None = None) -> dict[str, Any]:
+        if not is_local_desktop_request(request):
+            raise HTTPException(status_code=403, detail="仅本机桌面访问支持浏览本地输出目录")
+        try:
+            return list_local_directories(path)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+    @router.post("/local-dirs/mkdir")
+    async def streaming_create_local_dir(request: Request, payload: dict[str, Any]) -> dict[str, Any]:
+        if not is_local_desktop_request(request):
+            raise HTTPException(status_code=403, detail="仅本机桌面访问支持新建本地目录")
+        parent = str((payload or {}).get("parent") or "").strip()
+        name = str((payload or {}).get("name") or "").strip()
+        try:
+            created = create_local_subdirectory(parent, name)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        return {"path": str(created), "name": created.name}
+
+    @router.post("/{task_id}/pick-output-dir")
+    async def pick_streaming_output_dir(task_id: str, request: Request, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        tasks.read(task_id)
+        if not is_local_desktop_request(request):
+            return {"supported": False, "cancelled": False}
+        raw_dir = str((payload or {}).get("directory") or "").strip()
+        if not raw_dir:
+            return {"supported": True, "cancelled": False}
+        picked = Path(raw_dir)
+        try:
+            check_directory_writable(picked)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+        grant = output_grants.issue(task_id, "generate", picked)
+        return {
+            "supported": True,
+            "cancelled": False,
+            "grant_token": grant.token,
+            "display_dir": str(grant.directory),
+        }
 
     @router.get("/{task_id}/coordinate-metadata")
     def coordinate_metadata(task_id: str):
@@ -448,8 +601,8 @@ def create_streaming_router(tasks: StreamingTasks) -> APIRouter:
 
     @router.get("/{task_id}")
     async def get_task(task_id: str) -> dict[str, Any]:
-        _, status = tasks.read(task_id)
-        return tasks.present(status)
+        directory, status = tasks.read(task_id)
+        return tasks.present(status, directory)
 
     @router.put("/{task_id}/business-transform")
     async def update_transform(task_id: str, transform: TransformParameters) -> dict[str, Any]:
@@ -457,28 +610,66 @@ def create_streaming_router(tasks: StreamingTasks) -> APIRouter:
         directory, status = tasks.read(task_id)
         status["business_transform"] = transform.model_dump()
         write_status(directory, status)
-        return tasks.present(status)
+        return tasks.present(status, directory)
 
     @router.post("/{task_id}/generate", status_code=202)
-    async def generate(task_id: str) -> dict[str, Any]:
+    async def generate(task_id: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         directory, status = tasks.read(task_id)
         if status["status"] != "ready":
             raise HTTPException(status_code=409, detail="Model preview is not ready")
-        if not status.get("source_available", True) and status.get("cache_status") != "ready":
-            raise HTTPException(status_code=409, detail="Source data has been released")
+        try:
+            parsed = parse_generate_options(payload, allow_lod_levels=True)
+        except ValueError as error:
+            raise HTTPException(status_code=422, detail=str(error)) from error
+
+        explicit_request = parsed["explicit"]
+        requested_opts = {
+            "backend": parsed["backend"],
+            "quality": parsed["quality"],
+            "lod_levels": parsed["lod_levels"],
+        }
+
         if status["cache_status"] in {"queued", "converting"}:
-            return tasks.present(status)
-        if status["cache_status"] == "ready":
+            if explicit_request and (status.get("pending_cache_options") or {}) != requested_opts:
+                raise HTTPException(status_code=409, detail="已有不同参数的流式生成任务正在运行")
+            return tasks.present(status, directory)
+
+        # Preserve legacy reuse when no explicit options or custom output directory are requested.
+        if not explicit_request and status["cache_status"] == "ready" and status.get("cache_path"):
             try:
-                validate_streamed_sog_directory(directory / status.get("cache_path", "missing"))
-            except (OSError, DatasetFormatError):
+                existing_entry = resolve_output_path(directory, status["cache_path"])
+                validate_streamed_sog_directory(existing_entry)
+            except (OSError, ValueError, DatasetFormatError):
                 pass
             else:
-                return tasks.present(status)
-        status.update(cache_status="queued", cache_error=None, cache_progress=None)
+                return tasks.present(status, directory)
+
+        if not status.get("source_available", True):
+            raise HTTPException(status_code=409, detail="Source data has been released")
+
+        output_grant = (payload or {}).get("output_grant") if isinstance(payload, dict) else None
+        if output_grant:
+            try:
+                parent_dir = output_grants.consume(str(output_grant), task_id, "generate")
+                batch_id, batch_dir = create_exclusive_batch_dir(parent_dir, "streamed", task_id)
+            except (ValueError, OSError) as error:
+                raise HTTPException(status_code=422, detail=str(error)) from error
+            register_output_batch(directory, batch_id, "streamed", batch_dir)
+            pending_path = f"external/{batch_id}/lod-meta.json"
+        else:
+            pending_path = f"output/{uuid.uuid4().hex}/lod-meta.json"
+
+        status.update(
+            cache_status="queued",
+            cache_error=None,
+            cache_progress=None,
+            cache_phase="排队中",
+            pending_cache_path=pending_path,
+            pending_cache_options=requested_opts,
+        )
         write_status(directory, status)
         tasks.start(task_id, "generate")
-        return tasks.present(status)
+        return tasks.present(status, directory)
 
     @router.post("/{task_id}/retain")
     async def retain(task_id: str) -> dict[str, Any]:
@@ -508,19 +699,36 @@ def create_streaming_router(tasks: StreamingTasks) -> APIRouter:
     @router.get("/{task_id}/download")
     async def download(task_id: str) -> StreamingResponse:
         directory, status = tasks.read(task_id)
-        if status.get("cache_status") != "ready":
+        if status.get("cache_status") != "ready" or not status.get("cache_path"):
             raise HTTPException(status_code=404, detail="Streamed cache is not ready")
-        entrypoint = directory / status["cache_path"]
+        cache_path = status["cache_path"]
+        allowed_files: list[str] | None = None
+        try:
+            is_ext = is_external_logical_path(cache_path)
+            entrypoint = resolve_output_path(directory, cache_path, require_registered_file=is_ext)
+            if is_ext:
+                allowed_files = registered_batch_files(directory, cache_path)
+        except (OSError, ValueError) as error:
+            raise HTTPException(status_code=404, detail="Streamed cache is missing") from error
         if not entrypoint.is_file():
             raise HTTPException(status_code=404, detail="Streamed cache is missing")
-        file_count, source_bytes = directory_zip_metadata(entrypoint.parent)
+        try:
+            file_count, source_bytes = directory_zip_metadata(entrypoint.parent, allowed_files)
+        except (OSError, ValueError) as error:
+            raise HTTPException(status_code=404, detail="Streamed cache files are unavailable") from error
 
         filename = f"{Path(status['filename']).stem}-streamed-sog.zip"
-        return _TaskStreamingResponse(stream_directory_zip(entrypoint.parent), tasks=tasks, task_id=task_id,
-                                      media_type="application/zip", headers={
-            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
-            "X-Cache-File-Count": str(file_count), "X-Cache-Source-Bytes": str(source_bytes),
-        })
+        return _TaskStreamingResponse(
+            stream_directory_zip(entrypoint.parent, allowed_files),
+            tasks=tasks,
+            task_id=task_id,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+                "X-Cache-File-Count": str(file_count),
+                "X-Cache-Source-Bytes": str(source_bytes),
+            },
+        )
 
     return router
 
@@ -534,7 +742,26 @@ def create_streaming_resource_router(tasks: StreamingTasks) -> APIRouter:
         status = read_status(directory)
         if not hmac.compare_digest(token, status["resource_token"]):
             raise HTTPException(status_code=404, detail="Resource not found")
-        relative = Path(resource_path.replace("\\", "/"))
+        norm_req = resource_path.replace("\\", "/")
+        if is_external_logical_path(norm_req):
+            cache_path = status.get("cache_path")
+            if status.get("cache_status") != "ready" or not is_external_logical_path(cache_path):
+                raise HTTPException(status_code=404, detail="Resource not found")
+            try:
+                expected_batch = split_external_logical_path(str(cache_path))[0]
+                req_batch = split_external_logical_path(norm_req)[0]
+                if req_batch != expected_batch:
+                    raise ValueError("Batch mismatch")
+                path = resolve_output_path(directory, norm_req, require_registered_file=True)
+            except (OSError, ValueError) as error:
+                raise HTTPException(status_code=404, detail="Resource not found") from error
+            if not path.is_file() or path.suffix.lower() not in {".json", ".webp", ".bin"}:
+                raise HTTPException(status_code=404, detail="Resource not found")
+            media = {".json": "application/json", ".webp": "image/webp"}
+            return _TaskFileResponse(path, media_type=media.get(path.suffix.lower(), "application/octet-stream"),
+                                     tasks=tasks, task_id=task_id)
+
+        relative = Path(norm_req)
         if not relative.parts or relative.parts[0] not in {"input", "datasets", "output"}:
             raise HTTPException(status_code=404, detail="Resource not found")
         root = (directory / relative.parts[0]).resolve()

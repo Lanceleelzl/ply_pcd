@@ -1,5 +1,6 @@
 import { apiFetch, authenticateRequest } from './api-auth';
 import type { TransformParameters, XYZ } from '../coordinate-math';
+import type { StreamedSogGenerateOptions } from './sog-api';
 
 export type StreamingInputKind = 'single' | 'dataset' | 'lod_group';
 export type StreamingState = 'queued' | 'preparing' | 'ready' | 'failed';
@@ -24,7 +25,16 @@ export interface StreamingTask {
   status: StreamingState;
   cache_status: CacheState;
   cache_progress: number | null;
+  cache_phase?: string | null;
   cache_error?: string | null;
+  cache_backend?: string | null;
+  cache_quality?: string | null;
+  cache_lod_levels?: number | null;
+  cache_output_dir?: string | null;
+  cache_external?: boolean;
+  cache_available?: boolean;
+  existing_lod_count?: number;
+  can_derive_lods?: boolean;
   error?: string;
   prepare_phase?: string;
   business_transform: TransformParameters;
@@ -123,9 +133,40 @@ export async function saveStreamingTransform(taskId: string, value: TransformPar
   }));
 }
 
-export async function generateStreamedCache(taskId: string): Promise<StreamingTask> {
+export interface PickStreamingOutputDirResult {
+  supported: boolean;
+  cancelled: boolean;
+  grant_token?: string;
+  display_dir?: string;
+}
+
+export async function pickStreamingOutputDir(
+  taskId: string,
+  directory?: string,
+): Promise<PickStreamingOutputDirResult> {
+  return jsonResponse<PickStreamingOutputDirResult>(await apiFetch(
+    `/api/v2/streaming-tasks/${encodeURIComponent(taskId)}/pick-output-dir`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(directory ? { directory } : {}),
+    },
+  ));
+}
+
+export async function generateStreamedCache(
+  taskId: string,
+  options?: StreamedSogGenerateOptions,
+): Promise<StreamingTask> {
+  const payload: Record<string, unknown> = {};
+  if (options?.backend) payload.backend = options.backend;
+  if (options?.quality) payload.quality = options.quality;
+  if (options?.lod_levels !== undefined) payload.lod_levels = options.lod_levels;
+  if (options?.output_grant) payload.output_grant = options.output_grant;
+  const hasBody = Object.keys(payload).length > 0;
   return jsonResponse<StreamingTask>(await apiFetch(`/api/v2/streaming-tasks/${encodeURIComponent(taskId)}/generate`, {
     method: 'POST',
+    ...(hasBody ? { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) } : {}),
   }));
 }
 

@@ -13,8 +13,9 @@ import { pickDirectory } from '../../shared/directory-selection';
 import { formatTaskTime } from '../../shared/task-time';
 import { listSourceRoots } from '../../api/merge-api';
 import { createStreamingTask, createStreamingTaskFromSources, downloadStreamingCache, generateStreamedCache,
-  listStreamingTasks, loadStreamingTask, saveStreamingTransform, type StreamingInputKind,
+  listStreamingTasks, loadStreamingTask, pickStreamingOutputDir, saveStreamingTransform, type StreamingInputKind,
   releaseStreamingSource, retainStreamingSource, type StreamingTask } from '../../api/streaming-api';
+import StreamedSogDialog, { type StreamedSogConfirmPayload } from '../../components/StreamedSogDialog.vue';
 
 const route = useRoute();
 const router = useRouter();
@@ -149,12 +150,51 @@ watch(transform, value => {
     catch (error) { notify(`业务矩阵自动保存失败：${error instanceof Error ? error.message : String(error)}，请重新编辑后重试`); }
   });
 }, { deep: true, flush: 'sync' });
-async function generate() {
+const sogDialogOpen = ref(false);
+const sogDialogSubmitting = ref(false);
+const sogDialogError = ref('');
+
+async function probeStreamingOutputDir(): Promise<boolean> {
+  if (!task.value) return false;
+  const cap = await pickStreamingOutputDir(task.value.task_id);
+  return Boolean(cap.supported);
+}
+
+function generate() {
   if (!task.value) return;
+  sogDialogError.value = '';
+  sogDialogOpen.value = true;
+}
+
+async function handleSogDialogConfirm(payload: StreamedSogConfirmPayload) {
+  if (!task.value) return;
+  sogDialogSubmitting.value = true;
+  sogDialogError.value = '';
   busy.value = true; message.value = '';
-  try { task.value = await generateStreamedCache(task.value.task_id); }
-  catch (error) { fail(error); }
-  finally { busy.value = false; }
+  try {
+    let outputGrant: string | null = null;
+    if (payload.directory) {
+      const granted = await pickStreamingOutputDir(task.value.task_id, payload.directory);
+      if (!granted.grant_token) {
+        throw new Error('未能获取所选保存目录的写入授权，请重新选择目录');
+      }
+      outputGrant = granted.grant_token;
+    }
+    task.value = await generateStreamedCache(task.value.task_id, {
+      backend: payload.backend,
+      quality: payload.quality,
+      lod_levels: payload.lodLevels,
+      output_grant: outputGrant,
+    });
+    sogDialogOpen.value = false;
+  }
+  catch (error) {
+    sogDialogError.value = error instanceof Error ? error.message : String(error);
+  }
+  finally {
+    sogDialogSubmitting.value = false;
+    busy.value = false;
+  }
 }
 async function download() {
   if (!task.value) return;
@@ -339,6 +379,17 @@ onUnmounted(() => {
         </div>
       </li></ul>
     </section>
+    <StreamedSogDialog
+      :open="sogDialogOpen"
+      :can-derive-lods="Boolean(task?.can_derive_lods ?? (task?.input_kind !== 'lod_group' && !['streamed_sog', 'lcc', 'lcc2'].includes(task?.format ?? '')))"
+      :existing-lod-count="task?.existing_lod_count ?? (task?.lods?.length ?? 1)"
+      api-prefix="/api/v2/streaming-tasks"
+      :probe-local-output-dir="probeStreamingOutputDir"
+      :submitting="sogDialogSubmitting"
+      :external-error="sogDialogError"
+      @cancel="sogDialogOpen = false"
+      @confirm="handleSogDialogConfirm"
+    />
   </main>
 </template>
 

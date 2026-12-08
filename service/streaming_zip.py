@@ -43,14 +43,53 @@ class _QueueWriter(io.RawIOBase):
         return len(value)
 
 
-def directory_zip_metadata(root: Path) -> tuple[int, int]:
-    files = [path for path in root.resolve().rglob("*") if path.is_file() and path.name != MANIFEST_NAME]
+def _collect_zip_files(root: Path, allowed_relative_paths: list[str] | None = None) -> list[Path]:
+    resolved_root = root.resolve()
+    if allowed_relative_paths is not None:
+        files: list[Path] = []
+        seen: set[Path] = set()
+        for rel in sorted(set(allowed_relative_paths)):
+            norm = rel.replace("\\", "/")
+            if not norm or norm == MANIFEST_NAME or Path(norm).is_absolute() or ".." in Path(norm).parts:
+                raise ValueError(f"非法的归档相对路径：{rel}")
+            cursor = resolved_root
+            for part in Path(norm).parts:
+                cursor = cursor / part
+                if cursor.is_symlink():
+                    raise ValueError(f"不允许归档符号链接或目录联接：{rel}")
+            resolved = cursor.resolve()
+            try:
+                rel_after = resolved.relative_to(resolved_root).as_posix()
+            except ValueError as error:
+                raise ValueError(f"归档路径超出目录范围：{rel}") from error
+            if rel_after != norm:
+                raise ValueError(f"归档路径解析结果与登记路径不一致：{rel}")
+            if not resolved.is_file():
+                raise FileNotFoundError(f"归档文件缺失：{rel}")
+            if resolved not in seen:
+                files.append(resolved)
+                seen.add(resolved)
+        return files
+    result: list[Path] = []
+    for path in sorted(resolved_root.rglob("*")):
+        if path.name == MANIFEST_NAME or path.is_symlink() or not path.is_file():
+            continue
+        try:
+            path.resolve().relative_to(resolved_root)
+        except ValueError:
+            continue
+        result.append(path.resolve())
+    return result
+
+
+def directory_zip_metadata(root: Path, allowed_relative_paths: list[str] | None = None) -> tuple[int, int]:
+    files = _collect_zip_files(root, allowed_relative_paths)
     return len(files), sum(path.stat().st_size for path in files)
 
 
-def stream_directory_zip(root: Path) -> Iterator[bytes]:
+def stream_directory_zip(root: Path, allowed_relative_paths: list[str] | None = None) -> Iterator[bytes]:
     root = root.resolve()
-    files = sorted(path for path in root.rglob("*") if path.is_file() and path.name != MANIFEST_NAME)
+    files = _collect_zip_files(root, allowed_relative_paths)
     chunks: queue.Queue[bytes | BaseException | None] = queue.Queue(maxsize=8)
     stopped = threading.Event()
 
