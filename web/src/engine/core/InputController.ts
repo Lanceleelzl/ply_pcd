@@ -39,10 +39,12 @@ export class InputController {
       } else if (event.button === 2) {
         if (delegate.rightClick) {
           rightClickStart = { x: event.clientX, y: event.clientY };
-          navigation = null;
+          navigation = delegate.rightDragOrbit?.() ? 'orbit' : null;
+          lastX = event.clientX;
+          lastY = event.clientY;
           return;
         }
-        navigation = 'pan';
+        navigation = delegate.rightDragOrbit?.() ? 'orbit' : 'pan';
       } else return;
       lastX = event.clientX;
       lastY = event.clientY;
@@ -71,7 +73,8 @@ export class InputController {
       lastX = event.clientX;
       lastY = event.clientY;
       if (navigation === 'orbit') {
-        camera.orbitByPixels(dx, dy);
+        if (delegate.orbit) delegate.orbit(dx, dy);
+        else camera.orbitByPixels(dx, dy);
         delegate.onOrbit?.();
       } else {
         camera.panByPixels(dx, dy);

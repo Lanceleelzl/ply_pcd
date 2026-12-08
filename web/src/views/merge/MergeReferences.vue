@@ -11,7 +11,7 @@ export interface MergeReferenceOrigin {
   offset: [number, number, number];
 }
 
-const props = defineProps<{ app?: pc.Application; origin?: MergeReferenceOrigin; taskId?: string }>();
+const props = defineProps<{ app?: pc.Application; origin?: MergeReferenceOrigin; taskId?: string; buttonClass?: string; label?: string }>();
 const emit = defineEmits<{ notify: [message: string] }>();
 const picker = ref<HTMLInputElement>();
 const busy = ref(false);
@@ -99,6 +99,8 @@ async function load(event: Event) {
 </script>
 
 <template>
-  <button type="button" :disabled="!app || busy" @click="choose">{{ busy ? '正在加载参考文件…' : '加载 KMZ／KML' }}</button>
+  <button type="button" :class="buttonClass" :disabled="!app || busy" @click="choose">
+    <slot name="icon" />{{ busy ? '加载参考中…' : (label ?? '加载 KMZ／KML') }}
+  </button>
   <input ref="picker" type="file" accept=".kmz,.kml" multiple hidden @change="load">
 </template>

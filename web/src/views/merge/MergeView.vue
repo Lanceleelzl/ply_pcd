@@ -7,11 +7,22 @@ import { addMergeModel, addMergeModelFromSources, createMerge, createMergeFromSo
   type LegacyRegion, type RegionAction, type MergeModelSetting } from '../../api/merge-api';
 import { readPlyHeader, type PlyHeader } from './ply-header';
 import MergeViewport from './MergeViewport.vue';
+import MergeReferences from './MergeReferences.vue';
 import ModuleTopbar from '../../components/ModuleTopbar.vue';
+import SceneIcon from '../../components/SceneIcon.vue';
+import ViewportPerfControls from '../../components/ViewportPerfControls.vue';
+import SourceRootsModal from '../../components/SourceRootsModal.vue';
 import TaskStorageReleaseModal from '../../components/TaskStorageReleaseModal.vue';
 import HostSourcePickerModal, { type PickedHostFile } from '../../components/HostSourcePickerModal.vue';
 import LocalOutputDirModal from '../../components/LocalOutputDirModal.vue';
 import StreamedSogDialog, { type StreamedSogConfirmPayload } from '../../components/StreamedSogDialog.vue';
+import {
+  detectGlobalHardwareBudgetLimit,
+  getGlobalSplatBudget,
+  setGlobalSplatBudget,
+  subscribeGlobalSplatBudget,
+  type GlobalHardwareBudgetInfo,
+} from '../../engine/core/Application';
 import '../../styles/module-entry.css';
 import { formatTaskTime } from '../../shared/task-time';
 import { parseRegistrationMatrix, registrationComponents, multiplyQuaternions } from './registration-matrix';
@@ -372,7 +383,91 @@ const operationHint = computed(() => {
   return '';
 });
 const drawing = ref<[number, number][]>([]);
-const regionPanel = ref(false);
+const leftPanel = ref<'models' | 'merge' | null>('models');
+const propertyPanelOpen = ref(false);
+const rightPanel = ref<'regions' | 'settings' | null>(null);
+const previewMenu = ref<HTMLDetailsElement>();
+const sourceRootsOpen = ref(false);
+const initialPerfBudget = getGlobalSplatBudget();
+const perfBudgetMillion = ref(initialPerfBudget.budgetMillion);
+const perfMaxMillion = ref(initialPerfBudget.maxMillion);
+const perfHwInfo = ref<GlobalHardwareBudgetInfo>();
+let unsubPerfBudget: (() => void) | undefined;
+
+function commitPerfMaxMillion() {
+  const safe = Math.round(Math.max(300, Math.min(6000, Number(perfMaxMillion.value) || 2000)));
+  perfMaxMillion.value = safe;
+  const isCustom = perfHwInfo.value ? safe !== perfHwInfo.value.recommendedMaxMillion : true;
+  setGlobalSplatBudget(Math.min(perfBudgetMillion.value, safe), safe, isCustom);
+}
+function resetPerfMaxToHardware() {
+  const hw = perfHwInfo.value ?? detectGlobalHardwareBudgetLimit();
+  perfHwInfo.value = hw;
+  perfMaxMillion.value = hw.recommendedMaxMillion;
+  setGlobalSplatBudget(Math.min(perfBudgetMillion.value, hw.recommendedMaxMillion), hw.recommendedMaxMillion, false);
+}
+function openLeftPanel(panel: 'models' | 'merge') {
+  if (leftPanel.value === panel) {
+    leftPanel.value = null;
+    return;
+  }
+  if (typeof window !== 'undefined' && window.innerWidth <= 900) {
+    closeRightPanel();
+  }
+  leftPanel.value = panel;
+}
+function closeRightPanel() {
+  if (rightPanel.value === 'regions') {
+    editingRegion.value = false;
+    selectedVertex.value = null;
+  }
+  rightPanel.value = null;
+}
+function openRightPanel(panel: 'regions' | 'settings') {
+  if (rightPanel.value === panel) {
+    closeRightPanel();
+    return;
+  }
+  if (rightPanel.value === 'regions') {
+    editingRegion.value = false;
+    selectedVertex.value = null;
+  }
+  if (panel === 'settings' && !perfHwInfo.value) {
+    perfHwInfo.value = detectGlobalHardwareBudgetLimit();
+  }
+  if (typeof window !== 'undefined' && window.innerWidth <= 900) {
+    leftPanel.value = null;
+  }
+  rightPanel.value = panel;
+}
+function onPreviewMenuEsc(event: KeyboardEvent) {
+  event.stopPropagation();
+  if (previewMenu.value) previewMenu.value.open = false;
+}
+function onProjectionChange(event: Event, fitFn: () => void, isometricFn: () => void, perspectiveFn: () => void) {
+  const mode = (event.target as HTMLSelectElement).value;
+  if (mode === '2d') fitFn();
+  else if (mode === '2.5d') isometricFn();
+  else perspectiveFn();
+}
+function modelSourceName(model: MergeTask['models'][number]): string {
+  return model.lods[0]?.name ?? '';
+}
+const mergeStatusActive = computed(() =>
+  Boolean(task.value && (['queued', 'running', 'cancelling'].includes(task.value.merge_status) ||
+    ['queued', 'running'].includes(task.value.cache_status))),
+);
+const previewActive = computed(() => mergedPreview.value || allTrimmed.value || previewTrimmed.value.some(Boolean));
+const regionPanel = computed({
+  get: () => rightPanel.value === 'regions',
+  set: (open: boolean) => {
+    if (open) {
+      if (rightPanel.value !== 'regions') openRightPanel('regions');
+    } else if (rightPanel.value === 'regions') {
+      closeRightPanel();
+    }
+  },
+});
 const activeRegion = ref<number | null>(null);
 const editingRegion = ref(false);
 const busy = ref(false);
@@ -813,6 +908,7 @@ function stopDrawing() {
 }
 function addPoint(point: [number, number]) { snapshotVertices(); drawing.value.push(point); }
 function startDrawing() {
+  if (drawingMode.value || mergedPreview.value) return;
   sceneViewport.value?.top();
   undoVertices.length = 0; redoVertices.length = 0; selectedVertex.value = null;
   drawing.value = [];
@@ -892,6 +988,10 @@ function rotateModel(model: number, delta: [number, number, number, number], piv
     const geo = !matrix && source && origin ? source[projected] - origin[projected] : 0;
     corrections.value[model][Math.abs(fileAxis) - 1] = (rotated[projected] - geo - base[projected]) * Math.sign(fileAxis) / modelFactor(model);
   });
+}
+async function selectModelRow(index: number) {
+  propertyPanelOpen.value = true;
+  await selectModelCard(index);
 }
 async function selectModelCard(index: number) {
   if (busy.value || (selectedModel.value === index && !mergedPreview.value)) return;
@@ -1638,6 +1738,9 @@ async function swapDirection() {
   selectedModel.value = -1;
   if (task.value) await save();
 }
+watch(mergedPreview, (active) => {
+  if (active && rightPanel.value === 'regions') closeRightPanel();
+});
 watch(targetModel, () => { approved.value = {}; selectedModel.value = -1; });
 watch(() => route.params.taskId, () => { void refresh(); });
 function refreshSourceRootsFlag() {
@@ -1648,18 +1751,30 @@ onMounted(() => {
   window.addEventListener('geosv:source-roots-updated', refreshSourceRootsFlag);
   void refresh();
   refreshSourceRootsFlag();
+  perfHwInfo.value = detectGlobalHardwareBudgetLimit();
+  unsubPerfBudget = subscribeGlobalSplatBudget((s) => {
+    perfBudgetMillion.value = s.budgetMillion;
+    perfMaxMillion.value = s.maxMillion;
+  });
   timer = setInterval(() => {
-  if (task.value && (['queued', 'running', 'cancelling'].includes(task.value.merge_status) ||
-    ['queued', 'running'].includes(task.value.cache_status))) void refresh({ includeHistory: false });
-}, 3000); });
-onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); window.removeEventListener('geosv:source-roots-updated', refreshSourceRootsFlag); if (timer) clearInterval(timer);
-  if (messageTimer) clearTimeout(messageTimer); if (coordinatePreviewTimer) clearTimeout(coordinatePreviewTimer); });
+    if (task.value && (['queued', 'running', 'cancelling'].includes(task.value.merge_status) ||
+      ['queued', 'running'].includes(task.value.cache_status))) void refresh({ includeHistory: false });
+  }, 3000);
+});
+onUnmounted(() => {
+  window.removeEventListener('keydown', onDrawingKey);
+  window.removeEventListener('geosv:source-roots-updated', refreshSourceRootsFlag);
+  if (timer) clearInterval(timer);
+  unsubPerfBudget?.();
+  if (messageTimer) clearTimeout(messageTimer);
+  if (coordinatePreviewTimer) clearTimeout(coordinatePreviewTimer);
+});
 </script>
 
 <template>
   <main class="merge-page" :class="{ 'merge-task-page': task }">
-    <ModuleTopbar title="高斯合并" mark="M"><template #actions><RouterLink to="/merge">新建任务</RouterLink></template></ModuleTopbar>
-    <p v-if="message" role="status">{{ message }}</p>
+    <ModuleTopbar v-if="!task" title="高斯合并" mark="M"><template #actions><RouterLink to="/merge">新建任务</RouterLink></template></ModuleTopbar>
+    <p v-if="!task && message" role="status">{{ message }}</p>
     <div v-if="!task" class="module-entry-content module-entry-single merge-entry">
       <div class="module-entry-intro"><h1>创建高斯合并任务</h1>
         <p>每个模型至少一份 Gaussian PLY，请按精细到粗略确认 LOD 顺序；最粗层用于预览和边界调整。</p></div>
@@ -1779,235 +1894,881 @@ onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); window.
         @confirm="hostPickerModel !== null && applyHostSelection(hostPickerModel, $event)"
       />
     </div>
-    <div v-else class="merge-workspace">
-      <section class="merge-panel controls">
-        <button type="button" class="merge-add-model-btn"
-          :disabled="busy || task.models.length >= 32 || task.merge_status === 'queued' || task.merge_status === 'running' || task.cache_status === 'queued' || task.cache_status === 'running'"
-          @click="openAddModelModal">＋ 添加合并模型</button>
-        <div v-for="(model, index) in task.models" :key="index" class="model-input"
-          :class="{ selected: selectedModel === index }" @click.capture="selectModelCard(index)">
-          <h3 class="model-card-heading">
-            <span><span class="model-card-color" :style="{ backgroundColor: colors[index % colors.length] }"></span>模型 {{ index + 1 }}（{{ index === targetModel ? '目标模型' : '待合入模型' }}）</span>
-            <span class="model-card-heading-actions" @click.stop>
-              <span v-if="modelMissingLevels(model).length === 0" class="model-source-badge ready">源就绪</span>
-              <span v-else class="model-source-badge missing">{{ modelMissingLevels(model).length === model.lods.length ? '源已释放' : `缺 ${modelMissingLevels(model).length}/${model.lods.length} 层` }}</span>
-              <button type="button" class="model-replace-btn"
-                :disabled="busy || ['queued', 'running', 'cancelling'].includes(task.merge_status) || ['queued', 'running'].includes(task.cache_status)"
-                :title="`重选并替换模型 ${index + 1}`"
-                @click="openReplaceModelModal(index)">重选</button>
-              <button type="button" class="model-delete-btn"
-                :disabled="busy || task.models.length <= 2 || ['queued', 'running', 'cancelling'].includes(task.merge_status) || ['queued', 'running'].includes(task.cache_status)"
-                :title="task.models.length <= 2 ? '合并任务至少需保留 2 个模型' : `删除模型 ${index + 1}`"
-                @click="removeTaskModel(index)">删除</button>
+    <div v-else class="merge-stage">
+      <MergeViewport
+        ref="sceneViewport"
+        :task-id="task.task_id"
+        :reference-origin="referenceOrigin"
+        :samples="sceneSamples"
+        :regions="mergedPreview ? [] : regions"
+        :drawing="drawing"
+        :selected="mergedPreview ? -1 : selectedModel"
+        :target-model="targetModel"
+        :drawing-mode="drawingMode && !mergedPreview"
+        :displays="sceneDisplays"
+        :gaussian-urls="gaussianUrls"
+        :gaussian-filenames="gaussianFilenames"
+        :trimmed="previewTrimmed"
+        :model-translations="sceneTranslations"
+        :model-rotations="sceneRotations"
+        :model-axes="sceneAxes"
+        :model-scales="sceneScales"
+        :visible-models="mergedPreview ? [true] : visibleModels"
+        :selected-vertex="selectedVertex"
+        :operation-hint="operationHint"
+        :editing-region="editingRegion && !mergedPreview ? activeRegion : null"
+        @point="addPoint"
+        @finish="finishPolygon"
+        @vertex="updateVertex"
+        @vertex-start="vertexDragChanged = false"
+        @vertex-select="selectedVertex = $event"
+        @vertex-insert="insertVertex"
+        @vertex-delete="deleteVertex"
+        @vertex-end="endVertexEdit"
+        @move="moveModel"
+        @rotate="rotateModel"
+        @move-end="save()"
+        @gaussian-loading="setGaussianLoading"
+        @notify="message = $event"
+      >
+        <template #overlay="{ viewMode, compassDegrees, referenceApp, fit, isometric, perspective, cycleViewMode, centerModels, resetView }">
+          <div class="bars">
+            <div class="bar primary">
+              <nav aria-label="当前位置">
+                <RouterLink to="/">高斯视界</RouterLink>
+                <span aria-hidden="true">›</span>
+                <RouterLink to="/merge" title="返回高斯合并任务列表与新建任务"><b>高斯合并</b></RouterLink>
+              </nav>
+              <button
+                type="button"
+                :disabled="busy || task.models.length >= 32 || ['queued', 'running', 'cancelling'].includes(task.merge_status) || ['queued', 'running'].includes(task.cache_status)"
+                title="向当前任务添加新的合并模型"
+                @click="openAddModelModal"
+              >
+                <SceneIcon name="plus" />添加模型
+              </button>
+              <MergeReferences
+                :app="referenceApp"
+                :origin="referenceOrigin"
+                :task-id="task.task_id"
+                label="参考矢量"
+                @notify="message = $event"
+              >
+                <template #icon><SceneIcon name="map" /></template>
+              </MergeReferences>
+              <i class="divider" aria-hidden="true" />
+              <button
+                type="button"
+                :aria-expanded="leftPanel === 'models'"
+                title="展开或收起模型管理面板"
+                @click="openLeftPanel('models')"
+              >
+                <SceneIcon name="layers" />模型
+                <span class="bar-count">{{ task.models.length }}</span>
+              </button>
+              <button
+                type="button"
+                :aria-expanded="leftPanel === 'merge'"
+                title="展开或收起合并执行与成果导出面板"
+                @click="openLeftPanel('merge')"
+              >
+                <SceneIcon name="merge" />合并
+                <span v-if="mergeStatusActive" class="bar-status-dot" aria-label="合并任务进行中" />
+              </button>
+            </div>
+
+            <div class="bar tools" role="group" aria-label="视图与合并工具">
+              <button type="button" title="居中显示全部模型" @click="centerModels">
+                <SceneIcon name="center" />回中
+              </button>
+              <button type="button" title="重置视角到原点俯视" @click="resetView">
+                <SceneIcon name="reset" />重置
+              </button>
+              <label class="projection" title="切换俯视正交（2D）、斜视轴测（2.5D）或三维透视（3D）">
+                <SceneIcon name="cube" />
+                <select
+                  aria-label="视图模式"
+                  :value="viewMode"
+                  @change="onProjectionChange($event, fit, isometric, perspective)"
+                >
+                  <option value="2d">俯视正交</option>
+                  <option value="2.5d">斜视轴测</option>
+                  <option value="3d">三维透视</option>
+                </select>
+              </label>
+
+              <i class="divider" aria-hidden="true" />
+
+              <button
+                type="button"
+                :class="{ 'is-active': drawingMode }"
+                :disabled="mergedPreview || drawingMode"
+                title="在俯视图中绘制新的裁剪边界"
+                @click="startDrawing"
+              >
+                <SceneIcon name="polygon" />绘制
+              </button>
+              <button
+                type="button"
+                :aria-expanded="rightPanel === 'regions'"
+                :disabled="mergedPreview"
+                title="展开或收起边界管理面板"
+                @click="openRightPanel('regions')"
+              >
+                <SceneIcon name="boundary" />边界
+                <span class="bar-count">{{ regions.length }}</span>
+              </button>
+
+              <details
+                ref="previewMenu"
+                class="load"
+                @keydown.esc="onPreviewMenuEsc"
+                @focusout="event => { if (previewMenu && !previewMenu.contains(event.relatedTarget as Node)) previewMenu.open = false; }"
+              >
+                <summary :class="{ 'is-active': previewActive }" title="原模型删减预览与合并成果预览">
+                  <SceneIcon name="preview" />预览<SceneIcon name="down" :size="14" />
+                </summary>
+                <div class="choices" @wheel.stop>
+                  <div class="preview-menu-group">
+                    <span class="preview-menu-title">原模型</span>
+                    <button
+                      type="button"
+                      :disabled="mergedPreview || !regions.length"
+                      :aria-pressed="allTrimmed"
+                      @click="toggleTrimmedAll"
+                    >
+                      {{ allTrimmed ? '恢复全部原模型' : '全部预览删减' }}
+                    </button>
+                    <p v-if="!mergedPreview && previewTrimmed.some(Boolean)" class="preview-menu-note">
+                      点云与高斯按当前边界实时预览删减；合并按完整 PLY 执行。
+                    </p>
+                  </div>
+
+                  <div v-if="task.merge_status === 'ready' && task.merged_lods?.length" class="preview-menu-group">
+                    <span class="preview-menu-title">合并成果</span>
+                    <div class="preview-menu-row">
+                      <select
+                        v-model.number="previewLevel"
+                        aria-label="成果层级"
+                        :disabled="previewLoading || (mergedPreview && mergedSource === 'streamed')"
+                        @change="mergedPreview && showPreview(true, 'ply')"
+                      >
+                        <option v-for="level in task.merged_lods" :key="level.level" :value="level.level">
+                          LOD {{ level.level }}
+                        </option>
+                      </select>
+                      <button
+                        type="button"
+                        :disabled="previewLoading"
+                        :aria-pressed="mergedDisplay === 'gaussian'"
+                        @click="toggleMergedDisplay"
+                      >
+                        {{ mergedDisplay === 'gaussian' ? '切换点云' : '切换高斯' }}
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      :class="{ 'is-active': mergedPreview && mergedSource === 'ply' }"
+                      :disabled="previewLoading"
+                      @click="showPreview(!mergedPreview || mergedSource !== 'ply', 'ply')"
+                    >
+                      {{ previewLoading ? '加载中…' : mergedPreview && mergedSource === 'ply' ? '返回原模型' : '查看合并结果' }}
+                    </button>
+                  </div>
+
+                  <div v-if="task.cache_status === 'ready' && task.cache_url" class="preview-menu-group">
+                    <span class="preview-menu-title">流式缓存</span>
+                    <button
+                      type="button"
+                      :class="{ 'is-active': mergedPreview && mergedSource === 'streamed' }"
+                      :disabled="previewLoading"
+                      @click="showPreview(!mergedPreview || mergedSource !== 'streamed', 'streamed')"
+                    >
+                      {{ previewLoading ? '加载中…' : mergedPreview && mergedSource === 'streamed' ? '返回原模型' : '预览流式缓存' }}
+                    </button>
+                  </div>
+                </div>
+              </details>
+
+              <i class="divider" aria-hidden="true" />
+
+              <ViewportPerfControls align="right" variant="bar" :show-settings="false" />
+
+              <button
+                type="button"
+                :aria-expanded="rightPanel === 'settings'"
+                title="数据目录与性能上限设置"
+                @click="openRightPanel('settings')"
+              >
+                <SceneIcon name="settings" />设置
+              </button>
+            </div>
+          </div>
+
+          <!-- Centered contextual bar: drawing or merged preview -->
+          <div v-if="drawingMode && !mergedPreview" class="merge-context-bar" role="region" aria-label="边界绘制控制">
+            <span class="context-title">绘制边界</span>
+            <span class="context-badge">已选 {{ drawing.length }} 点</span>
+            <button type="button" class="primary" :disabled="drawing.length < 3" @click="finishPolygon">完成边界</button>
+            <button type="button" @click="stopDrawing">取消</button>
+          </div>
+          <div v-else-if="mergedPreview" class="merge-context-bar" role="region" aria-label="成果预览状态">
+            <span class="context-title">
+              {{ mergedSource === 'streamed' ? '流式缓存预览' : `合并成果 · LOD ${previewLevel}` }}
             </span>
-          </h3>
-          <div v-if="modelMissingLevels(model).length > 0" class="model-reattach-bar" @click.stop>
-            <div class="model-reattach-info">
-              <strong>原始 PLY 已释放，请按原文件对应挂载：</strong>
-              <ul class="model-reattach-lods">
-                <li v-for="lvl in modelMissingLevels(model)" :key="lvl">
-                  LOD {{ lvl }}：{{ model.lods[lvl]?.name }}<template v-if="formatStorageBytes(model.lods[lvl]?.source_bytes ?? model.lods[lvl]?.bytes)"> · {{ formatStorageBytes(model.lods[lvl]?.source_bytes ?? model.lods[lvl]?.bytes) }}</template> · {{ model.lods[lvl]?.count?.toLocaleString() }} 高斯
-                </li>
-              </ul>
-            </div>
-            <button type="button" class="model-reattach-btn"
-              :disabled="busy || ['queued', 'running', 'cancelling'].includes(task.merge_status) || ['queued', 'running'].includes(task.cache_status)"
-              @click="openReattachModal(index)">重新挂载此模型</button>
+            <span class="context-badge">
+              {{ mergedDisplay === 'gaussian' ? '高斯' : '点云' }}<template v-if="mergedDisplay === 'gaussian' && gaussianLoading[0]"> · 加载中…</template>
+            </span>
+            <button type="button" class="primary" :disabled="previewLoading" @click="showPreview(false)">返回原模型</button>
           </div>
-          <div class="model-coordinate-rules" @click.stop>
-            <label>文件单位<select v-model="modelSettings[index].unit" @change="changeModelRule(index)"><option value="m">米</option><option value="cm">厘米</option><option value="mm">毫米</option></select></label>
-            <label>放缩比例<input v-model.number="modelSettings[index].scale" type="number" min="0.000001" step="any" @wheel="preventNumberWheel" @change="changeModelRule(index)"></label>
-            <label>上方向<select :value="modelSettings[index].axes[1] === -3 ? 'y' : 'z'" @change="modelSettings[index].axes = ($event.target as HTMLSelectElement).value === 'y' ? [1, -3, 2] : [1, 2, 3]; changeModelRule(index)">
-              <option value="z">＋Z 向上</option><option value="y">＋Y 向上</option></select></label>
-          </div>
-          <p v-if="model.source_geography">已由 EPSG:{{ model.source_geography.epsg }} 转为 EPSG:{{ model.epsg }}（米，＋Z 向上）</p>
-          <p v-if="index !== targetModel">EPSG:{{ model.epsg || '未知' }}；投影原点：{{ displayOffset(model.offset) }}；{{ model.lods.length }} 层</p>
-          <div v-if="index === targetModel" class="target-origin" @click.stop>
-            <label>EPSG<input v-model.trim="originEpsg" inputmode="numeric" placeholder="投影 EPSG"></label>
-            <div class="origin-mode"><button type="button" :class="{ active: originMode === 'projected' }" @click="originMode = 'projected'">投影 XYZ</button>
-              <button type="button" :class="{ active: originMode === 'wgs84' }" @click="originMode = 'wgs84'">WGS84 经纬度</button></div>
-            <div class="coordinate-fields"><label v-for="(label, axis) in originMode === 'projected' ? ['东 X', '北 Y', '高 Z'] : ['经度', '纬度', '高度']" :key="label">{{ label }}
-              <input v-model="(originMode === 'projected' ? originProjected : originWgs84)[axis]" inputmode="decimal" placeholder="输入坐标"></label></div>
-            <div class="target-origin-actions"><button type="button" :disabled="busy" @click="applyOrigin">应用</button>
-              <button type="button" :disabled="busy" @click="resetOrigin">重置</button></div>
-          </div>
-          <p v-if="index !== targetModel">相对目标模型的投影差值（东／北／高）：{{ relativeOffset(index) }}</p>
-          <div v-if="index !== targetModel" class="model-corrections">
-            <label v-for="axis in 3" :key="axis" class="model-correction">{{ 'XYZ'[axis - 1] }} 位移（{{ { m: '米', cm: '厘米', mm: '毫米' }[modelSettings[index].unit] }}）
-              <input v-model.number="corrections[index][axis - 1]" type="number" step="any" @wheel="preventNumberWheel" @change="save()"></label>
-          </div>
-          <details v-if="index !== targetModel && (!model.offset || registrationMatrices[index])" class="registration-matrix-editor" @click.stop>
-            <summary>配准矩阵{{ registrationMatrices[index] ? '（已应用）' : '（未设置）' }}</summary>
-            <p>粘贴视界转换结果中的「复制矩阵」。应用后可在预览中检查与模型 {{ targetModel + 1 }} 的位置和方向，仍可使用模型卡片微调。</p>
-            <label>4×4 矩阵<textarea v-model="registrationDrafts[index]" rows="4" spellcheck="false" placeholder="1 0 0 0&#10;0 1 0 0&#10;0 0 1 0&#10;0 0 0 1"></textarea></label>
-            <p v-if="registrationErrors[index]" class="coordinate-warning" role="alert">{{ registrationErrors[index] }}</p>
-            <button type="button" :disabled="busy" @click="applyRegistrationMatrix(index)">{{ registrationDrafts[index]?.trim() ? '应用并预览' : '清除矩阵' }}</button>
-          </details>
-          <button v-if="index !== targetModel" type="button" class="reset-model-position" :disabled="busy ||
-            (corrections[index]?.every(value => value === 0) && rotations[index]?.every((value, axis) => value === (axis === 0 ? 1 : 0)))"
-            @click.stop="resetModelPosition(index)">{{ registrationMatrices[index] ? '重置手柄微调' : '重置位置' }}</button>
-        </div>
-        <div class="merge-confirm">
-          <h2>合并任务</h2>
-          <label>合并目标<select v-model.number="targetModel" @change="changeTargetModel"><option v-for="(_, index) in task.models" :key="index" :value="index">模型 {{ index + 1 }}</option></select></label>
-          <div v-for="(lod, level) in task.models[0].lods" :key="level" class="merge-level">
-            <label><input v-model="selectedLevels" type="checkbox" :value="level" :disabled="['queued', 'running', 'cancelling'].includes(task.merge_status)">LOD {{ level }}：{{ lod.name }}</label>
-            <div class="merge-level-status"><span>{{ statusLabel(task.level_progress?.[level]?.status) }}<template v-if="task.level_progress?.[level]?.status === 'running' && task.level_progress[level].total">：{{ Math.floor(task.level_progress[level].processed / task.level_progress[level].total * 100) }}%</template></span>
-              <button v-if="task.capabilities?.can_download_result !== false && (task.level_progress?.[level]?.status === 'ready' ||
-                (task.merge_status === 'ready' && task.merged_lods?.some(item => item.level === level)))"
-                type="button" :disabled="busy || (task.merge_status !== 'ready' && !task.partial_lod_downloads)"
-                :title="task.merge_status !== 'ready' && !task.partial_lod_downloads ? '当前服务待合并任务结束后更新，避免中断处理' : ''"
-                @click="download('ply', level)">{{ task.merge_status !== 'ready' && !task.partial_lod_downloads ? '下载 PLY（待服务更新）' : '下载 PLY' }}</button></div>
-            <div v-if="downloadState?.key === downloadKey('ply', level)" class="merge-action-progress" role="status" aria-live="polite">
-              <span>{{ downloadText(downloadState) }}</span>
-              <progress v-if="downloadState.phase !== 'complete' && downloadState.phase !== 'error'"
-                :value="downloadState.phase === 'downloading' && downloadPercent(downloadState) !== null ? downloadState.received : undefined"
-                :max="downloadState.total ?? undefined"></progress>
-            </div>
-            <progress v-if="task.level_progress?.[level]?.status === 'running'" :value="task.level_progress[level].processed" :max="task.level_progress[level].total || 1"></progress>
-            <span v-if="task.merged_lods?.some(item => item.level === level)">{{ task.merged_lods.find(item => item.level === level)?.count.toLocaleString() }} 个高斯</span>
-          </div>
-          <p v-if="taskShNotice" class="sh-mismatch-notice" role="status">{{ taskShNotice }}</p>
-          <label v-if="taskShDegrees.length > 1" class="merge-sh-select"><span>输出 SH</span>
-            <select v-model.number="outputShDegree" :disabled="busy || ['queued', 'running', 'cancelling'].includes(task.merge_status)">
-              <option v-for="deg in [0, 1, 2, 3]" :key="deg" :value="deg">SH{{ deg }}{{ deg === taskShDegrees[0] ? '（默认·最低对齐）' : taskShDegrees.includes(deg) ? '（已有）' : '' }}</option>
-            </select>
-          </label>
-          <button type="button" class="merge-workflow-action" :disabled="busy || ['queued', 'running', 'cancelling'].includes(task.merge_status) || !selectedLevels.length || !unitsConfirmed || !selectedLevelsRunnable" :title="!selectedLevelsRunnable ? '所选层级存在已释放的源模型，请先在对应模型卡片重新挂载' : ''" @click="run('merge')">{{ mergeActive ? mergePercent === null ? '正在准备合并…' : `合并中 ${mergePercent}%` : '合并选中层级' }}</button>
-          <div v-if="mergeActive" class="merge-action-progress" role="status" aria-live="polite">
-            <span>{{ mergePercent === null ? '正在提交或等待合并任务…' : `选中层级已处理 ${mergePercent}%` }}</span>
-            <progress :value="mergePercent ?? undefined" max="100"></progress>
-          </div>
-          <button v-if="['queued', 'running', 'cancelling'].includes(task.merge_status)" type="button" class="merge-workflow-action" :disabled="busy || task.merge_status === 'cancelling'" @click="stopMerge">{{ task.merge_status === 'cancelling' ? '正在终止…' : '终止任务' }}</button>
-          <p>PLY 合并：{{ statusLabel(task.merge_status) }}</p>
-          <p v-if="task.external_merge_dir" class="external-output-path" :class="{ unavailable: task.external_merge_available === false }">
-            {{ task.external_merge_available === false ? '外部合并目录暂不可用：' : '已保存至本机目录：' }}{{ task.external_merge_dir }}
-          </p>
-        </div>
-        <button v-if="!task.external_merge_dir" type="button" class="merge-workflow-action" :disabled="busy || task.merge_status !== 'ready' || task.capabilities?.can_download_result === false" @click="download('ply')">下载合并成果集（zip）</button>
-        <div v-if="downloadState?.key === downloadKey('ply')" class="merge-action-progress" role="status" aria-live="polite">
-          <span>{{ downloadText(downloadState) }}</span>
-          <progress v-if="downloadState.phase !== 'complete' && downloadState.phase !== 'error'"
-            :value="downloadState.phase === 'downloading' && downloadPercent(downloadState) !== null ? downloadState.received : undefined"
-            :max="downloadState.total ?? undefined"></progress>
-        </div>
-        <p v-if="task.merge_status === 'ready' && task.cache_status === 'not_requested'">PLY 已合并。流式数据不会自动生成，需要时请手动确认。</p>
-        <button type="button" class="merge-workflow-action" :disabled="busy || !canGenerate || task.cache_status === 'running'" @click="run('generate')">生成LOD流式数据缓存</button>
-        <p v-if="task.merge_status === 'ready' && !canGenerate">所选成果层级不连续，需合并连续层级后才能生成流式数据。</p>
-        <p>流式生成：{{ statusLabel(task.cache_status) }}</p>
-        <p v-if="task.external_cache_dir" class="external-output-path" :class="{ unavailable: task.external_cache_available === false }">
-          {{ task.external_cache_available === false ? '外部流式目录暂不可用：' : '流式已保存至：' }}{{ task.external_cache_dir }}
-        </p>
-        <button v-if="!task.external_cache_dir" type="button" class="merge-workflow-action" :disabled="busy || task.cache_status !== 'ready'" @click="download('streamed')">下载LOD流式数据缓存</button>
-        <div v-if="downloadState?.key === downloadKey('streamed')" class="merge-action-progress" role="status" aria-live="polite">
-          <span>{{ downloadText(downloadState) }}</span>
-          <progress v-if="downloadState.phase !== 'complete' && downloadState.phase !== 'error'"
-            :value="downloadState.phase === 'downloading' && downloadPercent(downloadState) !== null ? downloadState.received : undefined"
-            :max="downloadState.total ?? undefined"></progress>
-        </div>
-      </section>
-      <section class="merge-panel scene">
-        <MergeViewport ref="sceneViewport" :task-id="task.task_id" :reference-origin="referenceOrigin" :samples="sceneSamples" :regions="mergedPreview ? [] : regions" :drawing="drawing" :selected="mergedPreview ? -1 : selectedModel"
-          :target-model="targetModel" :drawing-mode="drawingMode && !mergedPreview"
-          :displays="sceneDisplays" :gaussian-urls="gaussianUrls" :gaussian-filenames="gaussianFilenames" :trimmed="previewTrimmed"
-          :model-translations="sceneTranslations" :model-rotations="sceneRotations"
-          :model-axes="sceneAxes" :model-scales="sceneScales"
-          :visible-models="mergedPreview ? [true] : visibleModels" :selected-vertex="selectedVertex"
-          :operation-hint="operationHint"
-          :editing-region="editingRegion && !mergedPreview ? activeRegion : null" @point="addPoint" @finish="finishPolygon"
-          @vertex="updateVertex" @vertex-start="vertexDragChanged = false" @vertex-select="selectedVertex = $event"
-          @vertex-insert="insertVertex" @vertex-delete="deleteVertex" @vertex-end="endVertexEdit" @move="moveModel" @rotate="rotateModel" @move-end="save()"
-          @gaussian-loading="setGaussianLoading" @notify="message = $event">
-          <template #tools>
-            <button type="button" :disabled="mergedPreview" @click="startDrawing">绘制边界</button>
-            <button v-if="drawingMode" type="button" :disabled="drawing.length < 3" @click="finishPolygon">完成边界</button>
-            <button v-if="drawingMode" type="button" @click="stopDrawing">取消</button>
-            <button type="button" :disabled="mergedPreview" @click="regionPanel = !regionPanel">边界管理（{{ regions.length }}）</button>
-            <div class="scene-preview-section">
-              <span class="scene-toolbar-divider" aria-hidden="true"></span>
-              <div class="scene-preview-actions">
-                <div class="scene-preview-action-group">
-                  <span>原模型</span>
-                  <button type="button" :disabled="mergedPreview || !regions.length" :aria-pressed="allTrimmed"
-                    @click="toggleTrimmedAll">{{ allTrimmed ? '恢复' : '预览删减' }}</button>
+
+          <!-- Left floating dock: Mutually exclusive Model management OR Merge & Export -->
+          <aside v-if="leftPanel" class="dock" @wheel.stop>
+            <template v-if="leftPanel === 'models'">
+            <section class="viewer-panel layer-panel" aria-label="模型列表">
+              <header>
+                <div class="panel-head-title">
+                  <h2>模型（{{ task.models.length }}）</h2>
                 </div>
-                <div v-if="task.merge_status === 'ready' && task.merged_lods?.length" class="scene-result-actions">
-                  <span class="scene-toolbar-divider" aria-hidden="true"></span>
-                  <div class="scene-preview-action-group">
-                    <label for="merge-result-level">合并成果</label>
-                    <select id="merge-result-level" v-model.number="previewLevel" aria-label="成果层级"
-                      :disabled="previewLoading || (mergedPreview && mergedSource === 'streamed')" @change="mergedPreview && showPreview(true, 'ply')">
-                      <option v-for="level in task.merged_lods" :key="level.level" :value="level.level">LOD {{ level.level }}</option>
+                <div class="panel-head-actions">
+                  <button
+                    type="button"
+                    title="添加合并模型"
+                    aria-label="添加合并模型"
+                    :disabled="busy || task.models.length >= 32 || ['queued', 'running', 'cancelling'].includes(task.merge_status) || ['queued', 'running'].includes(task.cache_status)"
+                    @click="openAddModelModal"
+                  >
+                    <SceneIcon name="plus" :size="16" />
+                  </button>
+                  <button type="button" aria-label="关闭模型面板" @click="leftPanel = null">
+                    <SceneIcon name="close" :size="16" />
+                  </button>
+                </div>
+              </header>
+              <div class="layer-list">
+                <div
+                  v-for="(model, index) in task.models"
+                  :key="index"
+                  class="layer-row"
+                  :class="{ selected: selectedModel === index }"
+                >
+                  <button
+                    type="button"
+                    class="layer-name"
+                    :title="`模型 ${index + 1}${modelSourceName(model) ? ` · ${modelSourceName(model)}` : ''}`"
+                    @click="selectModelRow(index)"
+                  >
+                    <span class="model-dot" :style="{ backgroundColor: colors[index % colors.length] }" />
+                    <span class="layer-title-wrap">
+                      <span class="layer-title">模型 {{ index + 1 }}</span>
+                      <span v-if="modelSourceName(model)" class="layer-sub">{{ modelSourceName(model) }}</span>
+                    </span>
+                    <span v-if="index === targetModel" class="mini-badge target">目标</span>
+                    <span v-if="modelMissingLevels(model).length > 0" class="mini-badge missing" title="存在已释放的源 PLY 文件">缺源</span>
+                    <span v-if="gaussianLoading[index]" class="mini-badge loading">加载中</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="row-act-btn"
+                    :class="{ on: modelDisplays[index] === 'gaussian' }"
+                    :aria-pressed="modelDisplays[index] === 'gaussian'"
+                    :disabled="mergedPreview"
+                    :title="modelDisplays[index] === 'points' ? '切换为高斯预览' : '切换为点云预览'"
+                    :aria-label="`模型 ${index + 1} 切换${modelDisplays[index] === 'points' ? '高斯' : '点云'}`"
+                    @click.stop="modelDisplays[index] = modelDisplays[index] === 'points' ? 'gaussian' : 'points'"
+                  >
+                    {{ modelDisplays[index] === 'points' ? '点' : '高' }}
+                  </button>
+                  <button
+                    type="button"
+                    class="row-act-btn"
+                    :class="{ on: Boolean(previewTrimmed[index]) }"
+                    :aria-pressed="Boolean(previewTrimmed[index])"
+                    :disabled="mergedPreview || !regions.length"
+                    :title="previewTrimmed[index] ? '恢复此模型预览' : '按边界预览删减此模型'"
+                    :aria-label="`模型 ${index + 1} ${previewTrimmed[index] ? '恢复预览' : '预览删减'}`"
+                    @click.stop="previewTrimmed[index] = !previewTrimmed[index]"
+                  >
+                    <SceneIcon name="trim" :size="15" />
+                  </button>
+                  <button
+                    type="button"
+                    class="row-act-btn"
+                    :class="visibleModels[index] === false ? 'muted-off' : 'vis-on'"
+                    :aria-pressed="visibleModels[index] !== false"
+                    :disabled="mergedPreview"
+                    :title="visibleModels[index] === false ? '显示模型' : '隐藏模型'"
+                    :aria-label="`${visibleModels[index] === false ? '显示' : '隐藏'}模型 ${index + 1}`"
+                    @click.stop="visibleModels[index] = visibleModels[index] === false"
+                  >
+                    <SceneIcon :name="visibleModels[index] === false ? 'hidden' : 'eye'" :size="15" />
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            <section
+              v-if="propertyPanelOpen && selectedModel >= 0 && task.models[selectedModel]"
+              class="viewer-panel"
+              aria-label="模型属性"
+            >
+              <header>
+                <div class="panel-head-title" :title="modelSourceName(task.models[selectedModel])">
+                  <span class="model-dot" :style="{ backgroundColor: colors[selectedModel % colors.length] }" />
+                  <h2>模型 {{ selectedModel + 1 }} · {{ selectedModel === targetModel ? '目标模型' : '待合入模型' }}</h2>
+                </div>
+                <div class="panel-head-actions">
+                  <button
+                    type="button"
+                    title="重选并替换此模型"
+                    :disabled="busy || ['queued', 'running', 'cancelling'].includes(task.merge_status) || ['queued', 'running'].includes(task.cache_status)"
+                    @click="openReplaceModelModal(selectedModel)"
+                  >
+                    重选
+                  </button>
+                  <button
+                    type="button"
+                    class="danger-btn"
+                    :disabled="busy || task.models.length <= 2 || ['queued', 'running', 'cancelling'].includes(task.merge_status) || ['queued', 'running'].includes(task.cache_status)"
+                    :title="task.models.length <= 2 ? '合并任务至少需保留 2 个模型' : `删除模型 ${selectedModel + 1}`"
+                    @click="removeTaskModel(selectedModel)"
+                  >
+                    删除
+                  </button>
+                  <button type="button" aria-label="收起模型属性" @click="propertyPanelOpen = false">
+                    <SceneIcon name="close" :size="16" />
+                  </button>
+                </div>
+              </header>
+              <div class="panel-body">
+                <p v-if="modelSourceName(task.models[selectedModel])" class="meta-note">
+                  源文件：{{ modelSourceName(task.models[selectedModel]) }}（共 {{ task.models[selectedModel].lods.length }} 层）
+                </p>
+
+                <div v-if="modelMissingLevels(task.models[selectedModel]).length > 0" class="reattach-card">
+                  <strong>原始 PLY 已释放（缺 {{ modelMissingLevels(task.models[selectedModel]).length }}/{{ task.models[selectedModel].lods.length }} 层），请按原文件重新挂载：</strong>
+                  <ul>
+                    <li v-for="lvl in modelMissingLevels(task.models[selectedModel])" :key="lvl">
+                      LOD {{ lvl }}：{{ task.models[selectedModel].lods[lvl]?.name }}<template v-if="formatStorageBytes(task.models[selectedModel].lods[lvl]?.source_bytes ?? task.models[selectedModel].lods[lvl]?.bytes)"> · {{ formatStorageBytes(task.models[selectedModel].lods[lvl]?.source_bytes ?? task.models[selectedModel].lods[lvl]?.bytes) }}</template> · {{ task.models[selectedModel].lods[lvl]?.count?.toLocaleString() }} 高斯
+                    </li>
+                  </ul>
+                  <button
+                    type="button"
+                    :disabled="busy || ['queued', 'running', 'cancelling'].includes(task.merge_status) || ['queued', 'running'].includes(task.cache_status)"
+                    @click="openReattachModal(selectedModel)"
+                  >
+                    重新挂载此模型
+                  </button>
+                </div>
+
+                <div v-if="modelDisplays[selectedModel] === 'gaussian'" class="settings-group">
+                  <div class="settings-group-head"><span>高斯预览</span></div>
+                  <label class="field">
+                    <span>预览 LOD</span>
+                    <select
+                      v-model.number="gaussianLevels[selectedModel]"
+                      :aria-label="`模型 ${selectedModel + 1} Gaussian LOD 层级`"
+                      :disabled="mergedPreview"
+                    >
+                      <option v-for="(lod, level) in task.models[selectedModel].lods" :key="level" :value="level">
+                        LOD {{ level }}：{{ lod.name }}
+                      </option>
                     </select>
-                    <button type="button" :disabled="previewLoading" :aria-pressed="mergedDisplay === 'gaussian'"
-                      @click="toggleMergedDisplay">{{ mergedDisplay === 'gaussian' ? '点云' : '高斯' }}</button>
-                    <button type="button" :disabled="previewLoading" @click="showPreview(!mergedPreview || mergedSource !== 'ply', 'ply')">{{ previewLoading ? '加载中…' : mergedPreview && mergedSource === 'ply' ? '返回' : '查看合并结果' }}</button>
+                  </label>
+                  <p v-if="gaussianLoading[selectedModel]" class="meta-note">正在加载 Gaussian LOD…</p>
+                </div>
+
+                <div class="settings-group">
+                  <div class="settings-group-head"><span>基础规则</span></div>
+                  <label class="field">
+                    <span>文件单位</span>
+                    <select v-model="modelSettings[selectedModel].unit" @change="changeModelRule(selectedModel)">
+                      <option value="m">米</option>
+                      <option value="cm">厘米</option>
+                      <option value="mm">毫米</option>
+                    </select>
+                  </label>
+                  <label class="field">
+                    <span>放缩比例</span>
+                    <input
+                      v-model.number="modelSettings[selectedModel].scale"
+                      type="number"
+                      min="0.000001"
+                      step="any"
+                      @wheel="preventNumberWheel"
+                      @change="changeModelRule(selectedModel)"
+                    />
+                  </label>
+                  <label class="field">
+                    <span>上方向</span>
+                    <select
+                      :value="modelSettings[selectedModel].axes[1] === -3 ? 'y' : 'z'"
+                      @change="modelSettings[selectedModel].axes = ($event.target as HTMLSelectElement).value === 'y' ? [1, -3, 2] : [1, 2, 3]; changeModelRule(selectedModel)"
+                    >
+                      <option value="z">＋Z 向上</option>
+                      <option value="y">＋Y 向上</option>
+                    </select>
+                  </label>
+                  <p v-if="task.models[selectedModel].source_geography" class="meta-note">
+                    已由 EPSG:{{ task.models[selectedModel].source_geography?.epsg }} 转为 EPSG:{{ task.models[selectedModel].epsg }}（米，＋Z 向上）
+                  </p>
+                </div>
+
+                <!-- Target model origin -->
+                <div v-if="selectedModel === targetModel" class="settings-group">
+                  <div class="settings-group-head"><span>目标原点坐标</span></div>
+                  <label class="field">
+                    <span>EPSG</span>
+                    <input v-model.trim="originEpsg" inputmode="numeric" placeholder="投影 EPSG" />
+                  </label>
+                  <div class="seg-group" role="group" aria-label="目标原点坐标格式">
+                    <button type="button" :class="{ active: originMode === 'projected' }" @click="originMode = 'projected'">投影 XYZ</button>
+                    <button type="button" :class="{ active: originMode === 'wgs84' }" @click="originMode = 'wgs84'">WGS84 经纬度</button>
+                  </div>
+                  <label
+                    v-for="(label, axis) in originMode === 'projected' ? ['东 X', '北 Y', '高 Z'] : ['经度', '纬度', '高度']"
+                    :key="label"
+                    class="field"
+                  >
+                    <span>{{ label }}</span>
+                    <input
+                      v-model="(originMode === 'projected' ? originProjected : originWgs84)[axis]"
+                      inputmode="decimal"
+                      placeholder="输入坐标"
+                    />
+                  </label>
+                  <div class="action-row">
+                    <button type="button" class="apply-origin" :disabled="busy" @click="applyOrigin">应用</button>
+                    <button type="button" class="cancel-origin" :disabled="busy" @click="resetOrigin">重置</button>
                   </div>
                 </div>
-                <div v-if="task.cache_status === 'ready' && task.cache_url" class="scene-result-actions">
-                  <span class="scene-toolbar-divider" aria-hidden="true"></span>
-                  <div class="scene-preview-action-group">
-                    <span>流式缓存</span>
-                    <button type="button" :disabled="previewLoading" @click="showPreview(!mergedPreview || mergedSource !== 'streamed', 'streamed')">{{ previewLoading ? '加载中…' : mergedPreview && mergedSource === 'streamed' ? '返回' : '预览流式缓存' }}</button>
-                  </div>
+
+                <!-- Non-target model offset & corrections -->
+                <div v-else class="settings-group">
+                  <div class="settings-group-head"><span>空间位置与微调</span></div>
+                  <p class="meta-note">
+                    EPSG:{{ task.models[selectedModel].epsg || '未知' }} · 投影原点：{{ displayOffset(task.models[selectedModel].offset) }}
+                  </p>
+                  <p class="meta-note">
+                    相对目标差值（东／北／高）：{{ relativeOffset(selectedModel) }}
+                  </p>
+                  <label v-for="axis in 3" :key="axis" class="field">
+                    <span>{{ 'XYZ'[axis - 1] }} 位移（{{ { m: '米', cm: '厘米', mm: '毫米' }[modelSettings[selectedModel].unit] }}）</span>
+                    <input
+                      v-model.number="corrections[selectedModel][axis - 1]"
+                      type="number"
+                      step="any"
+                      @wheel="preventNumberWheel"
+                      @change="save()"
+                    />
+                  </label>
+                  <details
+                    v-if="!task.models[selectedModel].offset || registrationMatrices[selectedModel]"
+                    class="disclosure"
+                  >
+                    <summary>配准矩阵{{ registrationMatrices[selectedModel] ? '（已应用）' : '（未设置）' }}</summary>
+                    <p class="meta-note">
+                      粘贴视界转换结果中的「复制矩阵」。应用后可在预览中检查与模型 {{ targetModel + 1 }} 的位置和方向，仍可继续微调。
+                    </p>
+                    <textarea
+                      v-model="registrationDrafts[selectedModel]"
+                      rows="4"
+                      spellcheck="false"
+                      aria-label="4×4 配准矩阵"
+                      placeholder="1 0 0 0&#10;0 1 0 0&#10;0 0 1 0&#10;0 0 0 1"
+                    />
+                    <p v-if="registrationErrors[selectedModel]" class="meta-note danger" role="alert">
+                      {{ registrationErrors[selectedModel] }}
+                    </p>
+                    <button type="button" class="apply-origin" :disabled="busy" @click="applyRegistrationMatrix(selectedModel)">
+                      {{ registrationDrafts[selectedModel]?.trim() ? '应用并预览' : '清除矩阵' }}
+                    </button>
+                  </details>
+                  <button
+                    type="button"
+                    class="cancel-origin"
+                    :disabled="busy || (corrections[selectedModel]?.every(value => value === 0) && rotations[selectedModel]?.every((value, axis) => value === (axis === 0 ? 1 : 0)))"
+                    @click="resetModelPosition(selectedModel)"
+                  >
+                    {{ registrationMatrices[selectedModel] ? '重置手柄微调' : '重置位置' }}
+                  </button>
                 </div>
               </div>
-            </div>
-            <span class="scene-toolbar-divider" aria-hidden="true"></span>
-            <button type="button" @click="sceneViewport?.centerModels()">居中</button>
-            <button type="button" @click="sceneViewport?.resetView()">重置</button>
-          </template>
-          <template #preview-tools>
-            <template v-if="!mergedPreview">
-            <div v-for="(model, index) in task.models" :key="index" class="model-preview-row">
-              <span class="model-preview-name"><span class="model-card-color" :style="{ backgroundColor: colors[index % colors.length] }"></span>模型 {{ index + 1 }}</span>
-              <button type="button" :aria-pressed="visibleModels[index] !== false" :disabled="mergedPreview"
-                @click="visibleModels[index] = visibleModels[index] === false">{{ visibleModels[index] === false ? '显示' : '隐藏' }}</button>
-              <button type="button" :disabled="mergedPreview" @click="modelDisplays[index] = modelDisplays[index] === 'points' ? 'gaussian' : 'points'">{{ modelDisplays[index] === 'points' ? '高斯' : '点云' }}</button>
-              <button type="button" :disabled="mergedPreview || !regions.length" @click="previewTrimmed[index] = !previewTrimmed[index]">{{ previewTrimmed[index] ? '恢复模型' : '预览删减' }}</button>
-              <select v-if="modelDisplays[index] === 'gaussian'" v-model.number="gaussianLevels[index]"
-                :aria-label="`模型 ${index + 1} Gaussian LOD 层级`" :disabled="mergedPreview">
-                <option v-for="(lod, level) in model.lods" :key="level" :value="level">LOD {{ level }}：{{ lod.name }}</option>
-              </select>
-              <span v-if="gaussianLoading[index]" class="preview-loading">加载中…</span>
-            </div>
+            </section>
             </template>
-            <div v-if="mergedPreview" class="merged-preview-label">{{ mergedSource === 'streamed' ? '流式缓存' : `合并成果 · LOD ${previewLevel}` }} · {{ mergedDisplay === 'gaussian' ? '高斯' : '点云' }}<span v-if="mergedDisplay === 'gaussian' && gaussianLoading[0]"> · 加载中…</span></div>
-            <small v-if="!mergedPreview && previewTrimmed.some(Boolean)" class="preview-note">点云与高斯按当前边界实时预览删减；合并按完整 PLY 执行。</small>
-          </template>
-          <template #panel><div v-if="regionPanel && !mergedPreview" class="region-editor"
-            :class="{ 'with-operation-hint': !!operationHint }" @wheel.stop>
-            <ol><li v-for="(region, index) in regions" :key="index">
-              <button type="button" :class="{ active: activeRegion === index && editingRegion }" :aria-expanded="activeRegion === index && editingRegion" @click="editRegion(index)">边界 {{ index + 1 }}（{{ region.polygon.length }} 点）</button>
-              <button type="button" @click="removeRegion(index)">删除</button>
-              <div v-if="activeRegion === index && editingRegion" class="region-detail">
-                <div class="region-model-actions"><label v-for="(_, model) in task.models" :key="model">模型 {{ model + 1 }}
-                  <select v-model="region.actions[model]"><option value="none">不处理</option><option value="remove_inside">删除边界内</option><option value="remove_outside">删除边界外</option></select></label></div>
-                <label class="region-coordinate-mode">顶点坐标
-                  <select v-model="vertexMode" aria-label="边界顶点坐标类型">
-                    <option value="scene">场景 X／Y</option>
-                    <option value="projected" :disabled="!originEpsg || !originPoint">源文件投影 东／北</option>
-                    <option value="wgs84" :disabled="!originEpsg || !originPoint">WGS84 经／纬度</option>
-                  </select>
-                </label>
-                <p v-if="vertexMode !== 'scene'" class="region-coordinate-hint">EPSG:{{ originEpsg }}；以目标模型原点换算，边界贯穿全部高度。</p>
-                <div class="region-vertex-row region-vertex-header"><span>顶点</span><span>{{ vertexMode === 'wgs84' ? '经度' : vertexMode === 'projected' ? '投影东' : '场景 X' }}</span><span>{{ vertexMode === 'wgs84' ? '纬度' : vertexMode === 'projected' ? '投影北' : '场景 Y' }}</span></div>
-                <p v-if="vertexConverting" class="region-coordinate-hint">正在换算坐标…</p>
-                <div v-for="(point, vertex) in vertexInputs" :key="vertex" class="region-vertex-row">
-                  <span>点 {{ vertex + 1 }}</span>
-                  <input v-model="point[0]" :aria-label="`边界 ${index + 1} 顶点 ${vertex + 1} ${vertexMode === 'wgs84' ? '经度' : vertexMode === 'projected' ? '投影东' : '场景 X'}`" inputmode="decimal" @change="applyVertexInput(vertex)">
-                  <input v-model="point[1]" :aria-label="`边界 ${index + 1} 顶点 ${vertex + 1} ${vertexMode === 'wgs84' ? '纬度' : vertexMode === 'projected' ? '投影北' : '场景 Y'}`" inputmode="decimal" @change="applyVertexInput(vertex)">
+
+            <section
+              v-else-if="leftPanel === 'merge'"
+              class="viewer-panel"
+              aria-label="合并与导出"
+            >
+              <header>
+                <div class="panel-head-title">
+                  <h2>合并与导出</h2>
                 </div>
-                <p v-if="vertexInputError" class="coordinate-warning">{{ vertexInputError }}</p>
+                <div class="panel-head-actions">
+                  <button type="button" aria-label="关闭合并面板" @click="leftPanel = null">
+                    <SceneIcon name="close" :size="16" />
+                  </button>
+                </div>
+              </header>
+              <div class="panel-body">
+                <div class="settings-group">
+                  <div class="settings-group-head"><span>目标与层级</span></div>
+                  <label class="field">
+                    <span>合并目标</span>
+                    <select v-model.number="targetModel" @change="changeTargetModel">
+                      <option v-for="(_, index) in task.models" :key="index" :value="index">模型 {{ index + 1 }}</option>
+                    </select>
+                  </label>
+                  <div v-for="(lod, level) in task.models[0].lods" :key="level" class="merge-level-card">
+                    <label class="merge-level-check">
+                      <input
+                        v-model="selectedLevels"
+                        type="checkbox"
+                        :value="level"
+                        :disabled="['queued', 'running', 'cancelling'].includes(task.merge_status)"
+                      />
+                      <span>LOD {{ level }}：{{ lod.name }}</span>
+                    </label>
+                    <div class="merge-level-meta">
+                      <span>
+                        {{ statusLabel(task.level_progress?.[level]?.status) }}<template v-if="task.level_progress?.[level]?.status === 'running' && task.level_progress[level].total"> · {{ Math.floor(task.level_progress[level].processed / task.level_progress[level].total * 100) }}%</template><template v-if="task.merged_lods?.some(item => item.level === level)"> · {{ task.merged_lods.find(item => item.level === level)?.count.toLocaleString() }} 高斯</template>
+                      </span>
+                      <button
+                        v-if="task.capabilities?.can_download_result !== false && (task.level_progress?.[level]?.status === 'ready' || (task.merge_status === 'ready' && task.merged_lods?.some(item => item.level === level)))"
+                        type="button"
+                        class="apply-origin"
+                        :disabled="busy || (task.merge_status !== 'ready' && !task.partial_lod_downloads)"
+                        :title="task.merge_status !== 'ready' && !task.partial_lod_downloads ? '当前服务待合并任务结束后更新，避免中断处理' : ''"
+                        @click="download('ply', level)"
+                      >
+                        {{ task.merge_status !== 'ready' && !task.partial_lod_downloads ? '待完成' : '下载 PLY' }}
+                      </button>
+                    </div>
+                    <progress
+                      v-if="task.level_progress?.[level]?.status === 'running'"
+                      :value="task.level_progress[level].processed"
+                      :max="task.level_progress[level].total || 1"
+                    />
+                    <template v-if="downloadState?.key === downloadKey('ply', level)">
+                      <p class="meta-note" role="status" aria-live="polite">{{ downloadText(downloadState) }}</p>
+                      <progress
+                        v-if="downloadState.phase !== 'complete' && downloadState.phase !== 'error'"
+                        :value="downloadState.phase === 'downloading' && downloadPercent(downloadState) !== null ? downloadState.received : undefined"
+                        :max="downloadState.total ?? undefined"
+                      />
+                    </template>
+                  </div>
+
+                  <p v-if="taskShNotice" class="sh-banner" role="status">{{ taskShNotice }}</p>
+                  <label v-if="taskShDegrees.length > 1" class="field">
+                    <span>输出 SH</span>
+                    <select v-model.number="outputShDegree" :disabled="busy || ['queued', 'running', 'cancelling'].includes(task.merge_status)">
+                      <option v-for="deg in [0, 1, 2, 3]" :key="deg" :value="deg">
+                        SH{{ deg }}{{ deg === taskShDegrees[0] ? '（默认·最低对齐）' : taskShDegrees.includes(deg) ? '（已有）' : '' }}
+                      </option>
+                    </select>
+                  </label>
+                </div>
+
+                <div class="settings-group">
+                  <div class="settings-group-head">
+                    <span>PLY 合并</span>
+                    <span class="meta-note">{{ statusLabel(task.merge_status) }}</span>
+                  </div>
+                  <button
+                    type="button"
+                    class="apply-origin primary-fill"
+                    :disabled="busy || ['queued', 'running', 'cancelling'].includes(task.merge_status) || !selectedLevels.length || !unitsConfirmed || !selectedLevelsRunnable"
+                    :title="!selectedLevelsRunnable ? '所选层级存在已释放的源模型，请先在对应模型属性重新挂载' : ''"
+                    @click="run('merge')"
+                  >
+                    {{ mergeActive ? (mergePercent === null ? '正在准备合并…' : `合并中 ${mergePercent}%`) : '合并选中层级' }}
+                  </button>
+                  <template v-if="mergeActive">
+                    <p class="meta-note" role="status" aria-live="polite">
+                      {{ mergePercent === null ? '正在提交或等待合并任务…' : `选中层级已处理 ${mergePercent}%` }}
+                    </p>
+                    <progress :value="mergePercent ?? undefined" max="100" />
+                  </template>
+                  <button
+                    v-if="['queued', 'running', 'cancelling'].includes(task.merge_status)"
+                    type="button"
+                    class="cancel-origin danger-btn"
+                    :disabled="busy || task.merge_status === 'cancelling'"
+                    @click="stopMerge"
+                  >
+                    {{ task.merge_status === 'cancelling' ? '正在终止…' : '终止任务' }}
+                  </button>
+                  <p v-if="task.external_merge_dir" class="meta-note" :class="task.external_merge_available === false ? 'danger' : 'ok'">
+                    {{ task.external_merge_available === false ? '外部合并目录暂不可用：' : '已保存至本机目录：' }}{{ task.external_merge_dir }}
+                  </p>
+                  <button
+                    v-if="!task.external_merge_dir"
+                    type="button"
+                    class="apply-origin"
+                    :disabled="busy || task.merge_status !== 'ready' || task.capabilities?.can_download_result === false"
+                    @click="download('ply')"
+                  >
+                    下载合并成果集（zip）
+                  </button>
+                  <template v-if="downloadState?.key === downloadKey('ply')">
+                    <p class="meta-note" role="status" aria-live="polite">{{ downloadText(downloadState) }}</p>
+                    <progress
+                      v-if="downloadState.phase !== 'complete' && downloadState.phase !== 'error'"
+                      :value="downloadState.phase === 'downloading' && downloadPercent(downloadState) !== null ? downloadState.received : undefined"
+                      :max="downloadState.total ?? undefined"
+                    />
+                  </template>
+                </div>
+
+                <div class="settings-group">
+                  <div class="settings-group-head">
+                    <span>流式缓存</span>
+                    <span class="meta-note">{{ statusLabel(task.cache_status) }}</span>
+                  </div>
+                  <p v-if="task.merge_status === 'ready' && task.cache_status === 'not_requested'" class="meta-note">
+                    PLY 已合并。流式数据不会自动生成，需要时请手动确认。
+                  </p>
+                  <button
+                    type="button"
+                    class="apply-origin"
+                    :disabled="busy || !canGenerate || task.cache_status === 'running'"
+                    @click="run('generate')"
+                  >
+                    生成 LOD 流式数据缓存
+                  </button>
+                  <p v-if="task.merge_status === 'ready' && !canGenerate" class="meta-note warn">
+                    所选成果层级不连续，需合并连续层级后才能生成流式数据。
+                  </p>
+                  <p v-if="task.external_cache_dir" class="meta-note" :class="task.external_cache_available === false ? 'danger' : 'ok'">
+                    {{ task.external_cache_available === false ? '外部流式目录暂不可用：' : '流式已保存至：' }}{{ task.external_cache_dir }}
+                  </p>
+                  <button
+                    v-if="!task.external_cache_dir"
+                    type="button"
+                    class="apply-origin"
+                    :disabled="busy || task.cache_status !== 'ready'"
+                    @click="download('streamed')"
+                  >
+                    下载 LOD 流式数据缓存
+                  </button>
+                  <template v-if="downloadState?.key === downloadKey('streamed')">
+                    <p class="meta-note" role="status" aria-live="polite">{{ downloadText(downloadState) }}</p>
+                    <progress
+                      v-if="downloadState.phase !== 'complete' && downloadState.phase !== 'error'"
+                      :value="downloadState.phase === 'downloading' && downloadPercent(downloadState) !== null ? downloadState.received : undefined"
+                      :max="downloadState.total ?? undefined"
+                    />
+                  </template>
+                </div>
               </div>
-            </li></ol>
-            <p v-if="boundaryDirty">边界修改尚未保存，现有合并成果与下载保持原样。</p>
-            <div class="region-editor-actions">
-              <button type="button" :disabled="busy || !boundaryDirty" @click="save(true)">保存边界规则</button>
-              <button type="button" :disabled="busy || (!boundaryDirty && !drawing.length)" @click="cancelBoundaryChanges">取消修改</button>
-            </div>
-          </div></template>
-        </MergeViewport></section>
+            </section>
+          </aside>
+
+          <!-- Right floating dock: Flat dark compass + Mutually exclusive drawer -->
+          <div class="merge-right-dock">
+            <button
+              class="merge-compass"
+              type="button"
+              :aria-label="`当前 ${viewMode.toUpperCase()}，点击轮回切换 2D／2.5D／3D`"
+              :title="`当前 ${viewMode.toUpperCase()}，点击切换为 ${viewMode === '2d' ? '2.5D' : viewMode === '2.5d' ? '3D' : '2D'}`"
+              @click="cycleViewMode"
+            >
+              <svg viewBox="0 0 64 64" aria-hidden="true">
+                <g :transform="`rotate(${compassDegrees} 32 32)`">
+                  <text x="32" y="15" class="compass-north">N</text>
+                  <path v-if="viewMode === '2d'" class="compass-flat-arrow" d="M32 20L39 41L32 37L25 41Z" />
+                  <path v-else class="compass-arrow" d="M32 20L42 41L32 36L22 41Z" />
+                </g>
+                <rect x="15" y="45" width="34" height="13" rx="6" class="compass-mode-bg" />
+                <text x="32" y="55" class="compass-mode">{{ viewMode === '2d' ? '2D' : viewMode === '2.5d' ? '2.5D' : '3D' }}</text>
+              </svg>
+            </button>
+
+            <!-- Drawer 1: Region Management -->
+            <section
+              v-if="rightPanel === 'regions' && !mergedPreview"
+              class="viewer-panel merge-drawer"
+              aria-label="边界管理"
+              @wheel.stop
+            >
+              <header>
+                <div class="panel-head-title">
+                  <h2>边界管理（{{ regions.length }}）</h2>
+                </div>
+                <div class="panel-head-actions">
+                  <button
+                    type="button"
+                    :disabled="drawingMode || mergedPreview"
+                    title="绘制新的裁剪边界"
+                    @click="startDrawing"
+                  >
+                    <SceneIcon name="plus" :size="15" />绘制
+                  </button>
+                  <button type="button" aria-label="关闭边界管理" @click="closeRightPanel">
+                    <SceneIcon name="close" :size="16" />
+                  </button>
+                </div>
+              </header>
+              <div class="panel-body">
+                <p v-if="!regions.length" class="meta-note">暂无裁剪边界，点击「绘制」在俯视图中逐点绘制多边形。</p>
+                <div v-else class="region-list">
+                  <div v-for="(region, index) in regions" :key="index" class="region-card">
+                    <div class="region-card-head">
+                      <button
+                        type="button"
+                        :class="{ active: activeRegion === index && editingRegion }"
+                        :aria-expanded="activeRegion === index && editingRegion"
+                        @click="editRegion(index)"
+                      >
+                        边界 {{ index + 1 }}（{{ region.polygon.length }} 点）
+                      </button>
+                      <button
+                        type="button"
+                        class="danger-btn"
+                        :aria-label="`删除边界 ${index + 1}`"
+                        @click="removeRegion(index)"
+                      >
+                        删除
+                      </button>
+                    </div>
+                    <div v-if="activeRegion === index && editingRegion" class="region-detail">
+                      <div class="settings-group">
+                        <div class="settings-group-head"><span>各模型裁剪规则</span></div>
+                        <label v-for="(_, modelIdx) in task.models" :key="modelIdx" class="field">
+                          <span>模型 {{ modelIdx + 1 }}</span>
+                          <select v-model="region.actions[modelIdx]">
+                            <option value="none">不处理</option>
+                            <option value="remove_inside">删除边界内</option>
+                            <option value="remove_outside">删除边界外</option>
+                          </select>
+                        </label>
+                      </div>
+                      <div class="settings-group">
+                        <div class="settings-group-head"><span>顶点坐标</span></div>
+                        <label class="field">
+                          <span>坐标系</span>
+                          <select v-model="vertexMode" aria-label="边界顶点坐标类型">
+                            <option value="scene">场景 X／Y</option>
+                            <option value="projected" :disabled="!originEpsg || !originPoint">源文件投影 东／北</option>
+                            <option value="wgs84" :disabled="!originEpsg || !originPoint">WGS84 经／纬度</option>
+                          </select>
+                        </label>
+                        <p v-if="vertexMode !== 'scene'" class="meta-note">
+                          EPSG:{{ originEpsg }}；以目标模型原点换算，边界贯穿全部高度。
+                        </p>
+                        <p v-if="vertexConverting" class="meta-note">正在换算坐标…</p>
+                        <div class="region-vertex-row region-vertex-header">
+                          <span>顶点</span>
+                          <span>{{ vertexMode === 'wgs84' ? '经度' : vertexMode === 'projected' ? '投影东' : '场景 X' }}</span>
+                          <span>{{ vertexMode === 'wgs84' ? '纬度' : vertexMode === 'projected' ? '投影北' : '场景 Y' }}</span>
+                        </div>
+                        <div v-for="(point, vertex) in vertexInputs" :key="vertex" class="region-vertex-row">
+                          <span>点 {{ vertex + 1 }}</span>
+                          <input
+                            v-model="point[0]"
+                            :aria-label="`边界 ${index + 1} 顶点 ${vertex + 1} ${vertexMode === 'wgs84' ? '经度' : vertexMode === 'projected' ? '投影东' : '场景 X'}`"
+                            inputmode="decimal"
+                            @change="applyVertexInput(vertex)"
+                          />
+                          <input
+                            v-model="point[1]"
+                            :aria-label="`边界 ${index + 1} 顶点 ${vertex + 1} ${vertexMode === 'wgs84' ? '纬度' : vertexMode === 'projected' ? '投影北' : '场景 Y'}`"
+                            inputmode="decimal"
+                            @change="applyVertexInput(vertex)"
+                          />
+                        </div>
+                        <p v-if="vertexInputError" class="meta-note warn">{{ vertexInputError }}</p>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="panel-footer">
+                <p v-if="boundaryDirty" class="meta-note warn">边界修改尚未保存，现有合并成果与下载保持原样。</p>
+                <div class="action-row">
+                  <button type="button" class="apply-origin primary-fill" :disabled="busy || !boundaryDirty" @click="save(true)">
+                    保存边界规则
+                  </button>
+                  <button type="button" class="cancel-origin" :disabled="busy || (!boundaryDirty && !drawing.length)" @click="cancelBoundaryChanges">
+                    取消修改
+                  </button>
+                </div>
+              </div>
+            </section>
+
+            <!-- Drawer 2: Unified Settings (Data Directory + Performance) -->
+            <section
+              v-else-if="rightPanel === 'settings'"
+              class="viewer-panel merge-drawer"
+              aria-label="设置"
+              @wheel.stop
+            >
+              <header>
+                <div class="panel-head-title">
+                  <h2>设置</h2>
+                </div>
+                <div class="panel-head-actions">
+                  <button type="button" aria-label="关闭设置" @click="closeRightPanel">
+                    <SceneIcon name="close" :size="16" />
+                  </button>
+                </div>
+              </header>
+              <div class="panel-body">
+                <div class="settings-group">
+                  <div class="settings-group-head"><span>本地数据</span></div>
+                  <button type="button" class="apply-origin" @click="sourceRootsOpen = true">设置数据目录</button>
+                  <p class="meta-note">配置本机数据目录后，添加、重选与补挂模型时支持直接零拷贝读取。</p>
+                </div>
+
+                <div class="settings-group">
+                  <div class="settings-group-head"><span>渲染与性能</span></div>
+                  <label class="field" title="性能刻度尺最右端（精细）对应的高斯点预算上限，单位：万点">
+                    <span>性能上限</span>
+                    <div class="quality-max-row">
+                      <input
+                        v-model.number="perfMaxMillion"
+                        type="number"
+                        min="300"
+                        max="6000"
+                        step="100"
+                        @change="commitPerfMaxMillion"
+                      />
+                      <span class="quality-max-unit">万</span>
+                      <button
+                        v-if="perfHwInfo"
+                        type="button"
+                        class="apply-origin"
+                        title="按当前显卡自动填入推荐上限"
+                        @click="resetPerfMaxToHardware"
+                      >
+                        推荐
+                      </button>
+                    </div>
+                  </label>
+                  <div v-if="perfHwInfo" class="hw-hint-card">
+                    <div class="hw-hint-title">当前硬件</div>
+                    <div class="hw-hint-gpu">{{ perfHwInfo.gpu }}</div>
+                    <div class="hw-hint-meta">建议上限 {{ perfHwInfo.recommendedMaxMillion }} 万点 · 纹理上限 {{ perfHwInfo.maxTextureSize }}</div>
+                  </div>
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <!-- Bottom floating status bar & transient toast -->
+          <footer class="merge-footer">
+            <span role="status">{{ operationHint || `${task.models.length} 个模型 · ${regions.length} 个边界` }}</span>
+            <span class="guide">
+              {{ viewMode === '2d' ? '2D · 左键／中键平移 · 滚轮缩放 · 点击模型行选中编辑' : viewMode === '2.5d' ? '2.5D · 左键平移 · 右键拖拽旋转与倾角 · 滚轮缩放' : '3D · WASD 移动 · +/- 调速 · 左键旋转 · 中键平移 · 滚轮缩放' }}
+            </span>
+          </footer>
+          <div v-if="message" class="world-limit" role="status">{{ message }}</div>
+        </template>
+      </MergeViewport>
+      <SourceRootsModal :open="sourceRootsOpen" @close="sourceRootsOpen = false" />
       <div v-if="addModalOpen" class="merge-modal-backdrop" @click.self="!addBusy && (addModalOpen = false)">
         <section class="merge-modal" role="dialog" aria-modal="true" :aria-label="addModalTargetIndex !== null ? `重选模型 ${addModalTargetIndex + 1}` : '添加合并模型'">
           <header class="merge-modal-header">
@@ -2021,7 +2782,15 @@ onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); window.
           <div class="merge-modal-source-actions">
             <button v-if="hostSourcesEnabled" type="button" class="merge-modal-host-btn" :disabled="addBusy"
               @click="addHostPickerOpen = true">从数据目录选择</button>
-            <input type="file" accept=".ply" multiple :disabled="addBusy" @change="selectAddModelFiles">
+            <label class="modal-file-btn" :class="{ disabled: addBusy }">
+              <span>选择本地文件</span>
+              <input type="file" accept=".ply" multiple :disabled="addBusy" @change="selectAddModelFiles">
+            </label>
+            <span class="modal-file-status">
+              <template v-if="addHostFiles.length">已从数据目录选择 {{ addHostFiles.length }} 个文件</template>
+              <template v-else-if="addFiles.length">已选择 {{ addFiles.length }} 个本地文件</template>
+              <template v-else>未选择文件</template>
+            </span>
           </div>
           <ol v-if="addHostFiles.length" class="merge-modal-files">
             <li v-for="(hfile, index) in addHostFiles" :key="`${index}-${hfile.root_id}-${hfile.relative_path}`">
@@ -2173,6 +2942,8 @@ onUnmounted(() => { window.removeEventListener('keydown', onDrawingKey); window.
   </main>
 </template>
 
+<style scoped src="./merge-workspace.css"></style>
+
 <style scoped>
 .merge-page { min-height: 100vh; padding: 0; background: #08111d; color: #edf5ff; }
 .merge-entry .merge-direction { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 0 0 12px; color: #adbed2; }
@@ -2319,9 +3090,9 @@ a { color: #78d6b8; } .merge-workspace { display: grid; grid-template-columns: m
 .coordinate-warning { color: #ffbd80; }
 .sh-mismatch-notice { margin: 8px 0; padding: 8px 10px; border: 1px solid rgba(251, 191, 36, 0.38); border-radius: 6px; background: rgba(245, 158, 11, 0.1); color: #fde68a; font-size: 12px; line-height: 1.5; }
 .model-input strong { color: #ff9b91; }
-button, select, input { margin: 5px; padding: 7px; color: #edf5ff; background: #122238; border: 1px solid #385574; border-radius: 6px; }
-button { cursor: pointer; transition: border-color .16s ease, background-color .16s ease, box-shadow .16s ease, transform .16s ease; } button:disabled { opacity: .5; cursor: default; }
-@media (hover: hover) { .merge-page button:not(:disabled):hover { border-color: #65d9b4; background-color: #1b3a4b; box-shadow: 0 0 0 1px #65d9b43d, 0 3px 10px #0004; transform: translateY(-1px); } }
+.merge-entry button, .merge-entry select, .merge-entry input { margin: 5px; padding: 7px; color: #edf5ff; background: #122238; border: 1px solid #385574; border-radius: 6px; }
+.merge-entry button { cursor: pointer; transition: border-color .16s ease, background-color .16s ease, box-shadow .16s ease, transform .16s ease; } .merge-entry button:disabled { opacity: .5; cursor: default; }
+@media (hover: hover) { .merge-entry button:not(:disabled):hover { border-color: #65d9b4; background-color: #1b3a4b; box-shadow: 0 0 0 1px #65d9b43d, 0 3px 10px #0004; transform: translateY(-1px); } }
 .merge-add-model-btn { width: 100%; margin: 0 0 10px; padding: 9px 12px; border: 1px dashed #65d9b4; border-radius: 7px; background: #102a38; color: #78e6a2; font-weight: 600; }
 .merge-modal-backdrop { position: fixed; inset: 0; z-index: 40; display: grid; place-items: center; padding: 16px; background: #040a12b8; }
 .merge-modal { box-sizing: border-box; width: min(520px, 100%); max-height: 90vh; overflow-y: auto; padding: 18px; border: 1px solid #3f6082; border-radius: 10px; background: #0e1e31; box-shadow: 0 18px 48px #000b; }

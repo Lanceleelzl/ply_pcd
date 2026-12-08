@@ -1,5 +1,5 @@
 <template>
-  <div ref="rootEl" class="vp-perf-controls" :class="{ 'align-left': align === 'left' }">
+  <div ref="rootEl" class="vp-perf-controls" :class="{ 'align-left': align === 'left', 'variant-bar': variant === 'bar' }">
     <button
       v-if="showSpeed"
       type="button"
@@ -119,10 +119,12 @@ withDefaults(defineProps<{
   showSpeed?: boolean;
   showSettings?: boolean;
   align?: 'right' | 'left';
+  variant?: 'standalone' | 'bar';
 }>(), {
   showSpeed: true,
   showSettings: true,
   align: 'right',
+  variant: 'standalone',
 });
 
 const TICKS = 20;
@@ -548,5 +550,48 @@ onUnmounted(() => {
 }
 .vp-hw-meta {
   color: #67e8f9;
+}
+.vp-perf-controls.variant-bar {
+  gap: 2px;
+}
+.vp-perf-controls.variant-bar .vp-speed-btn,
+.vp-perf-controls.variant-bar .vp-perf-btn,
+.vp-perf-controls.variant-bar .vp-settings-btn {
+  height: auto;
+  min-height: 32px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: #b9d2f0;
+  font: inherit;
+  font-size: 14px;
+}
+.vp-perf-controls.variant-bar .vp-speed-btn {
+  width: 112px;
+  padding: 5px 6px;
+}
+.vp-perf-controls.variant-bar .vp-perf-btn,
+.vp-perf-controls.variant-bar .vp-settings-btn {
+  padding: 5px 8px;
+}
+.vp-perf-controls.variant-bar .vp-speed-btn:hover,
+.vp-perf-controls.variant-bar .vp-speed-btn.dragging,
+.vp-perf-controls.variant-bar .vp-perf-btn:hover,
+.vp-perf-controls.variant-bar .vp-settings-btn:hover {
+  background: #263448;
+  color: #ffffff;
+  box-shadow: inset 0 0 0 1px #7797ba;
+}
+.vp-perf-controls.variant-bar .vp-perf-btn.active,
+.vp-perf-controls.variant-bar .vp-settings-btn.active {
+  background: #193644;
+  color: #50d6f5;
+  box-shadow: inset 0 0 0 1px rgba(80, 214, 245, 0.42);
+}
+.vp-perf-controls.variant-bar .vp-ruler-pop {
+  border-color: #303b4b;
+  border-radius: 5px;
+  background: #141922;
+  box-shadow: 0 3px 12px #0004;
 }
 </style>

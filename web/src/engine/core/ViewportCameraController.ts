@@ -10,6 +10,8 @@ export interface ViewportBounds {
 export interface ViewportInputDelegate {
   navigationMode?(): 'orbit' | 'fly';
   orbitEnabled?(): boolean;
+  rightDragOrbit?(): boolean;
+  orbit?(dx: number, dy: number): void;
   pointerMove?(event: PointerEvent): boolean;
   pointerLeave?(): void;
   pointerDown?(event: PointerEvent): boolean;
@@ -107,6 +109,19 @@ export class ViewportCameraController {
 
   orbitByPixels(dx: number, dy: number): void {
     this.orbit(dx * 180 / Math.max(1, this.canvas.clientWidth), dy * 180 / Math.max(1, this.canvas.clientHeight));
+  }
+
+  orbitByPixelsClamped(dx: number, dy: number, minPitch: number, maxPitch: number): void {
+    const hDeg = dx * 180 / Math.max(1, this.canvas.clientWidth);
+    const vDeg = dy * 180 / Math.max(1, this.canvas.clientHeight);
+    const d = this.direction;
+    const horizontal = Math.hypot(d.x, d.y);
+    const yaw = horizontal > 1e-6 ? Math.atan2(d.x, d.y)
+      : Math.atan2(-Math.sign(d.z) * this.up.x, -Math.sign(d.z) * this.up.y);
+    const pitch = Math.atan2(d.z, horizontal) * 180 / Math.PI + vDeg;
+    this.setDirectionFromAngles(yaw * 180 / Math.PI + hDeg, Math.max(minPitch, Math.min(maxPitch, pitch)));
+    this.up.copy(this.zUp);
+    this.update();
   }
 
   lookByPixels(dx: number, dy: number): void {
